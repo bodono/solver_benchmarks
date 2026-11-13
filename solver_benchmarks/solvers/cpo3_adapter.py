@@ -9,7 +9,7 @@ already has second-order and PSD cone descriptors, but solving with them raises
 
 The harness's QP form (``l <= Ax <= u``) is converted to that cone form the
 same way as for QTQP. Cone-form problems are passed through when they use only
-zero and nonnegative cones and are skipped as unsupported otherwise.
+zero, nonnegative and second-order cones supported by the installed build.
 
 Settings follow Clarabel's names (``tol_feas``, ``tol_gap_abs``,
 ``tol_gap_rel``, ``tol_infeas_abs``, ``tol_infeas_rel``, ``max_iters``,
@@ -42,6 +42,7 @@ from solver_benchmarks.core.problem import (
     CONE,
     QP,
     ProblemData,
+    as_list,
     cone_items_in_row_order,
     cone_row_count,
 )
@@ -107,7 +108,7 @@ _INFO_FIELDS = (
     "kkt_equilibration",
 )
 # Cone keys cpo3 can solve. Any other key is refused unless it is empty.
-_SUPPORTED_CONES = ("f", "z", "l")
+_SUPPORTED_CONES = ("f", "z", "l", "q")
 
 
 # cpo3 takes Clarabel's names; its defaults (Settings::default in the cpo3
@@ -176,11 +177,7 @@ class Cpo3SolverAdapter(SolverAdapter):
                 f"cpo3 rejected a setting value in {sorted(settings)}: {exc}"
             ) from exc
 
-        cones: list[Any] = []
-        if cone_dict.get("z"):
-            cones.append(cpo3.ZeroCone(cone_dict["z"]))
-        if cone_dict.get("l"):
-            cones.append(cpo3.NonnegativeCone(cone_dict["l"]))
+        cones = _cpo3_cones(cone_dict, cpo3)
 
         # Time the problem construction with the solve, as the other adapters
         # time their solver's setup: cpo3.Problem copies and validates the data.
@@ -195,6 +192,12 @@ class Cpo3SolverAdapter(SolverAdapter):
             return _solver_error(exc, start, settings["threads"])
         try:
             solution = cpo3.solve(cpo3_problem, settings=cpo3_settings)
+        except NotImplementedError as exc:
+            # Older builds accept the SOC descriptor but cannot solve with it.
+            return SolverResult(
+                status=status.SKIPPED_UNSUPPORTED,
+                info={"reason": f"This cpo3 build does not support the problem: {exc}"},
+            )
         except RuntimeError as exc:  # numerical failures raise rather than returning a status
             return _solver_error(exc, start, settings["threads"])
         elapsed = time.perf_counter() - start
@@ -312,11 +315,23 @@ def _qp_data(qp: dict):
     )
 
 
+def _cpo3_cones(cone_dict: dict, cpo3) -> list[Any]:
+    cones: list[Any] = []
+    if cone_dict.get("z"):
+        cones.append(cpo3.ZeroCone(cone_dict["z"]))
+    if cone_dict.get("l"):
+        cones.append(cpo3.NonnegativeCone(cone_dict["l"]))
+    for dim in cone_dict.get("q", []):
+        # A one-dimensional second-order cone is the nonnegative ray.
+        cones.append(cpo3.NonnegativeCone(1) if dim == 1 else cpo3.SecondOrderCone(dim))
+    return cones
+
+
 def _cone_data(cone_problem: dict):
     """Cone-form data for cpo3, or a skip result when a cone is unsupported.
 
-    The harness stacks rows zero cone first, then nonnegative cone, the same
-    order cpo3 takes its blocks in, so the rows pass through unchanged.
+    The harness stacks zero, nonnegative and second-order blocks in the
+    same order as _cpo3_cones, so the rows pass through unchanged.
     """
     unsupported = sorted(
         key
@@ -327,7 +342,7 @@ def _cone_data(cone_problem: dict):
         return SolverResult(
             status=status.SKIPPED_UNSUPPORTED,
             info={
-                "reason": "cpo3 solves only zero and nonnegative cones; "
+                "reason": "cpo3 solves only zero, nonnegative and second-order cones; "
                 f"this problem has {', '.join(repr(k) for k in unsupported)} cones"
             },
         )
@@ -337,6 +352,10 @@ def _cone_data(cone_problem: dict):
             cone_dict["z"] = cone_dict.get("z", 0) + int(value)
         elif key == "l" and int(value):
             cone_dict["l"] = int(value)
+        elif key == "q":
+            dims = [int(dim) for dim in as_list(value) if int(dim)]
+            if dims:
+                cone_dict["q"] = dims
     a = sp.csc_matrix(cone_problem["A"])
     p = cone_problem.get("P")
     p = sp.csc_matrix((a.shape[1], a.shape[1])) if p is None else sp.csc_matrix(p)

@@ -1,5 +1,5 @@
 """cpo3 adapter: settings translation (no solver needed) and, when cpo3 is installed,
-solves of small QPs, LPs and cone-form LPs, infeasibility certificates, settings
+solves of small QPs, LPs and second-order cone problems, infeasibility certificates, settings
 forwarding, linear-solver validation and the status table."""
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import scipy.sparse as sp
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import CONE, QP, ProblemData
 from solver_benchmarks.solvers.base import SolverUnavailable
-from solver_benchmarks.solvers.cpo3_adapter import translate_settings
+from solver_benchmarks.solvers.cpo3_adapter import _cone_data, _cpo3_cones, translate_settings
 
 
 def test_aliases_map_to_cpo3_names_and_native_values_win():
@@ -215,7 +215,6 @@ def test_cpo3_solves_cone_form_lp_with_zero_and_nonnegative_cones(tmp_path):
 @pytest.mark.parametrize(
     "cone, rows",
     [
-        ({"l": 1, "q": [3]}, 4),
         ({"l": 1, "s": [2]}, 4),
         ({"l": 1, "ep": 1}, 4),
         ({"l": 1, "bl": [0.0], "bu": [1.0]}, 3),
@@ -230,7 +229,120 @@ def test_cpo3_skips_cones_it_cannot_solve(tmp_path, cone, rows):
     }
     result = _adapter().solve(_problem("socp", cone_problem, CONE), tmp_path)
     assert result.status == status.SKIPPED_UNSUPPORTED
-    assert "zero and nonnegative" in result.info["reason"]
+    assert "zero, nonnegative and second-order" in result.info["reason"]
+
+
+class _Cones:
+    """Stand-in for the cpo3 module: descriptors become ``(kind, dim)`` tuples."""
+
+    ZeroCone = staticmethod(lambda dim: ("zero", dim))
+    NonnegativeCone = staticmethod(lambda dim: ("nonnegative", dim))
+    SecondOrderCone = staticmethod(lambda dim: ("second_order", dim))
+
+
+def test_cone_blocks_map_to_cpo3_cones_in_row_order():
+    data = {
+        "A": sp.csc_matrix((13, 1)),
+        "b": np.zeros(13),
+        "q": np.ones(1),
+        "cone": {"f": 2, "l": 3, "q": np.array([3, 0, 1, 4])},
+    }
+    *_, cone_dict = _cone_data(data)
+    assert cone_dict == {"z": 2, "l": 3, "q": [3, 1, 4]}
+    assert _cpo3_cones(cone_dict, _Cones) == [
+        ("zero", 2), ("nonnegative", 3), ("second_order", 3),
+        ("nonnegative", 1), ("second_order", 4),
+    ]
+
+
+def _solve_cone(tmp_path, name, data, **settings):
+    """Solve a cone problem, skipping when this cpo3 build has no second-order cones."""
+    result = _adapter(eps=1e-8, verbose=False, **settings).solve(
+        _problem(name, data, CONE), tmp_path
+    )
+    if result.status == "skipped_unsupported":
+        pytest.skip(result.info["reason"])
+    return result
+
+
+def test_cpo3_solves_second_order_cone_problems(tmp_path):
+    pytest.importorskip("cpo3")
+    # min x1 + x2 s.t. ||x|| <= 1: rows are s = (1, x1, x2) in a second-order cone.
+    ball = {
+        "P": None,
+        "q": np.ones(2),
+        "A": sp.csc_matrix([[0.0, 0.0], [-1.0, 0.0], [0.0, -1.0]]),
+        "b": np.array([1.0, 0.0, 0.0]),
+        "cone": {"q": [3]},
+    }
+    result = _solve_cone(tmp_path, "ball", ball)
+    assert result.status == "optimal"
+    assert abs(result.objective_value + np.sqrt(2.0)) < 1e-6
+    for field in ("primal_res_rel", "dual_res_rel", "duality_gap_rel"):
+        assert result.kkt[field] < 1e-6
+
+    # The same constraint with a quadratic objective: min 1/2 ||x||^2 - 2 (x1 + x2).
+    result = _solve_cone(tmp_path, "ball_qp", {**ball, "P": sp.eye(2, format="csc"), "q": -2 * np.ones(2)})
+    assert result.status == "optimal"
+    assert abs(result.objective_value - (0.5 - 2.0 * np.sqrt(2.0))) < 1e-6
+    assert result.kkt["primal_res_rel"] < 1e-6 and result.kkt["dual_res_rel"] < 1e-6
+
+    # A nonnegative block followed by two SOCs, one of dimension one.
+    # min x1 + x2 + x3 s.t. ||(x1, x2)|| <= 1, x3 >= -2, x3 >= -5.
+    mixed = {
+        "P": None,
+        "q": np.ones(3),
+        "A": sp.csc_matrix(
+            [
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, -1.0],
+            ]
+        ),
+        "b": np.array([5.0, 1.0, 0.0, 0.0, 2.0]),
+        "cone": {"l": 1, "q": [3, 1]},
+    }
+    result = _solve_cone(tmp_path, "mixed", mixed)
+    assert result.status == "optimal"
+    assert abs(result.objective_value + np.sqrt(2.0) + 2.0) < 1e-6
+    assert result.kkt["primal_res_rel"] < 1e-6 and result.kkt["dual_res_rel"] < 1e-6
+
+
+def test_cpo3_certifies_infeasible_second_order_cone_problem(tmp_path):
+    pytest.importorskip("cpo3")
+    # x1 <= -1 and (x1, x2) in a second-order cone, which needs x1 >= |x2| >= 0.
+    # Presolve is off so that the certificate comes from the cone iteration.
+    infeasible = {
+        "P": None,
+        "q": np.array([0.0, 1.0]),
+        "A": sp.csc_matrix([[1.0, 0.0], [-1.0, 0.0], [0.0, -1.0]]),
+        "b": np.array([-1.0, 0.0, 0.0]),
+        "cone": {"l": 1, "q": [2]},
+    }
+    result = _solve_cone(tmp_path, "infeasible_soc", infeasible, presolve=False)
+    assert result.status == "primal_infeasible"
+    assert result.kkt["certificate"] == "primal_infeasible" and result.kkt["valid"]
+
+
+def test_cpo3_build_without_a_cone_reports_the_problem_as_unsupported(tmp_path, monkeypatch):
+    cpo3 = pytest.importorskip("cpo3")
+
+    def unimplemented(*args, **kwargs):
+        raise NotImplementedError("second_order cone in block 0")
+
+    monkeypatch.setattr(cpo3, "solve", unimplemented)
+    data = {
+        "P": None,
+        "q": np.ones(2),
+        "A": sp.csc_matrix([[0.0, 0.0], [-1.0, 0.0], [0.0, -1.0]]),
+        "b": np.array([1.0, 0.0, 0.0]),
+        "cone": {"q": [3]},
+    }
+    result = _adapter(verbose=False).solve(_problem("ball", data, CONE), tmp_path)
+    assert result.status == "skipped_unsupported"
+    assert "second_order cone in block 0" in result.info["reason"]
 
 
 def test_cpo3_forwards_time_limit_threads_and_iteration_aliases(tmp_path, monkeypatch):
