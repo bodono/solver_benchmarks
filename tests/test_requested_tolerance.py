@@ -279,6 +279,15 @@ def test_mosek_lp_and_qp_knobs():
     assert _requested("mosek", settings).optimality == pytest.approx(1e-4)
 
 
+@pytest.mark.parametrize("solver, knob, default", [
+    ("mosek", "MSK_DPAR_INTPNT_CO_TOL_DFEAS", 1e-8),
+    ("cplex", "barrier.qcpconvergetol", 1e-7),
+])
+def test_conic_tolerance_uses_native_barrier_settings(solver, knob, default):
+    assert _requested(solver, problem_kind="cone").optimality == default
+    assert _requested(solver, {knob: 1e-5}, problem_kind="cone").optimality == 1e-5
+
+
 def test_gurobi_names_are_case_insensitive():
     assert _requested("gurobi", {"feasibilitytol": 1e-4}).optimality == pytest.approx(1e-4)
 

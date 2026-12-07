@@ -1,11 +1,51 @@
-"""Row layouts shared by the cone-form adapters (ECOS, CVXOPT, SDPA)."""
+"""Row layouts shared by the cone-form adapters."""
 
 from __future__ import annotations
 
 import numpy as np
 import scipy.sparse as sp
 
+from solver_benchmarks.core import status
+from solver_benchmarks.core.problem import as_list, cone_items_in_row_order, cone_row_count
+from solver_benchmarks.core.result import SolverResult
 from solver_benchmarks.transforms.cones import split_qp_bounds
+
+
+def socp_data(cone_problem: dict, solver: str):
+    """Normalize zero, nonnegative and SOC blocks without reordering their rows."""
+    unsupported = sorted(
+        key
+        for key, value in cone_problem["cone"].items()
+        if key not in ("f", "z", "l", "q") and cone_row_count({key: value}) != 0
+    )
+    if unsupported:
+        return SolverResult(
+            status=status.SKIPPED_UNSUPPORTED,
+            info={
+                "reason": f"{solver} solves only zero, nonnegative and second-order cones; "
+                f"this problem has {', '.join(repr(k) for k in unsupported)} cones"
+            },
+        )
+    cone_dict: dict = {}
+    for key, value in cone_items_in_row_order(cone_problem["cone"]):
+        if key in ("f", "z") and int(value):
+            cone_dict["z"] = cone_dict.get("z", 0) + int(value)
+        elif key == "l" and int(value):
+            cone_dict["l"] = int(value)
+        elif key == "q":
+            dims = [int(dim) for dim in as_list(value) if int(dim)]
+            if dims:
+                cone_dict["q"] = dims
+    a = sp.csc_matrix(cone_problem["A"])
+    p = cone_problem.get("P")
+    p = sp.csc_matrix((a.shape[1], a.shape[1])) if p is None else sp.csc_matrix(p)
+    return (
+        p,
+        np.asarray(cone_problem["q"], dtype=float),
+        a,
+        np.asarray(cone_problem["b"], dtype=float),
+        cone_dict,
+    )
 
 
 def qp_dual_in_native_order(qp, y_eq, z_ineq, n_eq):

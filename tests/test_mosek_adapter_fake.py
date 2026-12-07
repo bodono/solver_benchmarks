@@ -16,7 +16,7 @@ import pytest
 import scipy.sparse as sp
 
 from solver_benchmarks.core import status
-from solver_benchmarks.core.problem import QP, ProblemData
+from solver_benchmarks.core.problem import CONE, QP, ProblemData
 from solver_benchmarks.solvers.base import SolverUnavailable
 
 
@@ -109,6 +109,27 @@ def _fake_mosek(
 
         def gety(self, soltype):
             return list(y)
+
+        def getaccdotys(self, soltype):
+            return list(y)
+
+        def putafefentrylist(self, rows, cols, values):
+            record["F"] = (rows, cols, values)
+
+        def putafegslice(self, first, last, values):
+            record["g"] = values
+
+        def appendrzerodomain(self, dim):
+            return ("z", dim)
+
+        def appendrplusdomain(self, dim):
+            return ("l", dim)
+
+        def appendquadraticconedomain(self, dim):
+            return ("q", dim)
+
+        def appendaccsseq(self, domains, count, start, b):
+            record["domains"] = (domains, count, start, b)
 
         def getdouinf(self, item):
             return 0.01
@@ -447,3 +468,56 @@ def test_mosek_fake_is_available_and_a_broken_install_is_not(monkeypatch, tmp_pa
         assert MosekSolverAdapter.is_available() is False
     with pytest.raises(SolverUnavailable, match="libmosek64"):
         MosekSolverAdapter({"verbose": False}).solve(_small_qp(), tmp_path)
+
+
+def test_mosek_affine_cones_use_b_minus_ax_and_native_dual_sign(monkeypatch, tmp_path):
+    from solver_benchmarks.solvers.mosek_adapter import MosekSolverAdapter
+
+    record = {}
+    fake = _fake_mosek(
+        optimize=lambda: _Rescode.ok, x=(-3.0, 1.0), y=(-2.0, 0.0, 5 / 3, -1.0, -4 / 3), record=record
+    )
+    monkeypatch.setitem(sys.modules, "mosek", fake)
+    # Minimize x + 2w with w = 1, w >= 0 and ||(x, 4)|| <= 5.
+    a = sp.csc_matrix([[0., 1.], [0., -1.], [0., 0.], [1., 0.], [0., 0.]])
+    b = np.array([1., 0., 5., 0., 4.])
+    problem = ProblemData("test", "mixed", CONE, {
+        "q": np.array([1., 2.]), "A": a, "b": b, "cone": {"z": 1, "l": 1, "q": [3]},
+    })
+    result = MosekSolverAdapter().solve(problem, tmp_path)
+    rows, cols, values = record["F"]
+    affine = sp.coo_matrix((values, (rows, cols)), shape=a.shape)
+    np.testing.assert_array_equal(affine.toarray(), -a.toarray())
+    np.testing.assert_array_equal(record["g"], b)
+    assert record["domains"] == ([("z", 1), ("l", 1), ("q", 3)], 5, 0, None)
+    assert result.kkt["primal_obj"] == result.objective_value == -1.0
+    assert result.kkt["dual_res"] == 0.0
+    assert result.kkt["duality_gap_rel"] < 1e-14
+    assert result.kkt["dual_cone_res"] < 1e-14
+
+
+def test_mosek_affine_cone_certificate(monkeypatch, tmp_path):
+    from solver_benchmarks.solvers.mosek_adapter import MosekSolverAdapter
+
+    # The constant slack (-1, 0) is outside the cone. Its separating dual is (1, 0).
+    fake = _fake_mosek(optimize=lambda: _Rescode.ok, solsta=_Solsta.prim_infeas_cer, y=(1., 0.))
+    monkeypatch.setitem(sys.modules, "mosek", fake)
+    problem = ProblemData("test", "infeasible", CONE, {
+        "q": np.ones(1), "A": sp.csc_matrix((2, 1)), "b": np.array([-1., 0.]), "cone": {"q": [2]},
+    })
+    result = MosekSolverAdapter().solve(problem, tmp_path)
+    assert result.status == status.PRIMAL_INFEASIBLE
+    assert result.kkt["cert_res"] == 0.0
+    assert result.objective_value is None
+
+
+def test_mosek_does_not_drop_a_quadratic_cone_objective(tmp_path):
+    from solver_benchmarks.solvers.mosek_adapter import MosekSolverAdapter
+
+    problem = ProblemData("test", "quadratic", CONE, {
+        "P": sp.eye(1), "q": np.ones(1), "A": sp.csc_matrix((2, 1)),
+        "b": np.ones(2), "cone": {"q": [2]},
+    })
+    result = MosekSolverAdapter().solve(problem, tmp_path)
+    assert result.status == status.SKIPPED_UNSUPPORTED
+    assert "linear objective" in result.info["reason"]

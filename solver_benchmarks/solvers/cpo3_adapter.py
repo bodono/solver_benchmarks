@@ -38,14 +38,7 @@ import scipy.sparse as sp
 
 from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
-from solver_benchmarks.core.problem import (
-    CONE,
-    QP,
-    ProblemData,
-    as_list,
-    cone_items_in_row_order,
-    cone_row_count,
-)
+from solver_benchmarks.core.problem import CONE, QP, ProblemData
 from solver_benchmarks.core.result import SolverResult, to_jsonable
 from solver_benchmarks.transforms.cones import qp_to_nonnegative_cone
 
@@ -68,6 +61,7 @@ from .base import (
     threads_or_default,
     translate_tolerance_aliases,
 )
+from .cone_layout import socp_data
 
 _STATUS = {
     "solved": status.OPTIMAL,
@@ -107,8 +101,6 @@ _INFO_FIELDS = (
     "data_equilibration",
     "kkt_equilibration",
 )
-# Cone keys cpo3 can solve. Any other key is refused unless it is empty.
-_SUPPORTED_CONES = ("f", "z", "l", "q")
 
 
 # cpo3 takes Clarabel's names; its defaults (Settings::default in the cpo3
@@ -328,49 +320,7 @@ def _cpo3_cones(cone_dict: dict, cpo3) -> list[Any]:
 
 
 def _cone_data(cone_problem: dict):
-    """Cone-form data for cpo3, or a skip result when a cone is unsupported.
-
-    The harness stacks zero, nonnegative and second-order blocks in the
-    same order as _cpo3_cones, so the rows pass through unchanged.
-    """
-    unsupported = sorted(
-        key
-        for key, value in cone_problem["cone"].items()
-        if key not in _SUPPORTED_CONES and _cone_entry_has_rows(key, value)
-    )
-    if unsupported:
-        return SolverResult(
-            status=status.SKIPPED_UNSUPPORTED,
-            info={
-                "reason": "cpo3 solves only zero, nonnegative and second-order cones; "
-                f"this problem has {', '.join(repr(k) for k in unsupported)} cones"
-            },
-        )
-    cone_dict: dict = {}
-    for key, value in cone_items_in_row_order(cone_problem["cone"]):
-        if key in ("f", "z") and int(value):
-            cone_dict["z"] = cone_dict.get("z", 0) + int(value)
-        elif key == "l" and int(value):
-            cone_dict["l"] = int(value)
-        elif key == "q":
-            dims = [int(dim) for dim in as_list(value) if int(dim)]
-            if dims:
-                cone_dict["q"] = dims
-    a = sp.csc_matrix(cone_problem["A"])
-    p = cone_problem.get("P")
-    p = sp.csc_matrix((a.shape[1], a.shape[1])) if p is None else sp.csc_matrix(p)
-    return (
-        p,
-        np.asarray(cone_problem["q"], dtype=float),
-        a,
-        np.asarray(cone_problem["b"], dtype=float),
-        cone_dict,
-    )
-
-
-def _cone_entry_has_rows(key: str, value) -> bool:
-    rows = cone_row_count({key: value})
-    return rows is None or rows > 0
+    return socp_data(cone_problem, "cpo3")
 
 
 def _compute_kkt(mapped_status, solution, p, c, a, b, cone_dict):
