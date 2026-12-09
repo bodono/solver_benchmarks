@@ -263,8 +263,20 @@ def inspect_cbf(path: Path) -> dict:
 
 # Where each CBF cone goes in the harness's cone layout, which stacks the
 # rows as zero, nonnegative, second-order, exponential, dual exponential.
-_CONE_GROUP = {"L=": "z", "L+": "l", "L-": "l", "Q": "q", "EXP": "ep", "EXP*": "ed"}
+_CONE_GROUP = {"L=": "z", "L+": "l", "L-": "l", "Q": "q", "QR": "q", "EXP": "ep", "EXP*": "ed"}
 _GROUP_ORDER = ("z", "l", "q", "ep", "ed")
+
+
+def _soc_rotation(size: int, starts: list[int]) -> sp.csr_matrix:
+    """Map each QR block (u, v, w) to ((u+v)/√2, (u-v)/√2, w) in Q."""
+    first = np.asarray(starts)
+    scale = 1 / np.sqrt(2.0)
+    diagonal = np.ones(size)
+    diagonal[first] = scale
+    diagonal[first + 1] = -scale
+    off = np.zeros(size - 1)
+    off[first] = scale
+    return sp.diags([off, diagonal, off], [-1, 0, 1], format="csr")
 
 
 def read_cbf_cone_problem(path: Path) -> tuple[dict, dict]:
@@ -281,8 +293,9 @@ def read_cbf_cone_problem(path: Path) -> tuple[dict, dict]:
     second-order, exponential, dual exponential, and within a group the
     variable domains come first, each group in file order.
 
-    All of it is one row selection with a sign per row from the stacked
-    ``[-I; -A]``, so the cost is linear in the nonzeros and the number of
+    Before selecting signed rows from the stacked ``[-I; -A]``, rotate the
+    first two rows of each QR block and its right-hand side into a standard
+    second-order cone. The cost is linear in the nonzeros and the number of
     rows, whatever the number of cones. A file with a maximisation is posed
     as the minimisation of minus its objective, constant term included, and
     the metadata records ``original_obj_type: max``.
@@ -295,6 +308,7 @@ def read_cbf_cone_problem(path: Path) -> tuple[dict, dict]:
     rows: dict[str, list[np.ndarray]] = {group: [] for group in _GROUP_ORDER}
     signs: dict[str, list[np.ndarray]] = {group: [] for group in _GROUP_ORDER}
     soc_dims: list[int] = []
+    rotated_starts: list[int] = []
     for base, domains in ((0, parsed["variable_domains"]), (n, parsed["constraint_domains"])):
         for domain in domains:
             if domain.name == "F":
@@ -307,6 +321,8 @@ def read_cbf_cone_problem(path: Path) -> tuple[dict, dict]:
                 index = index[::-1]
             elif group == "q":
                 soc_dims.append(int(domain.dim))
+                if domain.name == "QR":
+                    rotated_starts.append(base + domain.start)
             rows[group].append(index)
             signs[group].append(np.full(domain.dim, -1.0 if domain.name == "L-" else 1.0))
 
@@ -317,10 +333,15 @@ def read_cbf_cone_problem(path: Path) -> tuple[dict, dict]:
         source = sp.vstack(
             [-sp.eye(n, format="csr"), -sp.csr_matrix(raw_a)], format="csr"
         )
+        rhs = np.concatenate([np.zeros(n), np.asarray(raw_b, dtype=float)])
+        if rotated_starts:
+            rotation = _soc_rotation(source.shape[0], rotated_starts)
+            source = rotation @ source
+            rhs = rotation @ rhs
         a = source[selected, :].tocsr()
         a.data *= np.repeat(sign, np.diff(a.indptr))
         a = a.tocsc()
-        b = sign * np.concatenate([np.zeros(n), np.asarray(raw_b, dtype=float)])[selected]
+        b = sign * rhs[selected]
     else:
         a = sp.csc_matrix((0, n))
         b = np.array([], dtype=float)
@@ -518,11 +539,13 @@ def _parse_domains(lines: _Lines, count: int) -> list[_Domain]:
 
 
 def _validate_domains(domains: list[_Domain]) -> None:
-    supported = {"F", "L+", "L-", "L=", "Q", "EXP", "EXP*"}
+    supported = {"F", *_CONE_GROUP}
     unsupported = sorted({domain.name for domain in domains if domain.name not in supported})
     if unsupported:
         raise UnsupportedCBFError(f"Unsupported CBF cones: {', '.join(unsupported)}")
     for domain in domains:
+        if domain.name == "QR" and domain.dim < 2:
+            raise UnsupportedCBFError(f"CBF QR cone must have dimension at least 2 (got {domain.dim})")
         if domain.name in {"EXP", "EXP*"} and domain.dim != 3:
             raise UnsupportedCBFError(
                 f"CBF EXP cone must have dim 3 (got {domain.dim}); the parser does "
@@ -533,7 +556,7 @@ def _validate_domains(domains: list[_Domain]) -> None:
 def _domain_summary(domains: list[_Domain]) -> dict[str, int | list[int]]:
     summary: dict[str, int | list[int]] = {}
     for domain in domains:
-        if domain.name == "Q":
+        if domain.name in {"Q", "QR"}:
             summary.setdefault("q", [])
             assert isinstance(summary["q"], list)
             summary["q"].append(domain.dim)

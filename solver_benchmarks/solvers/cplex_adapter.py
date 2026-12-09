@@ -14,10 +14,8 @@ solve that made the claim leaves none (or a vector that is clearly not one),
 the LP is solved again for it, and that time counts in the run time when a
 certificate is recorded (see :func:`_cplex_certificate`). Every further
 solve of a run gets what is left of its time limit (CPLEX's ``timelimit``
-bounds each ``solve()``). CPLEX has none for QPs. Not run against a real
-CPLEX here (not installed on the development machine); the conversion
-follows the CPLEX reference manual (CPXdualfarkas, CPXgetray) and is pinned
-by the fake in ``tests/test_commercial_adapters_fake.py``.
+bounds each ``solve()``). CPLEX has none for QPs or QCPs.
+SOC blocks use explicit slack variables and convex quadratic constraints.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ import scipy.sparse as sp
 
 from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
-from solver_benchmarks.core.problem import QP, ProblemData
+from solver_benchmarks.core.problem import CONE, QP, ProblemData
 from solver_benchmarks.core.result import SolverResult
 
 from .base import (
@@ -52,6 +50,7 @@ from .base import (
     solver_import_failed,
     threads_or_default,
 )
+from .cone_layout import socp_data
 from .qp_split import normalize_qp_bounds, qp_certificate_kkt
 
 # CPLEX's documented defaults (dotted parameter paths): simplex feasibility
@@ -66,7 +65,7 @@ CPLEX_DEFAULT_TOLERANCES = {
 
 class CPLEXSolverAdapter(SolverAdapter):
     solver_name = "cplex"
-    supported_problem_kinds = {QP}
+    supported_problem_kinds = {QP, CONE}
     solver_modules = ("cplex",)
 
     @classmethod
@@ -74,12 +73,24 @@ class CPLEXSolverAdapter(SolverAdapter):
         return module_available("cplex")
 
     @classmethod
+    def tolerance_problem_kind(cls, problem_kind, problem_type):
+        # Cone input with only linear rows or scalar SOCs becomes an LP or QP.
+        return {"LP": QP, "QP": QP, "QCP": CONE}.get(problem_type, problem_kind)
+
+    @classmethod
     def requested_tolerance(cls, settings, *, problem_kind=None, is_lp=None, versions=None) -> RequestedTolerance:
         settings = dict(settings or {})
         refuse_settings(settings, EPS_ALIASES, "CPLEX", "set its own tolerances instead")
+        if problem_kind == CONE:
+            return loosest_tolerance(settings, {"barrier.qcpconvergetol": 1e-7})
         return loosest_tolerance(settings, CPLEX_DEFAULT_TOLERANCES)
 
     def solve(self, problem: ProblemData, artifacts_dir: Path) -> SolverResult:
+        socp = None
+        if problem.kind == CONE:
+            socp = socp_data(problem.cone, "CPLEX adapter")
+            if isinstance(socp, SolverResult):
+                return socp
         try:
             import cplex
         except IMPORT_ERRORS as exc:
@@ -92,12 +103,19 @@ class CPLEXSolverAdapter(SolverAdapter):
         if not isinstance(use_ranged_rows, bool):
             raise SolverConfigError("use_ranged_rows must be a boolean")
 
-        qp = problem.qp
-        q = np.asarray(qp["q"], dtype=float)
-        p = sp.coo_matrix(qp["P"])
-        a = sp.csr_matrix(qp["A"])
-        l, u = normalize_qp_bounds(qp["l"], qp["u"])
-        n = int(qp.get("n", int(q.shape[0])))
+        if socp is None:
+            qp = problem.qp
+            q = np.asarray(qp["q"], dtype=float)
+            p = sp.coo_matrix(qp["P"])
+            a = sp.csr_matrix(qp["A"])
+            l, u = normalize_qp_bounds(qp["l"], qp["u"])
+        else:
+            p, q, a, b, cone = socp
+            p = p.tocoo()
+            # Request QCP duals even when this restricts presolve reductions.
+            if cone.get("q"):
+                settings.setdefault("preprocessing.qcpduals", 2)
+        n = q.size
         model = cplex.Cplex()
         # Always end() the model so the C-level state and license token
         # are released deterministically, even when an exception fires.
@@ -111,9 +129,12 @@ class CPLEXSolverAdapter(SolverAdapter):
                 ub=[infinity] * n,
                 names=[f"x_{idx}" for idx in range(n)],
             )
-            constraint_rows = _add_cplex_constraints(
-                model, cplex, a, l, u, use_ranged_rows=use_ranged_rows
-            )
+            if socp is None:
+                constraint_rows = _add_cplex_constraints(
+                    model, cplex, a, l, u, use_ranged_rows=use_ranged_rows
+                )
+            else:
+                _add_cone_constraints(model, cplex, a, b, cone)
             if p.nnz:
                 model.objective.set_quadratic_coefficients(
                     [(int(i), int(j), float(v)) for i, j, v in zip(p.row, p.col, p.data, strict=True)]
@@ -148,15 +169,18 @@ class CPLEXSolverAdapter(SolverAdapter):
             if mapped in _CERTIFICATE_SOURCES:
                 # Everything else about the solve is read first: getting the
                 # certificate may solve the model again.
+                def record(vector):
+                    if socp is not None:
+                        return _cone_certificate_record(mapped, vector, socp)
+                    return _certificate_record(mapped, vector, p, q, a, l, u, constraint_rows, n)
+
                 kkt_dict, certificate_info = _cplex_certificate(
                     model,
                     mapped,
                     is_lp=problem_type == "LP",
                     time_limit=time_limit,
                     elapsed=elapsed,
-                    record=lambda vector: _certificate_record(
-                        mapped, vector, p, q, a, l, u, constraint_rows, n
-                    ),
+                    record=record,
                 )
                 certificate_info["certificate_seconds"] = time.perf_counter() - claimed
                 if kkt_dict is not None:
@@ -173,11 +197,17 @@ class CPLEXSolverAdapter(SolverAdapter):
                 except cplex.exceptions.CplexSolverError:
                     pass  # No complete primal/dual point is available.
                 else:
-                    y = np.zeros(a.shape[0])
-                    # CPLEX uses the opposite dual sign; sum any split rows.
-                    np.add.at(y, constraint_rows, -duals)
-                    if finite_point(x, y):
-                        kkt_dict = kkt.qp_residuals(p, q, a, l, u, x, y)
+                    if finite_point(x, duals):
+                        if socp is None:
+                            y = np.zeros(a.shape[0])
+                            # CPLEX uses the opposite dual sign. Sum split rows.
+                            np.add.at(y, constraint_rows, -duals)
+                            kkt_dict = kkt.qp_residuals(p, q, a, l, u, x, y)
+                        else:
+                            # Linking equations give one dual per original row.
+                            slack = b - a @ x[:n]
+                            slack[cone.get("z", 0) + cone.get("l", 0):] = x[n:]
+                            kkt_dict = kkt.cone_residuals(p, q, a, b, cone, x[:n], -duals, slack)
             return SolverResult(
                 status=mapped,
                 kkt=kkt_dict,
@@ -203,6 +233,42 @@ class CPLEXSolverAdapter(SolverAdapter):
                 model.end()
             except Exception:
                 pass
+
+
+def _add_cone_constraints(model, cplex, a, b, cone):
+    """Keep linear rows, and link SOC slacks to x with Ax + s = b."""
+    z, l = cone.get("z", 0), cone.get("l", 0)
+    dims = cone.get("q", [])
+    n = a.shape[1]
+    count = sum(dims)
+    if count:
+        # The nonnegative head selects the convex sheet of each quadratic cone.
+        lower = [-cplex.infinity] * count
+        offset = 0
+        for dim in dims:
+            lower[offset] = 0.0
+            offset += dim
+        model.variables.add(lb=lower)
+        offset = n
+        for dim in dims:
+            if dim > 1:  # A one-dimensional cone only needs its lower bound.
+                indices = list(range(offset, offset + dim))
+                model.quadratic_constraints.add(
+                    quad_expr=cplex.SparseTriple(
+                        ind1=indices, ind2=indices, val=[-1.0] + [1.0] * (dim - 1)
+                    ),
+                    sense="L",
+                    rhs=0.0,
+                )
+            offset += dim
+    model.linear_constraints.add(senses="E" * z + "L" * l + "E" * count, rhs=b.tolist())
+    if a.nnz:
+        entries = a.tocoo()
+        model.linear_constraints.set_coefficients(
+            zip(entries.row.tolist(), entries.col.tolist(), entries.data.tolist(), strict=True)
+        )
+    if count:
+        model.linear_constraints.set_coefficients((z + l + i, n + i, 1.0) for i in range(count))
 
 
 def _add_cplex_constraints(
@@ -427,6 +493,31 @@ def _read_cplex_certificate(model, mapped: str) -> np.ndarray:
     return np.asarray(advanced.get_ray(), dtype=float).reshape(-1)
 
 
+def _certificate_vector_error(mapped: str, vector, size: int) -> str | None:
+    kind = _CERTIFICATE_SOURCES[mapped][0]
+    if vector.shape != (size,):
+        return f"CPLEX's {kind} has {vector.size} entries for {size}"
+    if not np.all(np.isfinite(vector)):
+        return f"CPLEX's {kind} is not finite"
+    return None
+
+
+def _cone_certificate_record(mapped: str, vector, socp):
+    p, q, a, b, cone = socp
+    # In an LP every SOC has dimension one. Its row is nonnegative and
+    # follows the other nonnegative rows, so the LP proof applies directly.
+    scalar_slacks = len(cone.get("q", []))
+    linear_cone = {"z": cone.get("z", 0), "l": cone.get("l", 0) + scalar_slacks}
+    primal = mapped == status.PRIMAL_INFEASIBLE
+    size = a.shape[0] if primal else q.size + scalar_slacks
+    error = _certificate_vector_error(mapped, vector, size)
+    if error is not None:
+        return None, error
+    if primal:
+        return kkt.cone_primal_infeasibility_cert(a, b, linear_cone, -vector), None
+    return kkt.cone_dual_infeasibility_cert(p, q, a, linear_cone, vector[:q.size]), None
+
+
 def _certificate_record(mapped: str, vector, p, q, a, l, u, constraint_rows, n: int):
     """The check of CPLEX's certificate ``vector``, as ``(record, unavailable)``.
 
@@ -438,12 +529,10 @@ def _certificate_record(mapped: str, vector, p, q, a, l, u, constraint_rows, n: 
     the ray over the variables, taken as it is. A vector of the wrong size
     or not finite gives no record, and ``unavailable`` says why.
     """
-    kind = _CERTIFICATE_SOURCES[mapped][0]
     size = len(constraint_rows) if mapped == status.PRIMAL_INFEASIBLE else n
-    if vector.shape != (size,):
-        return None, f"CPLEX's {kind} has {vector.size} entries for {size}"
-    if not np.all(np.isfinite(vector)):
-        return None, f"CPLEX's {kind} is not finite"
+    error = _certificate_vector_error(mapped, vector, size)
+    if error is not None:
+        return None, error
     if mapped == status.PRIMAL_INFEASIBLE:
         farkas = np.zeros(a.shape[0])
         np.add.at(farkas, constraint_rows, -vector)

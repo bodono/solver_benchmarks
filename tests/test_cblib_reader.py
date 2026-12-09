@@ -55,7 +55,7 @@ def test_read_cbf_memory_grows_with_nonzeros_not_cones_times_variables(tmp_path:
     assert peak < 25e6, f"peak {peak / 1e6:.0f} MB"
 
 
-# A file with every supported cone, as variable and as constraint domains,
+# A file with mixed cones, as variable and as constraint domains,
 # interleaved, with nonzero b, an objective constant and a maximisation.
 _MIXED_CBF = """VER
 3
@@ -261,6 +261,59 @@ def _cblib_folder(tmp_path: Path) -> Path:
     folder = tmp_path / "problem_classes" / "cblib_data"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def test_rotated_soc_variable_and_affine_constraint(tmp_path: Path):
+    # The slacks before rotation are (x0, x1, x2) and (2+x0, 3-x1, x2, 1).
+    path = _cblib_folder(tmp_path) / "rotated.cbf"
+    path.write_text(
+        "VER\n3\nVAR\n4 2\nQR 3\nL+ 1\nCON\n5 2\nL= 1\nQR 4\n"
+        "ACOORD\n4\n0 3 1\n1 0 1\n2 1 -1\n3 2 1\n"
+        "BCOORD\n4\n0 -2\n1 2\n2 3\n4 1\n"
+    )
+    dataset = _dataset(tmp_path, subset_kind="socp")
+    assert [p.name for p in dataset.list_problems()] == ["rotated"]
+    assert not _dataset(tmp_path, subset_kind="lp").list_problems()
+    problem = dataset.load_problem("rotated").cone
+    assert problem["cone"] == {"z": 1, "l": 1, "q": [3, 4]}
+    assert sp.isspmatrix_csc(problem["A"])
+    for x in (np.zeros(4), np.array([1.0, 2.0, -2.0, 5.0])):
+        u, v, w, t = x
+        expected = [t - 2, t, (u + v) / np.sqrt(2), (u - v) / np.sqrt(2), w,
+                    (5 + u - v) / np.sqrt(2), (u + v - 1) / np.sqrt(2), w, 1]
+        np.testing.assert_allclose(problem["b"] - problem["A"] @ x, expected, atol=1e-14)
+
+
+def test_rotated_soc_preserves_interleaved_standard_blocks(tmp_path: Path):
+    path = tmp_path / "mixed.cbf"
+    path.write_text("VER\n3\nVAR\n8 3\nQR 3\nQ 2\nQR 3\n")
+    problem, metadata = read_cbf_cone_problem(path)
+    assert metadata["variable_cones"] == problem["cone"] == {"q": [3, 2, 3]}
+    slack = -problem["A"] @ np.arange(1, 9)
+    np.testing.assert_allclose(slack, [3 / np.sqrt(2), -1 / np.sqrt(2), 3, 4, 5,
+                                       13 / np.sqrt(2), -1 / np.sqrt(2), 8])
+
+
+def test_rotated_soc_accepts_dimension_two(tmp_path: Path):
+    path = _cblib_folder(tmp_path) / "rotated2.cbf"
+    path.write_text(
+        "VER\n3\nVAR\n2 1\nQR 2\nCON\n2 1\nQR 2\n"
+        "ACOORD\n2\n0 0 1\n1 1 -1\nBCOORD\n2\n0 1\n1 2\n"
+    )
+    dataset = _dataset(tmp_path, subset_kind="socp")
+    assert [spec.name for spec in dataset.list_problems()] == ["rotated2"]
+    problem = dataset.load_problem("rotated2").cone
+    assert problem["cone"] == {"q": [2, 2]}
+    # The unrotated variable and constraint slacks are (2, 3) and (3, -1).
+    slack = problem["b"] - problem["A"] @ np.array([2.0, 3.0])
+    np.testing.assert_allclose(slack, np.array([5, -1, 2, 4]) / np.sqrt(2))
+
+
+def test_rotated_soc_rejects_invalid_dimension(tmp_path: Path):
+    path = tmp_path / "invalid.cbf"
+    path.write_text("VER\n3\nVAR\n1 1\nQR 1\n")
+    with pytest.raises(cblib_module.UnsupportedCBFError, match="QR"):
+        inspect_cbf(path)
 
 
 def test_load_problem_reads_only_its_own_file(tmp_path: Path, monkeypatch):

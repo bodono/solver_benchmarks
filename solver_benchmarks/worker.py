@@ -128,7 +128,8 @@ def run_payload(payload: dict) -> ProblemResult:
             "runtime": runtime,
             "solver_extra": to_jsonable(solver_result.extra),
             "requested_tolerance": _requested_tolerance(
-                solver_cls, solver_config.get("settings", {}), problem.kind, dimensions, runtime
+                solver_cls, solver_config.get("settings", {}), problem.kind, dimensions, runtime,
+                solver_result.info.get("problem_type"),
             ),
         }
         if payload.get("resume_signature") is not None:
@@ -208,7 +209,7 @@ def _warm_up(payload: dict, solver, problem, artifacts_dir: Path) -> dict:
     return warmup.run(solver, problem, artifacts_dir / warmup.STATE_FILE)
 
 
-def _requested_tolerance(solver_cls, settings, problem_kind, dimensions, runtime) -> dict:
+def _requested_tolerance(solver_cls, settings, problem_kind, dimensions, runtime, problem_type) -> dict:
     """``metadata.requested_tolerance``: the tolerance the settings asked the
     solver for (``SolverAdapter.requested_tolerance``), which the KKT
     verification of the row multiplies by its slack, or ``{"unknown": why}``.
@@ -217,7 +218,7 @@ def _requested_tolerance(solver_cls, settings, problem_kind, dimensions, runtime
     try:
         return solver_cls.requested_tolerance(
             settings or {},
-            problem_kind=problem_kind,
+            problem_kind=solver_cls.tolerance_problem_kind(problem_kind, problem_type),
             is_lp=None if nnz_p is None else nnz_p == 0,
             versions=(runtime or {}).get("solver_package_versions") or {},
         ).to_record()

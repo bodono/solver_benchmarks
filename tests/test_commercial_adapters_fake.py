@@ -19,7 +19,7 @@ import pytest
 import scipy.sparse as sp
 
 from solver_benchmarks.core import status
-from solver_benchmarks.core.problem import QP, ProblemData
+from solver_benchmarks.core.problem import CONE, QP, ProblemData
 
 # ---------------------------------------------------------------------------
 # gurobipy
@@ -209,6 +209,7 @@ class _CplexParameters:
         "simplex.tolerances.optimality",
         "preprocessing",
         "preprocessing.presolve",
+        "preprocessing.qcpduals",
         "preprocessing.reduce",
     }
 
@@ -257,8 +258,15 @@ class _CplexModel:
             set_quadratic_coefficients=self._set_quadratic,
         )
         self.variables = types.SimpleNamespace(add=self._add_variables)
-        self.linear_constraints = types.SimpleNamespace(add=self._add_rows)
-        self.problem_type = {0: "LP", 1: "QP"}
+        self.coefficients = []
+        self.cones = []
+        self.linear_constraints = types.SimpleNamespace(
+            add=self._add_rows, set_coefficients=self._set_coefficients
+        )
+        self.quadratic_constraints = types.SimpleNamespace(
+            add=lambda **kwargs: self.cones.append(kwargs)
+        )
+        self.problem_type = {0: "LP", 1: "QP", 10: "QCP"}
         progress = types.SimpleNamespace(
             get_num_iterations=lambda: self._outcome.get("iterations", 0),
             get_num_barrier_iterations=lambda: self._outcome.get("barrier_iterations", 0),
@@ -289,11 +297,21 @@ class _CplexModel:
     def _set_quadratic(self, entries):
         self.quadratic = True
 
-    def _add_variables(self, obj, lb, ub, names):
+    def _set_coefficients(self, entries):
+        entries = list(entries)
+        assert entries  # CPLEX raises IndexError for an empty batch.
+        self.coefficients.extend(entries)
+
+    def _add_variables(self, lb, obj=None, ub=None, names=None):
+        if obj is None:
+            self.slack_bounds = lb
+            return
         self.n = len(obj)
         self.var_bounds = (list(lb), list(ub))
 
-    def _add_rows(self, lin_expr, senses, rhs, names, **options):
+    def _add_rows(self, senses, rhs, lin_expr=None, names=None, **options):
+        if names is None:
+            names = [None] * len(rhs)
         self.rows = list(zip(senses, rhs, names))
         self.range_values = options.get("range_values")
 
@@ -303,6 +321,8 @@ class _CplexModel:
     set_log_stream = set_warning_stream = set_error_stream = set_results_stream
 
     def get_problem_type(self):
+        if self.cones:
+            return 10
         return 1 if self.quadratic else 0
 
     def solve(self):
@@ -322,6 +342,7 @@ def _install_fake_cplex(monkeypatch, outcomes):
     module = types.ModuleType("cplex")
     module.infinity = 1e20
     module.SparsePair = lambda ind, val: (list(ind), list(val))
+    module.SparseTriple = lambda ind1, ind2, val: (ind1, ind2, val)
     module.exceptions = types.SimpleNamespace(
         CplexError=_CplexError, CplexSolverError=_CplexSolverError
     )
@@ -1179,3 +1200,74 @@ def test_installed_fake_is_available_and_a_broken_one_is_not(monkeypatch, adapte
     monkeypatch.setattr(builtins, "__import__", broken)
     with pytest.warns(SolverImportWarning, match=f"lib{package}.so"):
         assert adapter_cls.is_available() is False
+
+
+def test_cplex_soc_links_slacks_and_recovers_duals(monkeypatch, tmp_path):
+    from solver_benchmarks.solvers.cplex_adapter import CPLEXSolverAdapter
+
+    models, _ = _install_fake_cplex(monkeypatch, [{
+        "status": _CplexStatus.optimal, "objective": -3.0,
+        "x": [-3.0, 5.0, 3.0, 4.0, 2.0], "duals": [0., 0., -5 / 3, 1., 4 / 3, 0.],
+    }])
+    problem = ProblemData("test", "mixed", CONE, {
+        "q": np.ones(1), "A": sp.csc_matrix([[0.], [0.], [0.], [1.], [0.], [0.]]),
+        "b": np.array([0., 1., 5., 0., 4., 2.]), "cone": {"f": 1, "l": 1, "q": [3, 1]},
+    })
+    result = CPLEXSolverAdapter().solve(problem, tmp_path)
+    model = models[0]
+    assert model.slack_bounds == [0., -1e20, -1e20, 0.]
+    assert model.cones == [{"quad_expr": ([1, 2, 3], [1, 2, 3], [-1., 1., 1.]), "sense": "L", "rhs": 0.}]
+    assert "".join(row[0] for row in model.rows) == "ELEEEE"
+    assert model.coefficients == [(3, 0, 1.), (2, 1, 1.), (3, 2, 1.), (4, 3, 1.), (5, 4, 1.)]
+    assert result.kkt["primal_res"] == result.kkt["dual_res"] == 0.
+    assert result.kkt["duality_gap_rel"] < 1e-14
+    assert result.kkt["dual_cone_res"] < 1e-14
+
+
+def test_cplex_constant_cone_does_not_submit_empty_coefficients(monkeypatch, tmp_path):
+    from solver_benchmarks.solvers.cplex_adapter import CPLEXSolverAdapter
+
+    models, _ = _install_fake_cplex(monkeypatch, [{"status": _CplexStatus.unbounded}])
+
+    problem = ProblemData("test", "constant", CONE, {
+        "q": np.ones(1), "A": sp.csc_matrix((2, 1)), "b": np.ones(2), "cone": {"q": [2]},
+    })
+    result = CPLEXSolverAdapter().solve(problem, tmp_path)
+    assert result.status == status.DUAL_INFEASIBLE
+    assert result.kkt is None
+    assert "for LPs only" in result.info["certificate_unavailable"]
+    assert "certificate_resolved" not in result.info
+    assert models[0].coefficients == [(0, 1, 1.), (1, 2, 1.)]
+
+
+@pytest.mark.parametrize("cone", [{"l": 2}, {"l": 1, "q": [1]}])
+def test_cplex_cone_lp_recovers_farkas_proof(monkeypatch, tmp_path, cone):
+    from solver_benchmarks.solvers.cplex_adapter import CPLEXSolverAdapter
+
+    # x <= 0 and x >= 1. Presolve proved the claim but only the second solve
+    # returned the row multipliers. The scalar SOC is also a nonnegative row.
+    _install_fake_cplex(monkeypatch, [
+        {"status": _CplexStatus.infeasible},
+        {"status": _CplexStatus.infeasible, "farkas": ([-1., -1.], 1.)},
+    ])
+    problem = ProblemData("test", "contradiction", CONE, {
+        "q": np.zeros(1), "A": sp.csc_matrix([[1.], [-1.]]),
+        "b": np.array([0., -1.]), "cone": cone,
+    })
+    result = CPLEXSolverAdapter().solve(problem, tmp_path)
+    assert result.info["certificate_resolved"] is True
+    _assert_verdict(result, status.PRIMAL_INFEASIBLE, True)
+
+
+@pytest.mark.parametrize("cone,ray", [({"l": 1}, [1.]), ({"q": [1]}, [1., 1.])])
+def test_cplex_cone_lp_checks_ray_in_original_variables(monkeypatch, tmp_path, cone, ray):
+    from solver_benchmarks.solvers.cplex_adapter import CPLEXSolverAdapter
+
+    # min -x over x >= 0. In the scalar SOC formulation x and its slack both grow.
+    _install_fake_cplex(monkeypatch, [{"status": _CplexStatus.unbounded, "ray": ray}])
+    problem = ProblemData("test", "unbounded", CONE, {
+        "q": np.array([-1.]), "A": sp.csc_matrix([[-1.]]), "b": np.zeros(1), "cone": cone,
+    })
+    result = CPLEXSolverAdapter().solve(problem, tmp_path)
+    assert "certificate_resolved" not in result.info
+    _assert_verdict(result, status.DUAL_INFEASIBLE, True)

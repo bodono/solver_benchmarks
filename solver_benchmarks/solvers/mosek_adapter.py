@@ -13,10 +13,8 @@ infinity cutoff (``|bound| >= 1e19`` on the open side is infinite).
 
 An infeasibility claim carries MOSEK's certificate (the dual solution for a
 primal infeasibility certificate, the primal solution for a dual one),
-checked like every other adapter's; see :func:`_certificate_kkt`. Not run
-against a real MOSEK here (no licence on the development machine); the
-conversion follows MOSEK's documentation and is pinned by the fake in
-``tests/test_mosek_adapter_fake.py``.
+checked against the original problem. Cone problems use affine conic
+constraints for zero, nonnegative and second-order blocks.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ import scipy.sparse as sp
 from solver_benchmarks.analysis import kkt
 from solver_benchmarks.analysis.derive import worst_relative_residual
 from solver_benchmarks.core import status
-from solver_benchmarks.core.problem import QP, ProblemData
+from solver_benchmarks.core.problem import CONE, QP, ProblemData
 from solver_benchmarks.core.result import SolverResult
 
 from .base import (
@@ -52,6 +50,7 @@ from .base import (
     solver_import_failed,
     threads_or_default,
 )
+from .cone_layout import socp_data
 from .qp_split import (
     DUAL_CERTIFICATE_STATUSES,
     PRIMAL_CERTIFICATE_STATUSES,
@@ -74,9 +73,16 @@ MOSEK_QP_TOLERANCES = {
 }
 
 
+MOSEK_CONE_TOLERANCES = {
+    "MSK_DPAR_INTPNT_CO_TOL_PFEAS": 1e-8,
+    "MSK_DPAR_INTPNT_CO_TOL_DFEAS": 1e-8,
+    "MSK_DPAR_INTPNT_CO_TOL_REL_GAP": 1e-8,
+}
+
+
 class MosekSolverAdapter(SolverAdapter):
     solver_name = "mosek"
-    supported_problem_kinds = {QP}
+    supported_problem_kinds = {QP, CONE}
     solver_modules = ("mosek",)
 
     @classmethod
@@ -88,6 +94,8 @@ class MosekSolverAdapter(SolverAdapter):
         settings = dict(settings or {})
         refuse_settings(settings, EPS_ALIASES, "MOSEK", "set its own tolerances instead")
         given = {_param_name(key): value for key, value in settings.items()}
+        if problem_kind == CONE:
+            return loosest_tolerance(given, MOSEK_CONE_TOLERANCES)
         # A QP whose P is zero is an LP to MOSEK; when that is not known, the
         # looser of the two sets applies.
         if is_lp is None:
@@ -97,6 +105,16 @@ class MosekSolverAdapter(SolverAdapter):
         return loosest_tolerance(given, knobs)
 
     def solve(self, problem: ProblemData, artifacts_dir: Path) -> SolverResult:
+        socp = None
+        if problem.kind == CONE:
+            socp = socp_data(problem.cone, "MOSEK adapter")
+            if isinstance(socp, SolverResult):
+                return socp
+            if socp[0].count_nonzero():
+                return SolverResult(
+                    status=status.SKIPPED_UNSUPPORTED,
+                    info={"reason": "MOSEK affine cones require a linear objective"},
+                )
         try:
             import mosek
         except IMPORT_ERRORS as exc:
@@ -104,13 +122,9 @@ class MosekSolverAdapter(SolverAdapter):
                 "mosek", "Install with the mosek extra to use MOSEK", exc
             ) from exc
 
-        qp = problem.qp
-        q = np.asarray(qp["q"], dtype=float)
-        p_mat = sp.tril(sp.coo_matrix(qp["P"]), format="coo")
-        a_mat = sp.coo_matrix(qp["A"])
-        n = int(qp.get("n", int(q.shape[0])))
-        m = int(qp.get("m", a_mat.shape[0]))
-        lower, upper = normalize_qp_bounds(qp["l"], qp["u"])
+        data = problem.data
+        q = np.asarray(data["q"], dtype=float)
+        n = q.size
 
         # Wrap MOSEK Env / Task in `with` blocks so the C-level resources
         # and the streamprinter callback are released deterministically.
@@ -118,7 +132,6 @@ class MosekSolverAdapter(SolverAdapter):
         with mosek.Env() as env, env.Task() as task:
             translated, threads = _configure_mosek(task, env, self.settings, mosek)
 
-            task.appendcons(m)
             task.appendvars(n)
             # Set linear costs and free variable bounds in bulk; the
             # previous per-variable putvarbound loop was O(n) Python calls.
@@ -126,13 +139,18 @@ class MosekSolverAdapter(SolverAdapter):
                 task.putclist(list(range(n)), q.tolist())
                 task.putvarboundsliceconst(0, n, mosek.boundkey.fr, -np.inf, np.inf)
 
-            task.putaijlist(a_mat.row, a_mat.col, a_mat.data)
-            for row in range(m):
-                bound_key, l_val, u_val = _mosek_bound(lower[row], upper[row], mosek)
-                task.putconbound(row, bound_key, l_val, u_val)
-
-            if p_mat.nnz:
-                task.putqobj(p_mat.row, p_mat.col, p_mat.data)
+            if socp is not None:
+                _add_affine_cones(task, *socp[2:])
+            else:
+                a_mat = sp.coo_matrix(data["A"])
+                lower, upper = normalize_qp_bounds(data["l"], data["u"])
+                task.appendcons(a_mat.shape[0])
+                task.putaijlist(a_mat.row, a_mat.col, a_mat.data)
+                for row in range(a_mat.shape[0]):
+                    task.putconbound(row, *_mosek_bound(lower[row], upper[row], mosek))
+                p_mat = sp.tril(sp.coo_matrix(data["P"]), format="coo")
+                if p_mat.nnz:
+                    task.putqobj(p_mat.row, p_mat.col, p_mat.data)
             task.putobjsense(mosek.objsense.minimize)
 
             start = time.perf_counter()
@@ -151,7 +169,11 @@ class MosekSolverAdapter(SolverAdapter):
                 )
             elapsed = time.perf_counter() - start
 
-            soltype, kkt_dict, unavailable = _select_mosek_solution(task, mosek, qp)
+            if socp is None:
+                soltype, kkt_dict, unavailable = _select_mosek_solution(task, mosek, data)
+            else:
+                soltype = mosek.soltype.itr
+                kkt_dict, unavailable = _cone_solution(task, mosek, soltype, socp)
             raw_status = task.getsolsta(soltype) if task.solutiondef(soltype) else mosek.solsta.unknown
             mapped = _map_mosek_status(raw_status, termination_code, mosek)
             solver_reported_runtime = task.getdouinf(mosek.dinfitem.optimizer_time)
@@ -181,6 +203,51 @@ class MosekSolverAdapter(SolverAdapter):
                     **({"settings_translated": translated} if translated else {}),
                 },
             )
+
+
+def _add_affine_cones(task, a, b, cone):
+    """Put b - Ax in K. Reuse each domain across all blocks of the same size."""
+    m = a.shape[0]
+    task.appendafes(m)
+    entries = a.tocoo()
+    task.putafefentrylist(entries.row.astype(np.int64), entries.col, -entries.data)
+    task.putafegslice(0, m, b)
+    domains = []
+    if "z" in cone:
+        domains.append(task.appendrzerodomain(cone["z"]))
+    if "l" in cone:
+        domains.append(task.appendrplusdomain(cone["l"]))
+    soc = {}
+    for dim in cone.get("q", []):
+        if dim not in soc:
+            soc[dim] = task.appendrplusdomain(1) if dim == 1 else task.appendquadraticconedomain(dim)
+        domains.append(soc[dim])
+    task.appendaccsseq(domains, m, 0, None)
+
+
+def _cone_solution(task, mosek, soltype, socp):
+    """ACC multipliers already have the harness sign because F = -A."""
+    if not task.solutiondef(soltype):
+        return None, None
+    p, q, a, b, cone = socp
+    mapped = _map_mosek_status(task.getsolsta(soltype), None, mosek)
+    try:
+        if mapped in PRIMAL_CERTIFICATE_STATUSES:
+            y = np.asarray(task.getaccdotys(soltype))
+            if finite_point(y):
+                return kkt.cone_primal_infeasibility_cert(a, b, cone, y), None
+            return None, "MOSEK's certificate is not finite"
+        x = np.asarray(task.getxx(soltype))
+        if mapped in DUAL_CERTIFICATE_STATUSES:
+            if finite_point(x):
+                return kkt.cone_dual_infeasibility_cert(p, q, a, cone, x), None
+            return None, "MOSEK's certificate is not finite"
+        y = np.asarray(task.getaccdotys(soltype))
+    except mosek.Error as exc:
+        return None, f"no solution vectors from MOSEK: {exc}"
+    if not finite_point(x, y):
+        return None, None
+    return kkt.cone_residuals(p, q, a, b, cone, x, y, b - a @ x), None
 
 
 # MOSEK's iteration caps, set by the shared ``max_iter``.

@@ -95,9 +95,13 @@ celerybeat-schedule
 # Environments
 .env
 .venv
+uv.lock
 env/
 venv/
 ENV/
+
+# JetBrains project settings
+.idea/
 
 # Spyder project settings
 .spyderproject
