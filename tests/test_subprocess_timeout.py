@@ -384,7 +384,7 @@ def _timeout_run(monkeypatch, tmp_path: Path, repo_root: Path, *, timeout, worke
 def test_worker_is_killed_soon_after_the_time_limit(
     monkeypatch, tmp_path: Path, repo_root: Path, limit: float, kill_after: float
 ):
-    """The kill deadline adds a grace for start-up and loading equal to the
+    """The kill deadline adds a grace equal to the
     limit, between 5 and 30 s; a fixed 30 s let a 1 s limit run for 31 s."""
     from types import SimpleNamespace
 
