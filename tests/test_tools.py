@@ -920,7 +920,12 @@ def _sized(row: dict) -> dict:
 
 
 def test_make_campaign_families_are_the_families_make_figures_plots(make_campaign, make_figures):
-    assert set(make_campaign.FAMILIES) == set(make_figures.FAMILY_LIMIT)
+    figures_only = make_figures.FIGURES_ONLY_FAMILIES
+    assert set(make_campaign.FAMILIES) == set(make_figures.FAMILY_LIMIT) - figures_only
+    assert figures_only <= set(make_figures.FAMILY_LIMIT)
+    # infsdp's runs solve SDPLIB's infeasible SDPs with the SDP family's solvers and limit.
+    assert make_figures.FAMILY_LIMIT["infsdp"] == make_figures.FAMILY_LIMIT["sdp"] == make_campaign.SDP_TIMEOUT
+    assert set(make_figures.FAMILY_TITLES) == set(make_figures.FAMILY_LIMIT)
     # The lp family's figures leave out the Mittelmann set (it is lpbig's),
     # so the lp family must not spend shards on it.
     for family, dropped in make_figures.FAMILY_DROP_DATASETS.items():
@@ -1202,7 +1207,8 @@ def test_make_figures_counts_a_solve_past_the_nominal_limit_as_a_failure(make_fi
     assert solved == {"piqp_1e-4": 1, "clarabel_1e-4": 1}
 
 
-def test_make_figures_use_run_marks_the_substituted_run(make_figures, tmp_path, monkeypatch):
+@pytest.mark.parametrize("run_tags", [True, False], ids=["run-tags", "no-run-tags"])
+def test_make_figures_use_run_marks_the_substituted_run(make_figures, tmp_path, monkeypatch, run_tags):
     rows = []
     for problem in ("a", "b"):
         rows += [
@@ -1216,17 +1222,130 @@ def test_make_figures_use_run_marks_the_substituted_run(make_figures, tmp_path, 
     run_dir = _write_run(tmp_path / "run", rows)
     out_dir = tmp_path / "figs"
     monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"lp={run_dir}", "--tol-tag", "1e-4",
-                                      "--use-run", "clarabel=1e-6", "--no-size-lookup"])
+                                      "--use-run", "clarabel=1e-6", "--no-size-lookup",
+                                      *([] if run_tags else ["--no-run-tags"])])
 
     make_figures.main()
 
     summary = pd.read_csv(out_dir / "geomean_summary.csv", dtype={"source_run": str})
     rows = summary[summary["subset"] == "all"].set_index("solver_id")
-    assert rows.loc["clarabel_1e-4", "label"] == "Clarabel (1e-6)"
+    # --no-run-tags drops the tag from the label (the figures draw the same
+    # label); source_run names the run either way.
+    assert rows.loc["clarabel_1e-4", "label"] == ("Clarabel (1e-6)" if run_tags else "Clarabel")
+    assert make_figures.solver_label("clarabel_1e-4") == rows.loc["clarabel_1e-4", "label"]
     assert rows.loc["clarabel_1e-4", "source_run"] == "1e-6"
     assert rows.loc["clarabel_1e-4", "run_time_seconds"] == pytest.approx(1.0)
     assert rows.loc["highs_1e-4", "label"] == "HiGHS"
     assert rows.loc["highs_1e-4", "source_run"] == "1e-4"
+
+
+def _bar_order_run(run_dir: Path) -> Path:
+    """clarabel solves 3 of 4 problems in 0.01 s each and fails the fourth;
+    piqp and highs solve all 4, in 100 s and 200 s each. clarabel has the
+    lowest shifted geometric mean (about 21 s, its failure charged 900 s),
+    piqp and highs the most solves."""
+    rows = []
+    for problem in ("a", "b", "c", "d"):
+        clarabel = (status.TIME_LIMIT, 300.0) if problem == "d" else (status.OPTIMAL, 0.01)
+        for solver_id, (row_status, seconds) in (("clarabel_1e-4", clarabel), ("piqp_1e-4", (status.OPTIMAL, 100.0)),
+                                                 ("highs_1e-4", (status.OPTIMAL, 200.0))):
+            rows.append(_sized({"dataset": "lp", "problem": problem, "solver_id": solver_id, "status": row_status,
+                                "run_time_seconds": seconds}))
+    return _write_run(run_dir, rows)
+
+
+@pytest.mark.parametrize("options, expected", [
+    ([], ["clarabel_1e-4", "piqp_1e-4", "highs_1e-4"]),
+    (["--bar-order", "sgm"], ["clarabel_1e-4", "piqp_1e-4", "highs_1e-4"]),
+    (["--bar-order", "rank"], ["piqp_1e-4", "highs_1e-4", "clarabel_1e-4"]),
+], ids=["default", "sgm", "rank"])
+def test_make_figures_bar_order(make_figures, tmp_path, monkeypatch, options, expected):
+    # geomean_summary.csv lists each table's rows in the order of its bars, top first.
+    run_dir = _bar_order_run(tmp_path / "run")
+    out_dir = tmp_path / "figs"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"lp={run_dir}", "--no-size-lookup", *options])
+
+    make_figures.main()
+
+    summary = pd.read_csv(out_dir / "geomean_summary.csv")
+    for subset in ("all", "largest"):
+        assert list(summary.loc[summary["subset"] == subset, "solver_id"]) == expected, subset
+
+
+def test_order_bars_keeps_the_given_order_of_solvers_equal_on_both_keys(make_figures):
+    gm = pd.DataFrame({"solver_id": ["b", "a", "c"], "run_time_seconds": [2.0, 2.0, 1.0],
+                       "success_count": [5, 5, 4]})
+    assert list(make_figures.order_bars(gm, "rank")["solver_id"]) == ["b", "a", "c"]
+    assert list(make_figures.order_bars(gm, "sgm")["solver_id"])[0] == "c"
+    with pytest.raises(ValueError, match="bar order"):
+        make_figures.order_bars(gm, "time")
+
+
+@pytest.mark.parametrize("lp_all", [False, True], ids=["default", "lp-all"])
+def test_make_figures_lp_all_keeps_the_miplib_v1_only_instances(make_figures, tmp_path, monkeypatch, capsys,
+                                                                 lp_all):
+    run_dir = _write_run(tmp_path / "run", [
+        _sized({"dataset": dataset, "problem": problem, "solver_id": "highs_1e-4", "status": status.OPTIMAL,
+                "run_time_seconds": 1.0})
+        for dataset, problem in (("netlib", "afiro"), ("miplib_relax", "air03"), ("miplib_relax", "n9-3"),
+                                 ("miplib_relax", "toll-like"))
+    ])
+    out_dir = tmp_path / "figs"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"lp={run_dir}", "--no-size-lookup",
+                                      *(["--lp-all"] if lp_all else [])])
+
+    make_figures.main()
+
+    n = 4 if lp_all else 2
+    assert f"lp 1e-4: {n} problems" in capsys.readouterr().out
+    summary = pd.read_csv(out_dir / "geomean_summary.csv")
+    assert summary.loc[summary["subset"] == "all", "success_count"].tolist() == [n]
+    # The option changes no other family's filters and leaves the defaults as they were.
+    sdp = pd.DataFrame([{"dataset": "sdplib", "problem": p, "solver_id": "scs_cpu_1e-4"} for p in ("infp1", "truss1")])
+    assert make_figures.family_rows(sdp, "sdp", lp_all=True)["problem"].tolist() == ["truss1"]
+    assert make_figures.FAMILY_DROP_PROBLEMS["lp"] == set(make_figures.MIPLIB_V1_ONLY)
+
+
+@pytest.mark.parametrize("family, title, solved", [
+    ("infsdp", "SDPLIB infeasible SDPs", 2),
+    ("infeas", "Netlib infeasible LPs", 1),
+])
+def test_make_figures_plots_sdplib_infeasible_sdps_at_the_sdp_limit(make_figures, tmp_path, monkeypatch, family,
+                                                                     title, solved):
+    # A certificate returned after 600 s is inside infsdp's 900 s limit (the
+    # SDP family's) and late under the infeasible Netlib LPs' 300 s.
+    expected = {"metadata.expected_status": status.EXPECT_INFEASIBLE}
+    run_dir = _write_run(tmp_path / "run", [
+        _sized({"dataset": "sdplib_infeasible", "problem": problem, "solver_id": "scs_cpu_1e-4",
+                "status": status.PRIMAL_INFEASIBLE, "run_time_seconds": seconds, **expected})
+        for problem, seconds in (("infp1", 1.0), ("infp2", 600.0))
+    ])
+    titles = []
+    monkeypatch.setattr(make_figures, "plot_profile", lambda df, figure_title, path: titles.append(figure_title))
+    out_dir = tmp_path / "figs"
+    # Statuses as reported: the family's limit, not certificate checking, is under test.
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"{family}={run_dir}", "--no-size-lookup",
+                                      "--unverified"])
+
+    make_figures.main()
+
+    assert titles[0] == f"{title}, tolerance 1e-4, 2 problems"
+    summary = pd.read_csv(out_dir / "geomean_summary.csv")
+    row = summary[summary["subset"] == "all"].iloc[0]
+    assert row["success_count"] == solved
+    assert row["max_value"] == make_figures.FAILURE_PENALTY_FACTOR * make_figures.FAMILY_LIMIT[family]
+
+
+def test_family_titles_match_the_data_sets_the_figures_keep(make_figures, make_campaign):
+    # The fallback title of a family named after its data sets is the title
+    # its full data give, after the family drops datasets (the qp family's
+    # said "and MPC QPs" while its figures drop MPC).
+    for family in make_figures.FAMILY_NOUN:
+        ids = [dataset["id"] for dataset in make_campaign.FAMILIES[family]]
+        ids += sorted(make_figures.FAMILY_DROP_DATASETS.get(family, ()))
+        df = pd.DataFrame({"dataset": ids, "problem": "p", "solver_id": "scs_cpu_1e-4"})
+        kept = make_figures.family_rows(df, family)
+        assert make_figures.sets_title(family, kept) == make_figures.FAMILY_TITLES[family], family
 
 
 def _verified_run(run_dir: Path, rows: list[dict]) -> Path:
