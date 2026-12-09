@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from solver_benchmarks.core import status, warmup
+from solver_benchmarks.core import solve_start, status, warmup
 from solver_benchmarks.core.config import parse_run_config
 from solver_benchmarks.core.problem import CONE, QP, ProblemData, ProblemSpec, cone_row_count
 from solver_benchmarks.core.result import ProblemResult, SolverResult
@@ -286,7 +286,6 @@ def test_run_imports_the_modules_then_solves_the_tiny_problem_with_the_solves_se
     assert (record["tiny_status"], record["tiny_iterations"]) == (status.OPTIMAL, 3)
     assert record["seconds"] >= record["tiny_solve_seconds"] >= record["tiny_run_time_seconds"] >= 0
     assert warmup.read_state(state) == {"state": warmup.DONE, "record": json.loads(json.dumps(record))}
-    assert warmup.finished_seconds(state) == pytest.approx(record["seconds"])
 
 
 def test_the_tiny_solve_writes_nothing_where_the_run_keeps_its_files(fake, tmp_path, capfd):
@@ -373,15 +372,38 @@ def test_an_adapter_without_the_hooks_is_warmed_by_the_tiny_solve(tmp_path):
 
 def test_state_file_reading_is_forgiving(tmp_path):
     path = tmp_path / warmup.STATE_FILE
-    assert warmup.read_state(path) is None and warmup.finished_seconds(path) is None
+    assert warmup.read_state(path) is None
     path.write_text("{not json")
     assert warmup.read_state(path) is None
+    path.write_text("[1, 2]")
+    assert warmup.read_state(path) is None
     warmup.write_state(path, {"state": warmup.RUNNING, "part": "tiny_solve"})
-    assert warmup.finished_seconds(path) is None
-    warmup.write_state(path, {"state": warmup.DONE, "record": {"seconds": "x"}})
-    assert warmup.finished_seconds(path) is None
-    warmup.write_state(path, {"state": warmup.DONE, "record": {"seconds": 0.25}})
-    assert warmup.finished_seconds(path) == 0.25
+    assert warmup.read_state(path) == {"state": warmup.RUNNING, "part": "tiny_solve"}
+
+
+def test_the_time_before_the_solve_is_read_forgivingly(tmp_path):
+    path = tmp_path / solve_start.STATE_FILE
+    launched = time.time() - 10.0
+    assert solve_start.seconds_before(path, launched) is None  # not there yet
+    path.write_text("{not json")
+    assert solve_start.seconds_before(path, launched) is None
+    for bad in ("x", True, None, float("nan")):
+        warmup.write_state(path, {"wall_time": bad})
+        assert solve_start.seconds_before(path, launched) is None
+    warmup.write_state(path, {"wall_time": launched + 4.0})
+    assert solve_start.seconds_before(path, launched) == pytest.approx(4.0)
+    # A clock stepped back gives no extension, and never more than the time since the launch.
+    warmup.write_state(path, {"wall_time": launched - 5.0})
+    assert solve_start.seconds_before(path, launched) == 0.0
+    warmup.write_state(path, {"wall_time": launched + 1e6})
+    assert solve_start.seconds_before(path, launched) == pytest.approx(10.0, abs=1.0)
+    solve_start.mark(path)
+    assert solve_start.seconds_before(path, launched) == pytest.approx(10.0, abs=1.0)
+    # Nor more than the time the runner waited (a clock stepped forward).
+    warmup.write_state(path, {"wall_time": launched + 4.0})
+    assert solve_start.seconds_before(path, launched, at_most=3.0) == pytest.approx(3.0)
+    assert solve_start.seconds_before(path, launched, at_most=-1.0) == 0.0
+    assert solve_start.seconds_before(path, launched, at_most=60.0) == pytest.approx(4.0)
 
 
 def test_the_state_file_names_the_part_that_is_running(fake, tmp_path, monkeypatch):
@@ -478,6 +500,39 @@ def test_the_worker_warms_up_before_the_timed_solve_and_records_it(fake, repo_ro
     assert state["state"] == warmup.DONE and state["record"]["complete"] is True
 
 
+def test_the_worker_marks_the_start_of_the_solve_after_loading_and_the_warm_up(fake, repo_root, tmp_path, monkeypatch):
+    """The runner's deadline counts from the mark (core/solve_start.py): it
+    is written after the problem is loaded and the warm-up has finished, just
+    before the adapter's solve."""
+    seen: dict = {}
+
+    class Watching(fake):
+        def solve(self, problem, artifacts_dir):
+            if problem.dataset_id != "warmup":
+                seen["mark"] = warmup.read_state(artifacts_dir / solve_start.STATE_FILE)
+                seen["warmup"] = warmup.read_state(artifacts_dir / warmup.STATE_FILE)
+                seen["called"] = time.time()
+            return super().solve(problem, artifacts_dir)
+
+    monkeypatch.setitem(SOLVERS, "warmup_fake", Watching)
+    fake.behaviour = {"warmup": {"sleep": 0.2}}
+    began = time.time()
+
+    record = run_payload(_payload(repo_root, tmp_path, warmup=True)).to_record()
+
+    assert record["status"] == status.OPTIMAL
+    assert seen["warmup"]["state"] == warmup.DONE
+    assert began + 0.2 <= seen["mark"]["wall_time"] <= seen["called"]
+
+
+def test_the_worker_marks_the_start_of_the_solve_without_the_warm_up(fake, repo_root, tmp_path):
+    run_payload(_payload(repo_root, tmp_path, warmup=False))
+
+    artifacts = tmp_path / "artifacts"
+    assert not (artifacts / warmup.STATE_FILE).exists()
+    assert isinstance(warmup.read_state(artifacts / solve_start.STATE_FILE)["wall_time"], float)
+
+
 def test_the_timed_solve_gets_the_settings_as_configured(fake, repo_root, tmp_path):
     payload = _payload(repo_root, tmp_path, warmup=True)
     payload["solver"]["settings"] = {"verbose": True, "threads": 2}
@@ -552,7 +607,7 @@ def test_scs_warm_up_end_to_end(repo_root, tmp_path, capfd):
     assert warmup_record["imported_during_solve"] == []
     # Only the real solve's files: SCS's CSV log and the worker's trace.
     assert sorted(path.name for path in (tmp_path / "artifacts").iterdir()) == [
-        "scs_trace.csv", "trace.jsonl", warmup.STATE_FILE,
+        "scs_trace.csv", solve_start.STATE_FILE, "trace.jsonl", warmup.STATE_FILE,
     ]
     # SCS prints its banner once per verbose solve: the real one only.
     assert capfd.readouterr().out.count("SCS v") == 1
@@ -677,17 +732,48 @@ def test_a_timeout_after_the_warm_up_keeps_its_record_and_says_how_long_was_adde
 
     assert len(worker.payloads) == 1
     assert result.status == status.TIME_LIMIT
-    assert "plus the warm-up's 0.3 s" in result.error
+    assert result.error.endswith("plus 5 s grace plus the 0.3 s before its solve started")
     assert result.metadata["warmup"] == done["record"]
 
 
-def test_the_runner_gives_the_worker_the_warm_ups_time(fake, tmp_path, repo_root, monkeypatch):
+def test_the_runner_gives_the_worker_its_time_before_the_solve(fake, tmp_path, repo_root, monkeypatch):
     worker = _ScriptedWorker([{"result": True}])
+    began = time.time()
     _run_one(tmp_path, repo_root, worker, monkeypatch, timeout=5)
-    state = Path(worker.payloads[0]["artifacts_dir"]) / warmup.STATE_FILE
-    assert worker.extra_time() is None  # no state: nothing added
-    warmup.write_state(state, {"state": warmup.DONE, "record": {"seconds": 0.75}})
-    assert worker.extra_time() == 0.75
+    artifacts = Path(worker.payloads[0]["artifacts_dir"])
+    assert worker.extra_time() is None  # the solve has not started: nothing added
+    # A finished warm-up alone adds nothing: the deadline waits for the solve's start.
+    warmup.write_state(artifacts / warmup.STATE_FILE, {"state": warmup.DONE, "record": {"seconds": 0.75}})
+    assert worker.extra_time() is None
+    warmup.write_state(artifacts / solve_start.STATE_FILE, {"wall_time": began + 3600.0})
+    assert 0.0 <= worker.extra_time() <= time.time() - began  # capped at the time since the launch
+    solve_start.mark(artifacts / solve_start.STATE_FILE)
+    assert 0.0 <= worker.extra_time() <= time.time() - began
+    # A clock stepped forward an hour before the mark: the extension is at
+    # most the time the runner waited, the timeout (5 s plus 5 s grace).
+    stepped = time.time() + 7200.0
+    monkeypatch.setattr(solve_start, "time", SimpleNamespace(time=lambda: stepped))
+    warmup.write_state(artifacts / solve_start.STATE_FILE, {"wall_time": began + 3600.0})
+    assert worker.extra_time() == pytest.approx(10.0)
+
+
+def test_a_new_worker_does_not_see_the_last_ones_solve_start(fake, tmp_path, repo_root, monkeypatch):
+    """A worker re-run after a warm-up failure starts with no mark: the first
+    worker's would extend the second's deadline by the wrong time."""
+    seen = []
+
+    class Leaving(_ScriptedWorker):
+        def __call__(self, cmd, **kwargs):
+            artifacts = Path(json.loads(Path(cmd[-1]).read_text())["artifacts_dir"])
+            seen.append((artifacts / solve_start.STATE_FILE).exists())
+            result = super().__call__(cmd, **kwargs)
+            solve_start.mark(artifacts / solve_start.STATE_FILE)
+            return result
+
+    worker = Leaving([{"state": RUNNING_TINY, "returncode": -11}, {"result": True}])
+    _run_one(tmp_path, repo_root, worker, monkeypatch)
+
+    assert seen == [False, False]
 
 
 def test_a_run_without_the_warm_up_tells_the_worker(fake, tmp_path, repo_root, monkeypatch):
@@ -701,9 +787,9 @@ def test_a_run_without_the_warm_up_tells_the_worker(fake, tmp_path, repo_root, m
     assert result.status == status.WORKER_ERROR
 
 
-def test_the_timeout_is_extended_by_the_finished_warm_up(tmp_path, repo_root):
+def test_the_timeout_is_extended_by_the_time_before_the_solve(tmp_path, repo_root):
     """The real subprocess wait: a worker past its timeout runs on for the
-    time its warm-up took, and is killed after that."""
+    time it took before its solve started, and is killed after that."""
     from solver_benchmarks.core.runner import _run_subprocess
 
     def run(sleep, extra):
@@ -722,8 +808,9 @@ def test_the_timeout_is_extended_by_the_finished_warm_up(tmp_path, repo_root):
 # --- the runner with real workers ------------------------------------------------------
 
 # An adapter that dies (SIGSEGV) or hangs in the warm-up's tiny solve and
-# solves the real problem at once, registered in every worker by a
-# sitecustomize on PYTHONPATH (as test_worker_lifecycle.py's solvers are).
+# solves the real problem at once, or (mode "slow_start") takes 2.5 s to
+# build and 7.5 s to solve, registered in every worker by a sitecustomize on
+# PYTHONPATH (as test_worker_lifecycle.py's solvers are).
 _CRASHY = textwrap.dedent(
     """
     import os, signal, time
@@ -739,11 +826,19 @@ _CRASHY = textwrap.dedent(
         def requested_tolerance(cls, settings, **kwargs):
             return loosest_tolerance({}, {"eps": 1e-4})
 
+        def __init__(self, settings=None):
+            super().__init__(settings)
+            if self.settings.get("mode") == "slow_start":
+                time.sleep(2.5)
+
         def solve(self, problem, artifacts_dir):
-            if problem.dataset_id == "warmup":
-                if self.settings["mode"] == "segv":
+            mode = self.settings["mode"]
+            if problem.dataset_id == "warmup" and mode in ("segv", "hang"):
+                if mode == "segv":
                     os.kill(os.getpid(), signal.SIGSEGV)
                 time.sleep(600)
+            if problem.dataset_id != "warmup" and mode == "slow_start":
+                time.sleep(7.5)
             return SolverResult(
                 status="optimal", objective_value=0.0, iterations=1, run_time_seconds=0.001,
                 info={"settings": dict(self.settings)},
@@ -823,6 +918,26 @@ def test_a_real_worker_hung_in_the_tiny_solve_is_run_again_cold(crashy, tmp_path
 
     _assert_rerun_cold(rows, events, "the worker was still in the warm-up (tiny_solve) at its timeout")
     assert time.monotonic() - began >= 6.0
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(600)
+def test_a_real_worker_slow_to_reach_its_solve_still_gets_the_whole_limit(crashy, tmp_path):
+    """The deadline counts from the start of the solve: with a 4 s limit
+    (deadline 9 s: the 5 s minimum grace), a worker that takes 5 s and more to
+    reach its solve (building the adapter twice, 2.5 s each, for the solve and
+    the warm-up's tiny solve, plus its start-up) and then solves in 7.5 s runs
+    past 12.5 s from its launch, later than a deadline counted from the
+    launch even with the warm-up's time added (about 11.5 s: the runner
+    before solve_start.py killed it there), and is not killed."""
+    began = time.monotonic()
+    rows, _ = _run_crashy(tmp_path, "slow_start", timeout=4)
+
+    (row,) = rows
+    assert row["status"] == status.OPTIMAL, row.get("error")
+    assert time.monotonic() - began >= 12.5
+    artifacts = Path(row["artifact_dir"])
+    assert isinstance(warmup.read_state(artifacts / solve_start.STATE_FILE)["wall_time"], float)
 
 
 # --- not fully warmed rows: the runner's and the analysis's warnings, and resume -----

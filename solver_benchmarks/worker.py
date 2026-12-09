@@ -11,7 +11,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from solver_benchmarks.core import status, warmup
+from solver_benchmarks.core import solve_start, status, warmup
 from solver_benchmarks.core.atomic import atomic_write_text
 from solver_benchmarks.core.environment import runtime_metadata
 from solver_benchmarks.core.parent_watch import watch_parent
@@ -104,6 +104,8 @@ def run_payload(payload: dict) -> ProblemResult:
         # timed region: see core/warmup.py. The record says what ran.
         warmup_record = _warm_up(payload, solver, problem, artifacts_dir)
         before_solve = set(sys.modules.copy())
+        # The runner's deadline counts from here (core/solve_start.py).
+        solve_start.mark(artifacts_dir / solve_start.STATE_FILE)
         try:
             solver_result = solver.solve(problem, artifacts_dir)
         finally:

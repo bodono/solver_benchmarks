@@ -26,7 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from solver_benchmarks.core import status, warmup
+from solver_benchmarks.core import solve_start, status, warmup
 from solver_benchmarks.core.config import (
     DatasetConfig,
     RunConfig,
@@ -63,9 +63,11 @@ from solver_benchmarks.solvers.base import (
 )
 
 # Bounds of the grace added on top of the configured timeout before the
-# worker is force-killed (see _subprocess_timeout). The grace covers worker
-# start-up and problem loading, and lets solvers that honor their own
-# internal time limit return a partial result (status, iterations,
+# worker is force-killed (see _subprocess_timeout). The deadline counts from
+# the start of the solve (core/solve_start.py). What the adapter does outside
+# its own timer (converting the problem, the returned point's residuals)
+# counts against the limit and the grace; the grace lets solvers that honor
+# their own internal time limit return a partial result (status, iterations,
 # residuals) instead of being killed mid-return.
 SUBPROCESS_TIMEOUT_GRACE_SECONDS = 30.0
 SUBPROCESS_TIMEOUT_MIN_GRACE_SECONDS = 5.0
@@ -1324,15 +1326,20 @@ def _run_one(
     cmd = [
         sys.executable, "-P", "-m", "solver_benchmarks.worker", "--payload", str(payload_path)
     ]
-    # The worker's warm-up (core/warmup.py) reports its progress here. Its
-    # time does not count against the timeout: once it has finished, the
-    # runner adds it to the deadline.
+    # The worker's warm-up (core/warmup.py) reports its progress here, so that
+    # a worker that ends inside it can be run again without it.
     warmup_state = artifacts_dir / warmup.STATE_FILE
+    # The worker says here when its solve starts. Its time before that
+    # (start-up, loading the problem, the warm-up) does not count against
+    # the timeout: the runner adds it to the deadline (core/solve_start.py).
+    solve_state = artifacts_dir / solve_start.STATE_FILE
 
     def launch():
         atomic_write_text(payload_path, json.dumps(payload, indent=2, default=str))
         warmup_state.unlink(missing_ok=True)
+        solve_state.unlink(missing_ok=True)
         _emit_progress(stream_output, f"starting {problem.name} with {solver_config.id}")
+        launched_at = time.time()
         return _run_subprocess(
             cmd,
             cwd=repo_root,
@@ -1341,7 +1348,7 @@ def _run_one(
             stderr_path=artifacts_dir / "stderr.log",
             stream_output=stream_solver_output,
             env=worker_thread_environ(solver_config.settings),
-            extra_time=lambda: warmup.finished_seconds(warmup_state),
+            extra_time=lambda: solve_start.seconds_before(solve_state, launched_at, subprocess_timeout),
         )
 
     worker_result_path = artifacts_dir / "worker_result.json"
@@ -1402,9 +1409,8 @@ def _run_one(
             run_time_seconds=time_limit,
             error=(
                 f"Worker killed after {subprocess_timeout + extra:g} s: timeout_seconds="
-                f"{time_limit:g} plus {subprocess_timeout - time_limit:g} s grace "
-                "for start-up and loading"
-                + (f" plus the warm-up's {extra:g} s" if extra else "")
+                f"{time_limit:g} plus {subprocess_timeout - time_limit:g} s grace"
+                + (f" plus the {extra:g} s before its solve started" if extra else "")
                 if subprocess_timeout is not None and time_limit is not None
                 else "Worker killed after the subprocess timeout"
             ),
@@ -1528,10 +1534,13 @@ def _worker_exit_message(returncode: int | None, stderr: str | None) -> str:
 def _subprocess_timeout(time_limit: float | None) -> float | None:
     """Seconds after which the worker's process group is killed.
 
-    The clock starts with the worker process, so it also covers interpreter
-    start, imports and problem loading; a solver honouring its own time
-    limit also needs a moment to return. The grace for that equals the
-    limit, at least SUBPROCESS_TIMEOUT_MIN_GRACE_SECONDS and at most
+    The clock starts with the worker process; once it runs out, the runner
+    adds the worker's time before its solve (start-up, imports, loading the
+    problem, the warm-up: core/solve_start.py), so the deadline counts from
+    the start of the solve. What the adapter does outside its own timer
+    counts against the limit and the grace, and a solver honouring its own
+    time limit needs a moment to return. The grace equals the limit, at least
+    SUBPROCESS_TIMEOUT_MIN_GRACE_SECONDS and at most
     SUBPROCESS_TIMEOUT_GRACE_SECONDS. A fixed 30 s grace let a solve with a
     1 s limit run for 31 s.
     """
@@ -1902,8 +1911,9 @@ def _run_subprocess(
 
     ``env`` adds variables to the worker's environment (the thread caps).
     ``extra_time``, called once when ``timeout`` runs out, gives seconds the
-    worker may run on (the time its warm-up took, which is not the solve's);
-    None or 0 for none. The result's ``extra_seconds`` is what was added.
+    worker may run on (its time before the solve started, which is not the
+    solve's); None or 0 for none. The result's ``extra_seconds`` is what was
+    added.
     The worker also gets the harness's import roots on PYTHONPATH and a
     private temporary directory as TMPDIR / TEMP / TMP, which is removed
     with everything in it once the worker's process group is gone, however

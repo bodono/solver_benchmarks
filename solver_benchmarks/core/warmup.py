@@ -82,7 +82,8 @@ worker is handled by the runner (``runner._run_one``): it reads this
 module's state file (``STATE_FILE``), and when the worker ended before the
 warm-up finished it runs the solve again in a new worker without the
 warm-up; that row records why. The warm-up's time is not in
-``run_time_seconds``, and the runner adds it to the worker's timeout.
+``run_time_seconds``, and like the rest of the worker's time before the solve
+it does not count against the worker's deadline (core/solve_start.py).
 
 A row's ``metadata.warmup`` says whether its timed region was warmed
 (``timing_category``); the runner, at the end of a run, and the analysis
@@ -569,8 +570,10 @@ def not_warmed_warning(counts: Mapping[str, int]) -> str | None:
 
 
 def write_state(path: Path | None, state: dict[str, Any]) -> None:
-    """Write the warm-up's progress for the runner; a failure is ignored (the
-    runner then reads no state, as for a worker that died before the warm-up).
+    """Write the warm-up's progress (or the solve's start, core/solve_start.py)
+    for the runner; a failure is ignored (the runner then reads no state, as
+    for a worker that died before the warm-up, or that never reached its
+    solve: its deadline counts from its launch).
 
     Atomic (a temporary file renamed over ``path``) but not synced to disk:
     only the runner, which outlives the worker, reads it, so a power loss
@@ -597,18 +600,6 @@ def read_state(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return state if isinstance(state, dict) else None
-
-
-def finished_seconds(path: Path) -> float | None:
-    """How long a finished warm-up took, from its state file; None while it
-    runs, or without one. The runner adds it to the worker's timeout."""
-    state = read_state(path)
-    if not state or state.get("state") != DONE:
-        return None
-    seconds = (state.get("record") or {}).get("seconds")
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
-        return None
-    return max(0.0, float(seconds))
 
 
 # The null device the tiny solve's standard output goes to, opened once per

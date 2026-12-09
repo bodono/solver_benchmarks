@@ -714,10 +714,11 @@ which part the first worker ended; that worker's output is kept as
 `stdout.warmup_failure.log` and `stderr.warmup_failure.log`); if the second
 worker fails too, the `worker_error` row names both. A hang costs the worker's
 whole timeout before the second worker starts. The deadline can also fall in
-the warm-up when loading the problem took the whole time limit and grace, in
-which case the solve would have had no time either. The warm-up's time is not
-in `run_time_seconds`, and it does not count against the worker's timeout:
-once it has finished, the runner adds its duration to the deadline.
+the warm-up when loading the problem took the whole time limit and grace: a
+worker that has not reached its solve by then is killed, so that a hang before
+the solve is bounded. The warm-up's time is not in `run_time_seconds`, and it
+does not count against the worker's timeout: the deadline counts from the
+start of the solve (see `run.timeout_seconds` below).
 
 Rows that were not fully warmed are named, never dropped. At the end of a run
 the runner logs a warning (in `events.jsonl` and on the terminal) that counts
@@ -834,7 +835,7 @@ as YAML 1.2 and JSON read them:
 | `run.parallelism` | Number of concurrent subprocess solves. |
 | `run.resume` | If true, completed `(dataset, problem, solver_id)` triples whose solve settings match the config are not rerun (see [Running Benchmarks](#running-benchmarks)). If false, `bench run --run-dir` refuses a directory that already has results for the config's datasets and solvers. |
 | `run.max_worker_error_retries` | Maximum retries of a compatible `worker_error` result across resumes; default 2, 0 disables retries. Increase it to retry again after fixing a persistent failure. |
-| `run.timeout_seconds` | Default time limit per solve, in seconds; `0` or unset means none. The runner enforces it; it is not passed to the solver (set the solver's own time-limit setting for that). A worker still running after the limit plus a grace for start-up and problem loading (equal to the limit, at least 5 s and at most 30 s), plus the time its [warm-up](#warm-up) took, is killed, and the solve is recorded as `time_limit` with `run_time_seconds` equal to the limit. A solve that returns an optimal, inaccurate or infeasibility status after the limit is recorded as `time_limit` too, with the solver's status kept in `info.status_before_timeout` and its objective moved to `info.objective_before_timeout`. Every result returned after the limit, whatever its status, carries `info.exceeded_time_limit`, and the KKT verification never promotes it. A solver stopped by its own time limit returns slightly after that limit, so when its limit equals `timeout_seconds` its time-limit stops are over the limit and are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. |
+| `run.timeout_seconds` | Default time limit per solve, in seconds; `0` or unset means none. The runner enforces it; it is not passed to the solver (set the solver's own time-limit setting for that). A worker still running after the limit plus a grace (equal to the limit, at least 5 s and at most 30 s), counted from the start of its solve, is killed: its time before the solve (start-up, loading the problem, the [warm-up](#warm-up)) does not count, while what the adapter does outside its own timer inside its solve (converting the problem, the residuals of the returned point) does, so an adapter whose untimed work takes longer than the grace can be killed before its solver's own limit. A worker that has not reached its solve by the limit plus the grace, counted from its launch, is killed then, so that a hang in loading or the warm-up is bounded. A killed worker's solve is recorded as `time_limit` with `run_time_seconds` equal to the limit. A solve that returns an optimal, inaccurate or infeasibility status after the limit is recorded as `time_limit` too, with the solver's status kept in `info.status_before_timeout` and its objective moved to `info.objective_before_timeout`. Every result returned after the limit, whatever its status, carries `info.exceeded_time_limit`, and the KKT verification never promotes it. A solver stopped by its own time limit returns slightly after that limit, so when its limit equals `timeout_seconds` its time-limit stops are over the limit and are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. |
 | `run.auto_prepare_data` | If true, prepare the missing requested data before listing and solving: the problems `include` names, else those `dataset_options.subset` names (for the datasets whose subset takes problem names), else the dataset's small default subset. Problems already present are not requested again, and a failed preparation stops the run with an error naming the dataset. The details are under [Supported Datasets](#supported-datasets). |
 | `run.fail_on_unsupported` | If true, an unsupported solver/problem combination fails the run instead of being recorded as `skipped_unsupported`: a problem kind the solver does not take, a problem the adapter reports it cannot take (the row is written, then the run stops), and a solver that is not installed (the run stops before solving anything). See [Supported Solvers](#supported-solvers). Default false. |
 | `run.warmup` | If true (the default), each worker warms up before the solve's timed region: it imports the solver's modules, warms the GPU for a GPU solve and solves a tiny problem of the same form with the same settings, so `run_time_seconds` leaves out the one-time cost of a process's first solve (see [Warm-up](#warm-up)). Set it to false only to measure that cost; rows recorded without it are not comparable with rows recorded with it. Recorded in each row as `metadata.warmup.enabled`; a resume with it changed is refused. |
@@ -1569,6 +1570,7 @@ results/netlib_feasible_example_2026-04-26_14-03-27_UTC/
           stdout.log
           stderr.log
           warmup.json
+          solve_start.json
           worker_result.json
           result.json
           trace.jsonl
@@ -1594,6 +1596,7 @@ Files:
 | `stdout.log` | Everything emitted to subprocess stdout during a solve. |
 | `stderr.log` | Everything emitted to subprocess stderr during a solve. |
 | `warmup.json` | The worker's [warm-up](#warm-up) progress (`running` and the part, then `done` and its record), which the runner reads when a worker ends without a result. Absent with `run.warmup: false`, and on a row solved again without the warm-up (the first worker's file is removed when the second starts; the row's `metadata.warmup.notes` say where it ended). |
+| `solve_start.json` | The wall-clock time at which the worker called the adapter's solve, which the runner reads at the worker's deadline so that the deadline counts from the start of the solve (see `run.timeout_seconds`). Absent when the worker ended before its solve; removed when a new worker starts in the directory. |
 | `stdout.warmup_failure.log` / `stderr.warmup_failure.log` | Only when a worker ended inside its warm-up: that worker's output, kept before the solve runs again without the warm-up. |
 | `worker_result.json` | Raw worker output before aggregation. |
 | `result.json` | Per-solve result record matching `results.jsonl`. |
