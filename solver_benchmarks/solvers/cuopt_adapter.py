@@ -5,6 +5,19 @@ cuOpt solves ``min c'x + (1/2) x'(Q + Q')x`` subject to
 ``min (1/2) x'P x + q'x, l <= A x <= u`` maps onto it with ``Q = P / 2``
 and free variables, so the objective is identical.
 
+Rows with no finite bound on either side (``qp_split.free_row_mask``) are
+left out, as the HiGHS, Gurobi, OSQP, PDLP, PIQP and ProxQP adapters do, and
+get a zero dual when the KKT residuals are computed on the full problem;
+``info["free_rows_dropped"]`` counts them. With them, cuOpt 26.10.1's barrier
+stopped with NumericalError at a NaN first iterate, on an A100, on all 42
+Maros-Meszaros problems that have such a row (none of the 96 without one
+did) and on QPLIB 8515, 8616, 8790 and 8938 (free rows counted on 8938
+only). Six of them given to cuOpt without those rows (HS51, HS268, GENHS28,
+DPKLO1, LISWET1, QPLIB 8938) solved and passed the harness's check. Nothing
+changes for a problem with no free row: QPLIB 9002, which has none, still
+ends in NumericalError. A problem whose every row is free reaches cuOpt with
+no rows, which has not been tried.
+
 Nothing is checked at run time. cuOpt's duals have the opposite sign to the
 harness convention (checked numerically on an active-bound LP), hence the
 default ``dual_sign: -1``; the setting overrides it if a release flips it,
@@ -63,7 +76,7 @@ from .base import (
     settings_with_defaults,
     solver_import_failed,
 )
-from .qp_split import normalize_qp_bounds
+from .qp_split import free_row_mask, normalize_qp_bounds, scatter_rows
 
 # What _import_cuopt imports, the modules every cuOpt solve goes through.
 CUOPT_MODULES = (
@@ -214,14 +227,20 @@ class CuOptSolverAdapter(SolverAdapter):
         a = sp.csr_matrix(qp["A"])
         q = np.asarray(qp["q"], dtype=np.float64)
         l, u = normalize_qp_bounds(qp["l"], qp["u"])
-        n = a.shape[1]
+        m, n = a.shape
+        # Free rows are left out (see the module docstring); their duals are
+        # zero when the residuals are computed on the full problem.
+        kept = ~free_row_mask(l, u)
+        a_kept = a if kept.all() else a[np.flatnonzero(kept), :]
 
         model = data_model.DataModel()
         model.set_csr_constraint_matrix(
-            a.data.astype(np.float64), a.indices.astype(np.int32), a.indptr.astype(np.int32)
+            a_kept.data.astype(np.float64),
+            a_kept.indices.astype(np.int32),
+            a_kept.indptr.astype(np.int32),
         )
-        model.set_constraint_lower_bounds(l)
-        model.set_constraint_upper_bounds(u)
+        model.set_constraint_lower_bounds(l[kept])
+        model.set_constraint_upper_bounds(u[kept])
         model.set_objective_coefficients(q)
         model.set_variable_lower_bounds(np.full(n, -np.inf))
         model.set_variable_upper_bounds(np.full(n, np.inf))
@@ -283,6 +302,7 @@ class CuOptSolverAdapter(SolverAdapter):
             # GPU solver: ``threads`` sets only its CPU-side num_cpu_threads.
             "threads": threads,
             "infeasibility_detection": settings["infeasibility_detection"],
+            "free_rows_dropped": int(m - a_kept.shape[0]),
             "solve_time": _maybe_float(solution.get_solve_time()),
             "primal_objective": _maybe_float(solution.get_primal_objective()),
             "dual_objective": _maybe_float(solution.get_dual_objective()),
@@ -298,8 +318,9 @@ class CuOptSolverAdapter(SolverAdapter):
         if mapped in status.ANY_FEASIBLE:
             x = np.asarray(solution.get_primal_solution(), dtype=np.float64)
             y = np.asarray(solution.get_dual_solution(), dtype=np.float64)
-            if x.size == n and y.size == a.shape[0] and finite_point(x, y):
-                kkt_dict = kkt.qp_residuals(p, q, sp.csc_matrix(a), l, u, x, dual_sign * y)
+            if x.size == n and y.size == a_kept.shape[0] and finite_point(x, y):
+                y_full = scatter_rows(m, kept, y)
+                kkt_dict = kkt.qp_residuals(p, q, sp.csc_matrix(a), l, u, x, dual_sign * y_full)
         iterations = None
         stats = info.get("lp_stats") or {}
         for key in ("nb_iterations", "num_iterations", "iterations"):
