@@ -36,7 +36,14 @@ def socp_data(cone_problem: dict, solver: str):
             dims = [int(dim) for dim in as_list(value) if int(dim)]
             if dims:
                 cone_dict["q"] = dims
-    a = sp.csc_matrix(cone_problem["A"])
+    a = cone_problem["A"]
+    if sp.issparse(a):
+        # COO-to-CSC conversion can sum duplicates in the source dtype.
+        a = a.astype(float, copy=False)
+    a = sp.csc_matrix(a, dtype=float)
+    if not a.has_canonical_format:
+        a = a.copy()
+        a.sum_duplicates()
     p = cone_problem.get("P")
     p = sp.csc_matrix((a.shape[1], a.shape[1])) if p is None else sp.csc_matrix(p)
     return (

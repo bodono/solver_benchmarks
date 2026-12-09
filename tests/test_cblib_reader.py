@@ -294,9 +294,24 @@ def test_rotated_soc_preserves_interleaved_standard_blocks(tmp_path: Path):
                                        13 / np.sqrt(2), -1 / np.sqrt(2), 8])
 
 
+def test_rotated_soc_accepts_dimension_two(tmp_path: Path):
+    path = _cblib_folder(tmp_path) / "rotated2.cbf"
+    path.write_text(
+        "VER\n3\nVAR\n2 1\nQR 2\nCON\n2 1\nQR 2\n"
+        "ACOORD\n2\n0 0 1\n1 1 -1\nBCOORD\n2\n0 1\n1 2\n"
+    )
+    dataset = _dataset(tmp_path, subset_kind="socp")
+    assert [spec.name for spec in dataset.list_problems()] == ["rotated2"]
+    problem = dataset.load_problem("rotated2").cone
+    assert problem["cone"] == {"q": [2, 2]}
+    # The unrotated variable and constraint slacks are (2, 3) and (3, -1).
+    slack = problem["b"] - problem["A"] @ np.array([2.0, 3.0])
+    np.testing.assert_allclose(slack, np.array([5, -1, 2, 4]) / np.sqrt(2))
+
+
 def test_rotated_soc_rejects_invalid_dimension(tmp_path: Path):
     path = tmp_path / "invalid.cbf"
-    path.write_text("VER\n3\nVAR\n2 1\nQR 2\n")
+    path.write_text("VER\n3\nVAR\n1 1\nQR 1\n")
     with pytest.raises(cblib_module.UnsupportedCBFError, match="QR"):
         inspect_cbf(path)
 

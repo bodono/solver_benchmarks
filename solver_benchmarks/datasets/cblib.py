@@ -544,8 +544,8 @@ def _validate_domains(domains: list[_Domain]) -> None:
     if unsupported:
         raise UnsupportedCBFError(f"Unsupported CBF cones: {', '.join(unsupported)}")
     for domain in domains:
-        if domain.name == "QR" and domain.dim < 3:
-            raise UnsupportedCBFError(f"CBF QR cone must have dimension at least 3 (got {domain.dim})")
+        if domain.name == "QR" and domain.dim < 2:
+            raise UnsupportedCBFError(f"CBF QR cone must have dimension at least 2 (got {domain.dim})")
         if domain.name in {"EXP", "EXP*"} and domain.dim != 3:
             raise UnsupportedCBFError(
                 f"CBF EXP cone must have dim 3 (got {domain.dim}); the parser does "

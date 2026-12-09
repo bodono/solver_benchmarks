@@ -686,6 +686,7 @@ class RowInfo:
     versions: tuple[tuple[str, str], ...] = ()
     recorded_optimality: float | None = None
     recorded_unknown: str | None = None
+    problem_type: str | None = None
 
 
 def row_info_from_record(record: Mapping[str, Any]) -> RowInfo:
@@ -699,6 +700,7 @@ def row_info_from_record(record: Mapping[str, Any]) -> RowInfo:
         run_id=_text(record.get("run_id")),
         solver=_text(record.get("solver")),
         problem_kind=_text(record.get("problem_kind")),
+        problem_type=_text(_mapping(record.get("info")).get("problem_type")),
         is_lp=_is_lp(metadata.get("nnz_p")),
         versions=_versions_key(versions),
         recorded_optimality=_number(requested.get("optimality")),
@@ -793,7 +795,7 @@ def manifest_solver_settings(manifest: Mapping[str, Any] | None) -> tuple[Solver
 
 def requested_tolerance(
     solver: str, settings: Mapping[str, Any] | None, *, problem_kind: str | None = None,
-    is_lp: bool | None = None, versions: Mapping[str, Any] | None = None,
+    is_lp: bool | None = None, versions: Mapping[str, Any] | None = None, problem_type: str | None = None,
 ):
     """``SolverAdapter.requested_tolerance`` of the registered solver ``solver``.
 
@@ -809,7 +811,8 @@ def requested_tolerance(
         raise ToleranceUnknown(f"solver {solver!r} is not registered") from exc
     try:
         return adapter.requested_tolerance(
-            settings or {}, problem_kind=problem_kind, is_lp=is_lp, versions=versions
+            settings or {}, problem_kind=adapter.tolerance_problem_kind(problem_kind, problem_type),
+            is_lp=is_lp, versions=versions,
         )
     except ToleranceUnknown:
         raise
@@ -874,7 +877,7 @@ class ToleranceResolver:
                 try:
                     tolerance = requested_tolerance(
                         solver, settings, problem_kind=row.problem_kind, is_lp=row.is_lp,
-                        versions=dict(row.versions),
+                        versions=dict(row.versions), problem_type=row.problem_type,
                     )
                 except ValueError as exc:
                     reasons.append(f"its {solver} settings {settings!r}: {exc}")
@@ -998,6 +1001,7 @@ class _FrameRows:
         self.run_id = _column_values(df, "run_id")
         self.solver = _column_values(df, "solver")
         self.problem_kind = _column_values(df, "problem_kind")
+        self.problem_type = _column_values(df, "info.problem_type")
         self.nnz_p = _column_values(df, "metadata.nnz_p")
         self.recorded = {
             key: _column_values(df, f"metadata.requested_tolerance.{key}")
@@ -1043,6 +1047,7 @@ class _FrameRows:
             run_id=_text(self.run_id[i]),
             solver=_text(self.solver[i]),
             problem_kind=_text(self.problem_kind[i]),
+            problem_type=_text(self.problem_type[i]),
             is_lp=_is_lp(self.nnz_p[i]),
             versions=_versions_key(versions),
             recorded_optimality=_number(self.recorded["optimality"][i]),

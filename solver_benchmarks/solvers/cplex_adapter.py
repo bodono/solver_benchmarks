@@ -73,6 +73,11 @@ class CPLEXSolverAdapter(SolverAdapter):
         return module_available("cplex")
 
     @classmethod
+    def tolerance_problem_kind(cls, problem_kind, problem_type):
+        # Cone input with only linear rows or scalar SOCs becomes an LP or QP.
+        return {"LP": QP, "QP": QP, "QCP": CONE}.get(problem_type, problem_kind)
+
+    @classmethod
     def requested_tolerance(cls, settings, *, problem_kind=None, is_lp=None, versions=None) -> RequestedTolerance:
         settings = dict(settings or {})
         refuse_settings(settings, EPS_ALIASES, "CPLEX", "set its own tolerances instead")
@@ -161,20 +166,21 @@ class CPLEXSolverAdapter(SolverAdapter):
             objective_value = None
             kkt_dict = None
             certificate_info: dict = {}
-            if socp is not None and mapped in _CERTIFICATE_SOURCES:
-                certificate_info["certificate_unavailable"] = "No CPLEX certificate for cone problems"
-            elif mapped in _CERTIFICATE_SOURCES:
+            if mapped in _CERTIFICATE_SOURCES:
                 # Everything else about the solve is read first: getting the
                 # certificate may solve the model again.
+                def record(vector):
+                    if socp is not None:
+                        return _cone_certificate_record(mapped, vector, socp)
+                    return _certificate_record(mapped, vector, p, q, a, l, u, constraint_rows, n)
+
                 kkt_dict, certificate_info = _cplex_certificate(
                     model,
                     mapped,
                     is_lp=problem_type == "LP",
                     time_limit=time_limit,
                     elapsed=elapsed,
-                    record=lambda vector: _certificate_record(
-                        mapped, vector, p, q, a, l, u, constraint_rows, n
-                    ),
+                    record=record,
                 )
                 certificate_info["certificate_seconds"] = time.perf_counter() - claimed
                 if kkt_dict is not None:
@@ -487,6 +493,31 @@ def _read_cplex_certificate(model, mapped: str) -> np.ndarray:
     return np.asarray(advanced.get_ray(), dtype=float).reshape(-1)
 
 
+def _certificate_vector_error(mapped: str, vector, size: int) -> str | None:
+    kind = _CERTIFICATE_SOURCES[mapped][0]
+    if vector.shape != (size,):
+        return f"CPLEX's {kind} has {vector.size} entries for {size}"
+    if not np.all(np.isfinite(vector)):
+        return f"CPLEX's {kind} is not finite"
+    return None
+
+
+def _cone_certificate_record(mapped: str, vector, socp):
+    p, q, a, b, cone = socp
+    # In an LP every SOC has dimension one. Its row is nonnegative and
+    # follows the other nonnegative rows, so the LP proof applies directly.
+    scalar_slacks = len(cone.get("q", []))
+    linear_cone = {"z": cone.get("z", 0), "l": cone.get("l", 0) + scalar_slacks}
+    primal = mapped == status.PRIMAL_INFEASIBLE
+    size = a.shape[0] if primal else q.size + scalar_slacks
+    error = _certificate_vector_error(mapped, vector, size)
+    if error is not None:
+        return None, error
+    if primal:
+        return kkt.cone_primal_infeasibility_cert(a, b, linear_cone, -vector), None
+    return kkt.cone_dual_infeasibility_cert(p, q, a, linear_cone, vector[:q.size]), None
+
+
 def _certificate_record(mapped: str, vector, p, q, a, l, u, constraint_rows, n: int):
     """The check of CPLEX's certificate ``vector``, as ``(record, unavailable)``.
 
@@ -498,12 +529,10 @@ def _certificate_record(mapped: str, vector, p, q, a, l, u, constraint_rows, n: 
     the ray over the variables, taken as it is. A vector of the wrong size
     or not finite gives no record, and ``unavailable`` says why.
     """
-    kind = _CERTIFICATE_SOURCES[mapped][0]
     size = len(constraint_rows) if mapped == status.PRIMAL_INFEASIBLE else n
-    if vector.shape != (size,):
-        return None, f"CPLEX's {kind} has {vector.size} entries for {size}"
-    if not np.all(np.isfinite(vector)):
-        return None, f"CPLEX's {kind} is not finite"
+    error = _certificate_vector_error(mapped, vector, size)
+    if error is not None:
+        return None, error
     if mapped == status.PRIMAL_INFEASIBLE:
         farkas = np.zeros(a.shape[0])
         np.add.at(farkas, constraint_rows, -vector)

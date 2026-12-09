@@ -496,6 +496,28 @@ def test_mosek_affine_cones_use_b_minus_ax_and_native_dual_sign(monkeypatch, tmp
     assert result.kkt["dual_cone_res"] < 1e-14
 
 
+@pytest.mark.parametrize("a, coefficient", [
+    (sp.csc_matrix([[True]]), 1.0),
+    (sp.csc_matrix([[1]], dtype=np.uint8), 1.0),
+    (sp.csc_matrix(([1., 2.], [0, 0], [0, 2]), shape=(1, 1)), 3.0),
+    (sp.coo_matrix((np.array([200, 100], dtype=np.uint8), ([0, 0], [0, 0]))), 300.0),
+], ids=["boolean", "unsigned", "duplicate-csc", "duplicate-unsigned-coo"])
+def test_mosek_affine_coefficients(monkeypatch, tmp_path, a, coefficient):
+    from solver_benchmarks.solvers.mosek_adapter import MosekSolverAdapter
+
+    record = {}
+    fake = _fake_mosek(optimize=lambda: _Rescode.ok, x=(1.,), y=(1.,), record=record)
+    monkeypatch.setitem(sys.modules, "mosek", fake)
+    original_data = a.data.copy()
+    problem = ProblemData("test", "coefficients", CONE, {
+        "q": np.array([-coefficient]), "A": a, "b": np.array([coefficient]), "cone": {"l": 1},
+    })
+    MosekSolverAdapter().solve(problem, tmp_path)
+    rows, cols, values = record["F"]
+    assert list(zip(rows, cols, values, strict=True)) == [(0, 0, -coefficient)]
+    np.testing.assert_array_equal(a.data, original_data)
+
+
 def test_mosek_affine_cone_certificate(monkeypatch, tmp_path):
     from solver_benchmarks.solvers.mosek_adapter import MosekSolverAdapter
 

@@ -288,6 +288,41 @@ def test_conic_tolerance_uses_native_barrier_settings(solver, knob, default):
     assert _requested(solver, {knob: 1e-5}, problem_kind="cone").optimality == 1e-5
 
 
+@pytest.mark.parametrize("kind, model_type, expected", [
+    ("cone", "LP", 1e-4), ("cone", "QP", 1e-4), ("cone", "QCP", 1e-7), (None, "QCP", 1e-7),
+])
+def test_cplex_cone_tolerance_follows_the_model_in_worker_and_verification(kind, model_type, expected):
+    import pandas as pd
+
+    from solver_benchmarks.analysis.verify import (
+        ToleranceResolver,
+        VerifyPolicy,
+        row_info_from_record,
+        verify_frame,
+    )
+    from solver_benchmarks.worker import _requested_tolerance
+
+    settings = {"simplex.tolerances.feasibility": 1e-4}
+    request = _requested_tolerance(get_solver("cplex"), settings, kind, {}, {}, model_type)
+    assert request["optimality"] == expected
+
+    # Without a recorded request, the JSONL and dataframe verifiers use the manifest.
+    row = {
+        "solver": "cplex", "solver_id": "cplex", "problem_kind": kind, "status": "optimal",
+        "info": {"problem_type": model_type},
+        "kkt": {
+            "form": "cone", "primal_res_rel": 1e-5, "dual_res_rel": 0., "duality_gap_rel": 0.,
+            "primal_cone_res_rel": 0., "dual_cone_res_rel": 0.,
+        },
+    }
+    manifest = {"config": {"solvers": [{"id": "cplex", "solver": "cplex", "settings": settings}]}}
+    resolver = ToleranceResolver(manifest, VerifyPolicy())
+    assert resolver.resolve(row_info_from_record(row)).requested == expected
+    result = verify_frame(pd.json_normalize([row]), manifest).iloc[0]
+    assert result["verify.requested_tol"] == expected
+    assert result["status"] == ("optimal_inaccurate" if model_type == "QCP" else "optimal")
+
+
 def test_gurobi_names_are_case_insensitive():
     assert _requested("gurobi", {"feasibilitytol": 1e-4}).optimality == pytest.approx(1e-4)
 

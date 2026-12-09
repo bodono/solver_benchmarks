@@ -248,6 +248,11 @@ class SolverAdapter(ABC):
         return True
 
     @classmethod
+    def tolerance_problem_kind(cls, problem_kind: str | None, problem_type: str | None) -> str | None:
+        """The problem family whose settings govern a model of the reported native type."""
+        return problem_kind
+
+    @classmethod
     def requested_tolerance(
         cls,
         settings: Mapping[str, Any] | None,

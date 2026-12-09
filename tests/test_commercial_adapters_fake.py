@@ -266,7 +266,7 @@ class _CplexModel:
         self.quadratic_constraints = types.SimpleNamespace(
             add=lambda **kwargs: self.cones.append(kwargs)
         )
-        self.problem_type = {0: "LP", 1: "QP"}
+        self.problem_type = {0: "LP", 1: "QP", 10: "QCP"}
         progress = types.SimpleNamespace(
             get_num_iterations=lambda: self._outcome.get("iterations", 0),
             get_num_barrier_iterations=lambda: self._outcome.get("barrier_iterations", 0),
@@ -321,6 +321,8 @@ class _CplexModel:
     set_log_stream = set_warning_stream = set_error_stream = set_results_stream
 
     def get_problem_type(self):
+        if self.cones:
+            return 10
         return 1 if self.quadratic else 0
 
     def solve(self):
@@ -1232,4 +1234,40 @@ def test_cplex_constant_cone_does_not_submit_empty_coefficients(monkeypatch, tmp
     })
     result = CPLEXSolverAdapter().solve(problem, tmp_path)
     assert result.status == status.DUAL_INFEASIBLE
+    assert result.kkt is None
+    assert "for LPs only" in result.info["certificate_unavailable"]
+    assert "certificate_resolved" not in result.info
     assert models[0].coefficients == [(0, 1, 1.), (1, 2, 1.)]
+
+
+@pytest.mark.parametrize("cone", [{"l": 2}, {"l": 1, "q": [1]}])
+def test_cplex_cone_lp_recovers_farkas_proof(monkeypatch, tmp_path, cone):
+    from solver_benchmarks.solvers.cplex_adapter import CPLEXSolverAdapter
+
+    # x <= 0 and x >= 1. Presolve proved the claim but only the second solve
+    # returned the row multipliers. The scalar SOC is also a nonnegative row.
+    _install_fake_cplex(monkeypatch, [
+        {"status": _CplexStatus.infeasible},
+        {"status": _CplexStatus.infeasible, "farkas": ([-1., -1.], 1.)},
+    ])
+    problem = ProblemData("test", "contradiction", CONE, {
+        "q": np.zeros(1), "A": sp.csc_matrix([[1.], [-1.]]),
+        "b": np.array([0., -1.]), "cone": cone,
+    })
+    result = CPLEXSolverAdapter().solve(problem, tmp_path)
+    assert result.info["certificate_resolved"] is True
+    _assert_verdict(result, status.PRIMAL_INFEASIBLE, True)
+
+
+@pytest.mark.parametrize("cone,ray", [({"l": 1}, [1.]), ({"q": [1]}, [1., 1.])])
+def test_cplex_cone_lp_checks_ray_in_original_variables(monkeypatch, tmp_path, cone, ray):
+    from solver_benchmarks.solvers.cplex_adapter import CPLEXSolverAdapter
+
+    # min -x over x >= 0. In the scalar SOC formulation x and its slack both grow.
+    _install_fake_cplex(monkeypatch, [{"status": _CplexStatus.unbounded, "ray": ray}])
+    problem = ProblemData("test", "unbounded", CONE, {
+        "q": np.array([-1.]), "A": sp.csc_matrix([[-1.]]), "b": np.zeros(1), "cone": cone,
+    })
+    result = CPLEXSolverAdapter().solve(problem, tmp_path)
+    assert "certificate_resolved" not in result.info
+    _assert_verdict(result, status.DUAL_INFEASIBLE, True)
