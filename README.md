@@ -2284,6 +2284,26 @@ never by feasibility: the infeasible LPs run the LP family's solvers with the
 LP family's settings. `tests/test_tools.py` checks all of this on the
 generated settings.
 
+Figures are drawn by `tools/make_figures.py OUT_DIR FAMILY=RUN_DIR ...`, for the families `qp`, `lp`,
+`sdp`, `lpbig` (the Mittelmann LP set), `infeas` (the infeasible Netlib LPs) and `infsdp` (SDPLIB's
+infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit). Its
+defaults reproduce the published campaigns' figures; three options change what a figure shows:
+
+- `--bar-order rank` orders each bar chart by verified solves, most first, then by shifted geometric
+  mean (the default, `sgm`, orders by shifted geometric mean alone). A solver that solves more is then
+  drawn above a faster one that solves fewer, the order in which solvers are judged; bar lengths need
+  not grow down the chart, and one solve more or less can move a bar. `geomean_summary.csv` lists its
+  rows in the bars' order.
+- `--no-run-tags` labels a series `--use-run` takes from another tolerance's run by its solver's name
+  alone ("HiGHS", not "HiGHS (1e-6)") in the figures and in `geomean_summary.csv`'s `label`, whose
+  `source_run` still names the run. The figure alone then does not say which series come from another
+  run, so say it where the figure is shown.
+- `--lp-all` keeps, in the `lp` family, the five MIPLIB instances on the first published MIPLIB 2017
+  benchmark list (v1) that the current list (v2) does not have: `n9-3`, `neos-3754224-navua`,
+  `neos-5075914-elvire`, `rococoC11-011100` and `toll-like`. By default they are left out, so the family
+  is exactly the current list's instances and the published campaigns' LP figures (349 problems)
+  reproduce.
+
 | Campaign | Content |
 |---|---|
 | [`scs33_2026-09`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs33_2026-09) | SCS 3.3.1 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and QTQP on QP, LP, the Mittelmann LP set, SDP and infeasible problems (the [SCS benchmarks page](https://www.cvxgrp.org/scs/benchmarks/)) |

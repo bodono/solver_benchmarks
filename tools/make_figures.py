@@ -31,7 +31,9 @@ the family's rows were.
 
 Output: for each family and tolerance, a Dolan-Moré performance profile over
 all problems and over the largest quartile by nonzeros, plus a
-shifted-geometric-mean bar chart, with the SCS series drawn in front;
+shifted-geometric-mean bar chart, with the SCS series drawn in front (bars
+by shifted geometric mean, or with ``--bar-order rank`` by verified solves
+and then shifted geometric mean);
 ``verification_summary.csv`` lists, per family and solver, the tolerances
 its rows were checked at and what verification changed, after the late rule
 (``late`` counts the claims it kept or promoted that the late rule made
@@ -85,16 +87,23 @@ from solver_benchmarks.core.problem import QP, cone_dimensions, qp_dimensions
 from solver_benchmarks.datasets import get_dataset
 from solver_benchmarks.datasets.sdplib import SDPLIB_INFEASIBLE
 
-FAMILY_TITLES = {"qp": "Maros-Meszaros, QPLIB and MPC QPs", "lp": "Netlib, Kennington and MIPLIB-relaxation LPs",
-                 "sdp": "SDPLIB and Mittelmann SDPs", "lpbig": "Mittelmann LP benchmark set", "infeas": "Netlib infeasible LPs"}
+# A family's title when its data sets do not give one (see sets_title); it
+# names no data set the family's figures drop (FAMILY_DROP_DATASETS).
+FAMILY_TITLES = {"qp": "Maros-Meszaros and QPLIB QPs", "lp": "Netlib, Kennington and MIPLIB-relaxation LPs",
+                 "sdp": "SDPLIB and Mittelmann SDPs", "lpbig": "Mittelmann LP benchmark set", "infeas": "Netlib infeasible LPs",
+                 "infsdp": "SDPLIB infeasible SDPs"}
 # The Mittelmann LP set is its own family (lpbig); LP-family runs made when
 # make_campaign still gave that family a Mittelmann shard carry its rows, so
 # drop them here to keep the title honest.
 FAMILY_DROP_DATASETS = {"lp": {"mittelmann"}, "qp": {"mpc"}}
-# Instances staged from an older MIPLIB listing that are not in the 240-instance
-# MIPLIB 2017 benchmark set; dropped so the LP family is exactly that set.
-FAMILY_DROP_PROBLEMS = {"lp": {("miplib_relax", n) for n in
-                        ("n9-3", "neos-3754224-navua", "neos-5075914-elvire", "rococoC11-011100", "toll-like")},
+# The five instances on the first published list (v1) of the MIPLIB 2017
+# benchmark set that the current list (v2, 240 instances) does not have; runs
+# staged from v1 carry them. The lp family drops them by default, so its
+# figures are on exactly the current list and those of the published 349-LP
+# campaigns reproduce; --lp-all keeps them (every instance on either list).
+MIPLIB_V1_ONLY = frozenset(("miplib_relax", n) for n in
+                           ("n9-3", "neos-3754224-navua", "neos-5075914-elvire", "rococoC11-011100", "toll-like"))
+FAMILY_DROP_PROBLEMS = {"lp": set(MIPLIB_V1_ONLY),
                         # SDPLIB's infeasible instances, recorded under the plain "sdplib"
                         # id by runs made before the dataset had subsets (they are the
                         # "infeasible" subset now); the plots measure time to a verified
@@ -111,7 +120,14 @@ FAMILY_DROP_PROBLEMS = {"lp": {("miplib_relax", n) for n in
 # none (QTQP, CVXOPT) run on until the harness kills them at the limit plus
 # make_campaign's 60 s margin, and must not be scored on time the
 # self-limiting solvers were not given.
-FAMILY_LIMIT = {"qp": 300.0, "lp": 300.0, "sdp": 900.0, "lpbig": 1800.0, "infeas": 300.0}
+#
+# infsdp, SDPLIB's infeasible SDPs (the sdplib dataset's "infeasible" subset;
+# success is a verified infeasibility certificate), is a family of the figures
+# only (FIGURES_ONLY_FAMILIES): make_campaign does not generate it (its infeas
+# family is the infeasible Netlib LPs). Its runs solve those problems with the
+# SDP family's solvers, so its limit is the SDP family's.
+FAMILY_LIMIT = {"qp": 300.0, "lp": 300.0, "sdp": 900.0, "lpbig": 1800.0, "infeas": 300.0, "infsdp": 900.0}
+FIGURES_ONLY_FAMILIES = frozenset({"infsdp"})
 # A solve is late when run_time_seconds > limit * (1 + LATE_GRACE): 3 s for the
 # 300 s families, 9 s for 900 s, 18 s for 1800 s. A solver that stops itself
 # at its limit reports time_limit and fails anyway, so the grace does not
@@ -168,6 +184,9 @@ OTHER_COLORS = ["#7f7f7f", "#2ca02c", "#9467bd", "#8c564b", "#e377c2", "#bcbd22"
 # One fixed colour per solver, the same in every plot (lines in both modes; bars in
 # --neutral mode, where no solver is highlighted).
 NEUTRAL = False
+# Order of the bars in the geomean charts, pairs and grid, and of their rows in
+# geomean_summary.csv (--bar-order; see order_bars).
+BAR_ORDER = "sgm"
 SOLVER_COLORS = {"scs_cpu": "#1f77b4", "scs_cudss": "#d62728", "clarabel": "#7f7f7f", "piqp": "#e377c2",
                  "osqp": "#8c564b", "proxqp": "#bcbd22", "highs": "#9467bd", "pdlp": "#17becf",
                  "cuopt": "#2ca02c", "cvxopt": "#8c6d31", "sdpa": "#a55194", "qtqp_mkl": "#393b79",
@@ -365,10 +384,12 @@ def mark_late(df: pd.DataFrame, limit: float) -> pd.DataFrame:
     return df
 
 
-def family_rows(df: pd.DataFrame, family: str, exclude_solvers: Iterable[str] = ()) -> pd.DataFrame:
+def family_rows(df: pd.DataFrame, family: str, exclude_solvers: Iterable[str] = (),
+                lp_all: bool = False) -> pd.DataFrame:
     """The rows a family's figures use: without its dropped datasets and
     problems (FAMILY_DROP_DATASETS, FAMILY_DROP_PROBLEMS) and the excluded
-    solvers (base ids)."""
+    solvers (base ids). ``lp_all`` keeps the lp family's MIPLIB_V1_ONLY
+    instances (--lp-all)."""
     drop = FAMILY_DROP_DATASETS.get(family)
     if drop:
         df = df[~df["dataset"].isin(drop)]
@@ -376,6 +397,8 @@ def family_rows(df: pd.DataFrame, family: str, exclude_solvers: Iterable[str] = 
     if exclude:
         df = df[~df["solver_id"].astype(str).apply(base_solver).isin(exclude)]
     drop_p = FAMILY_DROP_PROBLEMS.get(family)
+    if lp_all and family == "lp" and drop_p:
+        drop_p = set(drop_p) - MIPLIB_V1_ONLY
     if drop_p:
         df = df[~pd.Series(list(zip(df["dataset"], df["problem"], strict=True)), index=df.index).isin(drop_p)]
     return df
@@ -433,6 +456,27 @@ def failure_penalty(family: str | None) -> float:
     return FAILURE_PENALTY_FACTOR * FAMILY_LIMIT.get(family or "", 300.0)
 
 
+def order_bars(gm: pd.DataFrame, order: str = "sgm") -> pd.DataFrame:
+    """``shifted_geomean``'s table in bar order, top bar first.
+
+    ``sgm`` sorts by shifted geometric mean alone (failures charged), so bar
+    lengths grow down the chart. ``rank`` sorts by verified solves, most
+    first, then by shifted geometric mean, the order in which solvers are
+    judged (most solved first, then time): a solver that solves more is drawn
+    above a faster one that solves fewer, so bar lengths need not grow down
+    the chart. Under ``rank``, solvers equal on both keep ``shifted_geomean``'s
+    order.
+    """
+    value_col = "run_time_seconds"  # shifted_geomean names its value column after the metric
+    if order == "rank":
+        gm = gm.sort_values(["success_count", value_col], ascending=[False, True], kind="mergesort")
+    elif order == "sgm":
+        gm = gm.sort_values(value_col)
+    else:
+        raise ValueError(f"unknown bar order {order!r}; expected 'sgm' or 'rank'")
+    return gm.reset_index(drop=True)
+
+
 def draw_geomean(ax, df: pd.DataFrame, title: str, compact: bool = False, family: str | None = None) -> pd.DataFrame:
     # Instances a solver could not attempt (Clarabel's large PSD blocks, for
     # example) are excluded from its shard rather than recorded;
@@ -442,7 +486,7 @@ def draw_geomean(ax, df: pd.DataFrame, title: str, compact: bool = False, family
     if gm.empty:
         return gm
     value_col = "run_time_seconds"  # shifted_geomean names its value column after the metric
-    gm = gm.sort_values(value_col).reset_index(drop=True)
+    gm = order_bars(gm, BAR_ORDER)
     n_problems = df.groupby(["dataset", "problem"]).ngroups
     fs = 9.5 if compact else 10
     labels = [solver_label(s) for s in gm["solver_id"]]
@@ -621,7 +665,10 @@ def verify_tols(df: pd.DataFrame) -> dict[str, str]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("out_dir", type=Path)
-    ap.add_argument("runs", nargs="+", help="family=run_dir pairs")
+    ap.add_argument("runs", nargs="+",
+                    help="family=run_dir pairs; families qp, lp, sdp, lpbig (the Mittelmann LP set), infeas (the "
+                         "infeasible Netlib LPs) and infsdp (the infeasible SDPLIB SDPs, from runs make_campaign "
+                         "does not generate)")
     ap.add_argument("--tol-tag", default=None, help="only solver ids ending in this tag, e.g. 1e-4")
     ap.add_argument("--neutral", action="store_true", help="no highlighted solver; one colour per solver for lines and bars")
     ap.add_argument("--exclude-solver", action="append", default=[], metavar="BASE",
@@ -631,11 +678,11 @@ def main() -> None:
     ap.add_argument("--use-run", action="append", default=[], metavar="SOLVER=TAG",
                     help="show SOLVER from its TAG run in every plot (e.g. clarabel=1e-6); the legend and "
                          "bar labels say so (\"Clarabel (1e-6)\") when TAG differs from the plot's tolerance, "
-                         "and geomean_summary.csv records the run used in its source_run column. Under the "
-                         "default rule (also --reverify, or a bench kkt-verify copy that used it) its rows are "
-                         "verified again at the family's slack (10, or a copy's recorded --slack) x the plot's "
-                         "tolerance, like the plot's other series; --verify-tol, or a copy at one --tol, holds "
-                         "them to that tolerance, and --unverified checks nothing")
+                         "unless --no-run-tags, and geomean_summary.csv records the run used in its source_run "
+                         "column. Under the default rule (also --reverify, or a bench kkt-verify copy that used "
+                         "it) its rows are verified again at the family's slack (10, or a copy's recorded "
+                         "--slack) x the plot's tolerance, like the plot's other series; --verify-tol, or a copy "
+                         "at one --tol, holds them to that tolerance, and --unverified checks nothing")
     ap.add_argument("--repo-root", type=Path, default=None,
                     help="repository whose data directories hold the problems, for sizing problems no "
                          "result row recorded dimensions for (default: this checkout)")
@@ -656,10 +703,30 @@ def main() -> None:
                     help="the tolerance SOLVER_ID was asked for, ahead of what the run records; repeatable")
     ap.add_argument("--tol-from-solver-id", action="store_true",
                     help="take a solver's requested tolerance from the tag ending its id when the run gives none")
+    ap.add_argument("--bar-order", choices=("sgm", "rank"), default="sgm",
+                    help="order of the bars (top first) in the geomean charts, pairs and grid, and of their rows "
+                         "in geomean_summary.csv. sgm (default): by shifted geometric mean alone, so bar lengths "
+                         "grow down each chart, but a fast solver that solves fewer problems can be drawn above "
+                         "one that solves more. rank: by verified solves, most first, then by shifted geometric "
+                         "mean, so position follows the solved count printed on each bar; bar lengths then need "
+                         "not grow down the chart, and a difference of one solve can move a bar")
+    ap.add_argument("--no-run-tags", dest="run_tags", action="store_false",
+                    help="label a series --use-run takes from another tolerance's run by its solver's name alone "
+                         "(\"HiGHS\", not \"HiGHS (1e-6)\") in the legends, bar labels and geomean_summary.csv's "
+                         "label column; source_run still names the run. A figure alone then does not say which "
+                         "series come from another run, so state that where it is shown")
+    ap.add_argument("--lp-all", action="store_true",
+                    help="keep, in the lp family, the five MIPLIB instances on the first published MIPLIB 2017 "
+                         "benchmark list (v1) that the current list (v2) does not have: "
+                         + ", ".join(sorted(n for _, n in MIPLIB_V1_ONLY)) + ". By default they are left out, "
+                         "so the family is exactly the current list's instances and the published 349-LP "
+                         "campaigns' figures reproduce; with it, the figures count every instance on either list "
+                         "that the run has, and no longer match those campaigns'")
     args = ap.parse_args()
     policy = verification_policy(args)
-    global NEUTRAL
+    global NEUTRAL, BAR_ORDER
     NEUTRAL = bool(args.neutral)
+    BAR_ORDER = args.bar_order
     args.out_dir.mkdir(parents=True, exist_ok=True)
     summary = []
     verification = []
@@ -672,7 +739,7 @@ def main() -> None:
         def select(rows: pd.DataFrame, family=family, found=found) -> pd.DataFrame:
             # Only the rows the figures use are verified, so a solver left
             # out never needs a requested tolerance.
-            rows = family_rows(rows, family, args.exclude_solver)
+            rows = family_rows(rows, family, args.exclude_solver, lp_all=args.lp_all)
             found["solver_ids"] = sorted(rows["solver_id"].astype(str).unique())
             return rows[rows["solver_id"].astype(str).map(solver_tol).notna()]
 
@@ -769,7 +836,8 @@ def main() -> None:
                     how = f", {series_policy.slack:g} x the figure's tolerance"
                 sub = pd.concat([sub[sub["solver_id"] != f"{solver}_{tag}"], alt.assign(solver_id=f"{solver}_{tag}")],
                                 ignore_index=True)
-                LABEL_OVERRIDE[solver] = f"{SOLVER_LABELS.get(solver, solver)} ({run_tag})"
+                if args.run_tags:
+                    LABEL_OVERRIDE[solver] = f"{SOLVER_LABELS.get(solver, solver)} ({run_tag})"
                 source_run[solver] = run_tag
                 checked = verify_tols(alt).get(source_id)
                 if checked:
