@@ -52,7 +52,9 @@ proxqp = [
     "proxsuite>=0.7.0,!=0.7.2.post1; python_version < '3.14'",
     "proxsuite>=0.8.0; python_version >= '3.14' and sys_platform != 'win32'",
 ]
-piqp = ["piqp>=0.6.0"]
+# 0.7.0 added PIQP's certificate tolerances (eps_primal_inf, eps_dual_inf),
+# which tools/make_campaign.py sets; keep the all extra aligned below.
+piqp = ["piqp>=0.7.0"]
 sdpa = [
     "sdpa-python>=0.2.2; python_version < '3.14'",
     "sdpa-python>=0.2.3; python_version >= '3.14'",
@@ -76,7 +78,8 @@ all = [
     "ortools>=9.3.0",
     # Same native-library compatibility constraint as the `pdlp` extra.
     "highspy>=1.0,!=1.15.*",
-    "piqp>=0.6.0",
+    # Same floor as the `piqp` extra.
+    "piqp>=0.7.0",
     # Same Python 3.14 markers as the `proxqp` and `sdpa` extras.
     "proxsuite>=0.7.0,!=0.7.2.post1; python_version < '3.14'",
     "proxsuite>=0.8.0; python_version >= '3.14' and sys_platform != 'win32'",

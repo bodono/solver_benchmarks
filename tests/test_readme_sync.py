@@ -155,12 +155,12 @@ def _make_campaign():
 @pytest.mark.parametrize("solver_name", list_solvers())
 def test_every_solver_row_says_which_infeasibility_knobs_campaigns_set(solver_name):
     """The last column of the verification table names the infeasibility
-    knobs make_campaign sets to the tag (CERTIFICATE_KNOBS), says "none" for
+    knobs make_campaign sets (CERTIFICATE_RULE), says "none" for
     a campaign solver that has none, and "not in campaigns" otherwise."""
     section = _section("### Independent KKT verification")
     (row,) = [line for line in section.splitlines() if line.startswith(f"| `{solver_name}` |")]
     cell = row.rstrip().removesuffix("|").rsplit("|", 1)[-1].strip()
-    knobs = _make_campaign().CERTIFICATE_KNOBS
+    knobs = _make_campaign().CERTIFICATE_RULE
     if solver_name not in knobs:
         assert cell == "not in campaigns", solver_name
     elif not knobs[solver_name]:

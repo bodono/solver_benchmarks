@@ -947,19 +947,35 @@ def test_make_campaign_limits_match_the_figures_limits(make_campaign, make_figur
         assert config.timeout_seconds - 60.0 == make_figures.FAMILY_LIMIT[shard["family"]], shard["name"]
 
 
-# The infeasibility knobs a campaign sets to the tag (approved 2026-11-19;
-# SCS's to the tighter of the tag and its 1e-7 default, decided 2026-11-21),
-# and the solvers that have none the adapter can set.
-CAMPAIGN_CERTIFICATE_KNOBS = {
-    "scs": {"eps_infeas"},
-    "osqp": {"eps_prim_inf", "eps_dual_inf"},
-    "clarabel": {"tol_infeas_abs", "tol_infeas_rel"},
-    "cpo3": {"tol_infeas_abs", "tol_infeas_rel"},
-    "qtqp": {"tol_infeas_abs", "tol_infeas_rel"},
-    "cuopt": {"primal_infeasible_tolerance", "dual_infeasible_tolerance"},
-    "pdlp": {"eps_primal_infeasible", "eps_dual_infeasible"},
-    "proxqp": {"eps_primal_inf", "eps_dual_inf"},
-    "piqp": set(), "highs": set(), "cvxopt": set(), "sdpa": set(),
+# Each campaign solver's infeasibility knobs at three tags, written out rather
+# than computed: the tighter of the tag and the solver's own default, knob by
+# knob (the rule SCS's eps_infeas has had since 2026-11-21, every solver's
+# since the SCS 3.4.0 baseline). Smaller is tighter except for the
+# tol_infeas_abs margin of Clarabel, cpo3 and QTQP (default 1e-8). HiGHS's
+# knobs are its feasibility tolerances (default 1e-7): its shard at the 1e-3
+# and 1e-6 tags is highs_1e-7, so its values are keyed by that tolerance.
+CAMPAIGN_CERTIFICATE_SETTINGS = {
+    "scs": {"eps_infeas": {1e-3: 1e-7, 1e-6: 1e-7, 1e-9: 1e-9}},
+    "clarabel": {"tol_infeas_abs": {1e-3: 1e-3, 1e-6: 1e-6, 1e-9: 1e-8},
+                 "tol_infeas_rel": {1e-3: 1e-8, 1e-6: 1e-8, 1e-9: 1e-9}},
+    "cpo3": {"tol_infeas_abs": {1e-3: 1e-3, 1e-6: 1e-6, 1e-9: 1e-8},
+             "tol_infeas_rel": {1e-3: 1e-8, 1e-6: 1e-8, 1e-9: 1e-9}},
+    "qtqp": {"tol_infeas_abs": {1e-3: 1e-3, 1e-6: 1e-6, 1e-9: 1e-8},
+             "tol_infeas_rel": {1e-3: 1e-8, 1e-6: 1e-8, 1e-9: 1e-9}},
+    "osqp": {"eps_prim_inf": {1e-3: 1e-4, 1e-6: 1e-6, 1e-9: 1e-9},
+             "eps_dual_inf": {1e-3: 1e-4, 1e-6: 1e-6, 1e-9: 1e-9}},
+    "proxqp": {"eps_primal_inf": {1e-3: 1e-4, 1e-6: 1e-6, 1e-9: 1e-9},
+               "eps_dual_inf": {1e-3: 1e-4, 1e-6: 1e-6, 1e-9: 1e-9}},
+    "piqp": {"eps_primal_inf": {1e-3: 1e-4, 1e-6: 1e-6, 1e-9: 1e-9},
+             "eps_dual_inf": {1e-3: 1e-4, 1e-6: 1e-6, 1e-9: 1e-9}},
+    "cuopt": {"primal_infeasible_tolerance": {1e-3: 1e-10, 1e-6: 1e-10, 1e-9: 1e-10},
+              "dual_infeasible_tolerance": {1e-3: 1e-10, 1e-6: 1e-10, 1e-9: 1e-10}},
+    "pdlp": {"eps_primal_infeasible": {1e-3: 1e-8, 1e-6: 1e-8, 1e-9: 1e-9},
+             "eps_dual_infeasible": {1e-3: 1e-8, 1e-6: 1e-8, 1e-9: 1e-9}},
+    "highs": {"primal_feasibility_tolerance": {1e-7: 1e-7, 1e-9: 1e-9},
+              "dual_feasibility_tolerance": {1e-7: 1e-7, 1e-9: 1e-9}},
+    "cvxopt": {"feastol": {1e-3: 1e-7, 1e-6: 1e-7, 1e-9: 1e-9}},
+    "sdpa": {},
 }
 
 
@@ -974,31 +990,84 @@ def _pdlp_certificate_tolerances(settings: dict) -> tuple[float, float, float]:
             criteria.simple_optimality_criteria.eps_optimal_absolute)
 
 
-def test_a_generated_campaign_asks_every_solver_for_certificates_at_its_tag(make_campaign, tmp_path, monkeypatch):
-    """Certificates are verified at 10 x the tag like solutions, so every
-    shard's solver is asked for them at the tag: its infeasibility knobs (or,
-    for PDLP, the TerminationCriteria fields its parameters_text sets) carry
-    the shard's tolerance, whatever the solver's default. SCS's eps_infeas
-    is the exception, never looser than its 1e-7 default."""
+def test_a_generated_campaign_asks_every_solver_for_certificates_at_the_tighter_of_tag_and_default(
+        make_campaign, tmp_path, monkeypatch):
+    """Every shard's solver is asked for certificates at the tighter of the
+    shard's tag and the solver's own default, knob by knob (for PDLP, the
+    TerminationCriteria fields its parameters_text sets), so never looser
+    than verification (10 x the tag) accepts them nor than the solver's
+    default: below every default the tag, above it the default."""
     out_dir = tmp_path / "campaign"
     families = ",".join(make_campaign.FAMILIES)
     monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", families,
-                                      "--tols", "1e-4,5e-5,1e-8"])
+                                      "--tols", "1e-3,1e-6,1e-9"])
     make_campaign.main()
 
     seen = set()
     for shard in json.loads((out_dir / "campaign.json").read_text()):
         (solver,) = load_run_config(shard["config"]).solvers
         seen.add(solver.solver)
-        knobs = CAMPAIGN_CERTIFICATE_KNOBS[solver.solver]
-        assert set(make_campaign.CERTIFICATE_KNOBS[solver.solver]) == knobs, solver.solver
+        expected = CAMPAIGN_CERTIFICATE_SETTINGS[solver.solver]
+        assert list(make_campaign.CERTIFICATE_RULE[solver.solver]) == list(expected), solver.solver
         if solver.solver == "pdlp":
-            assert _pdlp_certificate_tolerances(solver.settings) == (shard["tol"],) * 3, shard["name"]
+            want = (expected["eps_primal_infeasible"][shard["tol"]], expected["eps_dual_infeasible"][shard["tol"]],
+                    shard["tol"])
+            assert _pdlp_certificate_tolerances(solver.settings) == want, shard["name"]
             continue
-        expected = min(shard["tol"], 1e-7) if solver.solver == "scs" else shard["tol"]
-        for knob in knobs:
-            assert solver.settings[knob] == expected, (shard["name"], knob)
-    assert seen == set(CAMPAIGN_CERTIFICATE_KNOBS)
+        for knob, values in expected.items():
+            assert solver.settings[knob] == values[shard["tol"]], (shard["name"], knob)
+    assert seen == set(CAMPAIGN_CERTIFICATE_SETTINGS)
+
+
+def test_the_certificate_rule_takes_the_tighter_value_in_each_knobs_direction(make_campaign):
+    margin = make_campaign.CertificateKnob(1e-8, larger_is_tighter=True)
+    bound = make_campaign.CertificateKnob(1e-4)
+    assert [margin.at(t) for t in (1e-3, 1e-8, 1e-9)] == [1e-3, 1e-8, 1e-8]
+    assert [bound.at(t) for t in (1e-3, 1e-4, 1e-6)] == [1e-4, 1e-4, 1e-6]
+    assert make_campaign.certificate_settings("sdpa", 1e-4) == {}
+    assert make_campaign.certificate_settings("pdlp", 1e-4) == {
+        "parameters_text": "termination_criteria { eps_primal_infeasible: 1e-08 eps_dual_infeasible: 1e-08 }"}
+
+
+def test_highs_runs_at_its_defaults_once_for_every_tag_from_1e_7_up(make_campaign, tmp_path, monkeypatch):
+    """HiGHS's feasibility tolerances are its certificate test and its
+    solution tolerances, and its other tolerances stay at their 1e-7
+    default: at the 1e-4 and 1e-6 tags it runs at its defaults, one
+    highs_1e-7 shard per dataset (as the SCS 3.4.0 baseline ran it), and
+    below 1e-7 with its feasibility tolerances at the tag."""
+    out_dir = tmp_path / "campaign"
+    families = ("qp", "lp", "lpbig", "infeas")
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", ",".join(families),
+                                      "--tols", "1e-4,1e-6,1e-8"])
+    make_campaign.main()
+
+    shards = json.loads((out_dir / "campaign.json").read_text())
+    names = [shard["name"] for shard in shards]
+    assert len(names) == len(set(names))
+    highs = sorted((s["family"], s["dataset"], s["solver_id"], s["tol"]) for s in shards if s["solver_id"].startswith("highs"))
+    datasets = [(family, dataset["id"]) for family in families for dataset in make_campaign.FAMILIES[family]]
+    assert highs == sorted((family, dataset, sid, tol) for family, dataset in datasets
+                           for sid, tol in (("highs_1e-7", 1e-7), ("highs_1e-8", 1e-8)))
+    for shard in shards:
+        if shard["solver_id"].startswith("highs"):
+            (solver,) = load_run_config(shard["config"]).solvers
+            assert solver.settings == {"primal_feasibility_tolerance": shard["tol"],
+                                       "dual_feasibility_tolerance": shard["tol"],
+                                       "time_limit": _family_timeout(make_campaign, shard["family"])}, shard["name"]
+
+
+def test_two_different_shards_with_one_name_are_refused(make_campaign, tmp_path, monkeypatch):
+    real = make_campaign.solver_variants
+
+    def clashing(family, tol, timeout):
+        return [{**v, "id": "clash_1e-7", "settings": {**v["settings"], "tol_feas": tol}}
+                for v in real(family, tol, timeout) if v["solver"] == "clarabel"]
+
+    monkeypatch.setattr(make_campaign, "solver_variants", clashing)
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(tmp_path / "campaign"), "--families", "qp",
+                                      "--tols", "1e-4,1e-6", "--only-dataset", "maros"])
+    with pytest.raises(ValueError, match="two different configs named qp_maros_meszaros_clash_1e-7"):
+        make_campaign.main()
 
 
 # SCS's eps_infeas at each tag: the tighter of the tag and SCS's 1e-7
@@ -1042,39 +1111,46 @@ def _family_timeout(make_campaign, family: str) -> float:
         family, make_campaign.QP_LP_TIMEOUT)
 
 
-def _general_settings(variant: dict, tol: float, timeout: float) -> dict:
-    """``variant``'s settings with its tolerance tag written ``TAG`` and its
-    time limit ``LIMIT`` (checked to be the family's budget)."""
+def _general_settings(make_campaign, variant: dict, tol: float, timeout: float) -> dict:
+    """``variant``'s settings with its tolerance tag written ``TAG``, its
+    certificate knobs ``RULE(TAG)`` (checked to be the certificate rule's
+    values at the tag) and its time limit ``LIMIT`` (checked to be the
+    family's budget)."""
+    certificate = make_campaign.certificate_settings(variant["solver"], tol)
     general = {}
     for key, value in variant["settings"].items():
         if key in CAMPAIGN_TIME_LIMIT_KEYS:
             assert value == timeout, (variant["id"], key)
             value = "LIMIT"
-        elif variant["solver"] == "scs" and key == "eps_infeas":
-            assert value == min(tol, 1e-7), variant["id"]
-            value = "min(TAG, 1e-7)"
-        elif key == "parameters_text":
-            value = value.replace(repr(float(tol)), "TAG")
+        elif key in certificate:
+            assert value == certificate[key], (variant["id"], key)
+            value = "RULE(TAG)"
         elif isinstance(value, float) and value == tol:
             value = "TAG"
         general[key] = value
+    assert set(certificate) <= set(variant["settings"]), variant["id"]
     return general
 
 
 def test_every_campaign_solver_runs_the_same_settings_on_every_problem(make_campaign):
     """No campaign solver is told whether a problem is feasible (maintainer,
     2026-11-19): a solver variant's settings are identical in every family
-    and at every tolerance tag, apart from the tag and its time limit, and
-    the infeasible LPs run the LP family's variants as they are."""
+    and at every tolerance tag, apart from the tag (through its tolerances
+    and the certificate rule) and its time limit, and the infeasible LPs run
+    the LP family's variants as they are."""
     general: dict[str, dict] = {}
     for tol in (1e-4, 1e-6, 5e-5, 1e-8):
-        tag = make_campaign.tolerance_tag(tol)
         for family in make_campaign.FAMILIES:
             timeout = _family_timeout(make_campaign, family)
             for variant in make_campaign.solver_variants(family, tol, timeout):
+                # Every id ends in the tag but HiGHS's, which ends in the
+                # tolerance it requests: 1e-7 at every tag from 1e-7 up.
+                want = min(tol, 1e-7) if variant["solver"] == "highs" else tol
+                assert variant["tol"] == want, variant["id"]
+                tag = make_campaign.tolerance_tag(want)
                 assert variant["id"].endswith(f"_{tag}"), variant["id"]
                 base = variant["id"].removesuffix(f"_{tag}")
-                settings = _general_settings(variant, tol, timeout)
+                settings = _general_settings(make_campaign, variant, tol, timeout)
                 general.setdefault(base, settings)
                 assert settings == general[base], (base, family, tol)
         assert make_campaign.solver_variants("infeas", tol, 300.0) == make_campaign.solver_variants("lp", tol, 300.0)
@@ -1099,7 +1175,7 @@ def test_every_campaign_solver_keeps_infeasibility_detection_on(make_campaign):
 
 
 def test_a_campaign_solver_without_a_certificate_decision_is_refused(make_campaign, monkeypatch):
-    monkeypatch.delitem(make_campaign.CERTIFICATE_KNOBS, "osqp")
+    monkeypatch.delitem(make_campaign.CERTIFICATE_RULE, "osqp")
     with pytest.raises(KeyError, match="osqp"):
         make_campaign.solver_variants("qp", 1e-4, 300.0)
 
@@ -1121,7 +1197,8 @@ def test_make_figures_reads_the_tolerance_tag_of_every_campaign_solver_id(make_c
     for family in make_campaign.FAMILIES:
         for variant in make_campaign.solver_variants(family, tol, 300.0):
             tag = make_figures.solver_tol(variant["id"])
-            assert tag is not None and float(tag) == tol, variant["id"]
+            assert tag is not None and float(tag) == variant["tol"], variant["id"]
+            assert variant["tol"] == (1e-7 if variant["solver"] == "highs" else tol), variant["id"]
             base = make_figures.base_solver(variant["id"])
             assert base in make_figures.SOLVER_LABELS, variant["id"]
 
@@ -1686,6 +1763,7 @@ def test_campaign_cuopt_settings_are_accepted_by_the_cuopt_adapter(make_campaign
     get_solver("cuopt")(dict(variant["settings"])).solve(problem, tmp_path)
 
     assert fake_cuopt.optimality_tolerance == 1e-4
-    for knob in make_campaign.CERTIFICATE_KNOBS["cuopt"]:
-        assert fake_cuopt.parameters[knob] == 1e-4, knob
+    # Its certificate tolerances at its 1e-10 default, the tighter of the two.
+    for knob in make_campaign.CERTIFICATE_RULE["cuopt"]:
+        assert fake_cuopt.parameters[knob] == 1e-10, knob
     assert fake_cuopt.parameters["infeasibility_detection"] is True

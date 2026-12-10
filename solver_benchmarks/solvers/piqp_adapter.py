@@ -35,7 +35,7 @@ from .qp_split import (
     split_qp_kkt,
 )
 
-# PIQP's defaults (checked on piqp 0.6.4). The duality-gap tolerances apply
+# PIQP's defaults (checked on piqp 0.6.4 and 0.8.1). The duality-gap tolerances apply
 # while check_duality_gap is on (PIQP's default); the adapter fills them from
 # eps_abs / eps_rel (see _duality_gap_tolerances).
 PIQP_DEFAULT_TOLERANCES = {"eps_abs": 1e-8, "eps_rel": 1e-9}

@@ -120,19 +120,24 @@ def _make_campaign():
 @pytest.mark.parametrize("tol", [1e-4, 5e-5, 1e-6])
 def test_every_campaign_variant_requests_its_tag(family, tol):
     """make_campaign's nominal tolerance is what each variant asks for, so the
-    default verification is 10 x the tag, the rule of the published figures."""
+    default verification is 10 x the tag, the rule of the published figures.
+    HiGHS, whose feasibility tolerances the certificate rule holds at its
+    1e-7 default from 1e-7 up, asks for 1e-7, the tag its id ends in."""
     campaign = _make_campaign()
     for variant in campaign.solver_variants(family, tol, 300.0):
         requested = _requested(variant["solver"], variant["settings"], problem_kind="qp", is_lp=family != "qp")
-        assert requested.optimality == pytest.approx(tol), variant["id"]
+        assert requested.optimality == pytest.approx(variant["tol"]), variant["id"]
+        assert variant["tol"] == (1e-7 if variant["solver"] == "highs" else tol), variant["id"]
 
 
 @pytest.mark.parametrize("family", ["qp", "lp", "sdp", "lpbig", "infeas"])
 def test_campaign_solutions_and_certificates_are_verified_at_ten_times_the_tag(family):
     """The default verification of a make_campaign run: every variant's
     rows, solutions and infeasibility certificates alike, are held to 10 x
-    its tag (HiGHS below 1e-7 excepted), so one figure's claims are judged by
-    one standard, the rule of the published figures."""
+    the tag its id ends in (HiGHS below 1e-7 excepted), so one figure's
+    claims are judged by one standard, the rule of the published figures
+    (HiGHS's highs_1e-7, shown in the 1e-4 figure with make_figures
+    --use-run, is verified there at 10 x the figure's tolerance)."""
     from solver_benchmarks.analysis.verify import (
         VERIFY_SLACK,
         RowInfo,
@@ -147,8 +152,8 @@ def test_campaign_solutions_and_certificates_are_verified_at_ten_times_the_tag(f
     manifest = {"run_id": "run", "config": {"solvers": [
         {"id": v["id"], "solver": v["solver"], "settings": v["settings"]} for v in variants]}}
     resolver = ToleranceResolver(manifest, VerifyPolicy())
-    check = VERIFY_SLACK * tol
     for variant in variants:
+        check = VERIFY_SLACK * variant["tol"]
         resolved = resolver.resolve(RowInfo(solver_id=variant["id"], run_id="run", solver=variant["solver"],
                                             problem_kind="qp", is_lp=family != "qp"))
         assert resolved.tol == pytest.approx(check), variant["id"]
@@ -452,6 +457,115 @@ def test_cvxopt_defaults_match_the_library():
     for name, value in cvxopt_adapter.CVXOPT_DEFAULT_TOLERANCES.items():
         found = {float(m) for m in re.findall(rf"options\.get\('{name}',\s*([0-9.e+-]+)\)", source)}
         assert found == {value}, name
+
+
+# --- the certificate rule's defaults are the installed libraries' --------------
+#
+# tools/make_campaign.py asks every campaign solver for certificates at the
+# tighter of the tag and the solver's own default (CERTIFICATE_RULE). SCS's
+# default (1e-7) is from its documentation and cuOpt's (1e-10) from its source:
+# neither library exposes it without solving, and cuOpt needs a GPU.
+
+
+def _clarabel_default(name):
+    import clarabel
+
+    return getattr(clarabel.DefaultSettings(), name)
+
+
+def _osqp_default(name):
+    import numpy as np
+    import osqp
+    import scipy.sparse as sp
+
+    solver = osqp.OSQP()
+    solver.setup(sp.csc_matrix((1, 1)), np.zeros(1), sp.csc_matrix(np.eye(1)), np.zeros(1), np.ones(1),
+                 verbose=False)
+    return getattr(solver.settings, name)
+
+
+def _proxqp_default(name):
+    import proxsuite
+
+    return getattr(proxsuite.proxqp.Settings(), name)
+
+
+def _piqp_default(name):
+    import piqp
+
+    settings = piqp.SparseSolver().settings
+    # piqp 0.6 has no certificate tolerances (they came in 0.7.0, the floor of
+    # the piqp extra): the campaign's settings would fail on it.
+    assert hasattr(settings, name), f"piqp {getattr(piqp, '__version__', '?')} has no {name}; piqp >= 0.7 has"
+    return getattr(settings, name)
+
+
+def _pdlp_default(name):
+    from ortools.pdlp import solvers_pb2
+
+    return getattr(solvers_pb2.PrimalDualHybridGradientParams().termination_criteria, name)
+
+
+def _highs_default(name):
+    import highspy
+
+    found = highspy.Highs().getOptionValue(name)
+    return found[1] if isinstance(found, tuple) else found
+
+
+def _cvxopt_default(name):
+    import inspect
+    import re
+
+    import cvxopt.coneprog
+
+    found = {float(m) for m in re.findall(rf"options\.get\('{name}',\s*([0-9.e+-]+)\)",
+                                          inspect.getsource(cvxopt.coneprog))}
+    assert len(found) == 1, (name, found)
+    return found.pop()
+
+
+def _qtqp_default(name):
+    import inspect
+
+    import qtqp
+
+    return inspect.signature(qtqp.QTQP.solve).parameters[name].default
+
+
+def _cpo3_default(name):
+    import cpo3
+
+    return cpo3.Settings.__dataclass_fields__[name].default
+
+
+# solver: (the module whose absence skips the check, the reader of a knob's default)
+CERTIFICATE_DEFAULT_READERS = {
+    "clarabel": ("clarabel", _clarabel_default),
+    "osqp": ("osqp", _osqp_default),
+    "proxqp": ("proxsuite", _proxqp_default),
+    "piqp": ("piqp", _piqp_default),
+    "pdlp": ("ortools.pdlp.solvers_pb2", _pdlp_default),
+    "highs": ("highspy", _highs_default),
+    "cvxopt": ("cvxopt", _cvxopt_default),
+    "qtqp": ("qtqp", _qtqp_default),
+    "cpo3": ("cpo3", _cpo3_default),
+}
+
+
+def test_every_campaign_certificate_default_is_checked_or_documented():
+    rule = _make_campaign().CERTIFICATE_RULE
+    assert {solver for solver, knobs in rule.items() if knobs} == set(CERTIFICATE_DEFAULT_READERS) | {"scs", "cuopt"}
+    assert rule["scs"]["eps_infeas"].default == 1e-7
+    assert {spec.default for spec in rule["cuopt"].values()} == {1e-10}
+
+
+@pytest.mark.parametrize("solver", sorted(CERTIFICATE_DEFAULT_READERS))
+def test_campaign_certificate_defaults_match_the_library(solver):
+    module, read = CERTIFICATE_DEFAULT_READERS[solver]
+    pytest.importorskip(module)
+    for knob, spec in _make_campaign().CERTIFICATE_RULE[solver].items():
+        assert read(knob) == pytest.approx(spec.default), (solver, knob)
 
 
 # --- the worker records the requested tolerance ----------------------------------
