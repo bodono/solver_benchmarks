@@ -13,10 +13,10 @@ stopped with NumericalError at a NaN first iterate, on an A100, on all 42
 Maros-Meszaros problems that have such a row (none of the 96 without one
 did) and on QPLIB 8515, 8616, 8790 and 8938 (free rows counted on 8938
 only). Six of them given to cuOpt without those rows (HS51, HS268, GENHS28,
-DPKLO1, LISWET1, QPLIB 8938) solved and passed the harness's check. Nothing
-changes for a problem with no free row: QPLIB 9002, which has none, still
-ends in NumericalError. A problem whose every row is free reaches cuOpt with
-no rows, which has not been tried.
+DPKLO1, LISWET1, QPLIB 8938) solved and passed the harness's check at the
+1e-4 tag. Nothing changes for a problem with no free row: QPLIB 9002, which
+has none, still ends in NumericalError. A problem whose every row is free
+reaches cuOpt with no rows, which has not been tried.
 
 Nothing is checked at run time. cuOpt's duals have the opposite sign to the
 harness convention (checked numerically on an active-bound LP), hence the
@@ -319,8 +319,8 @@ class CuOptSolverAdapter(SolverAdapter):
             x = np.asarray(solution.get_primal_solution(), dtype=np.float64)
             y = np.asarray(solution.get_dual_solution(), dtype=np.float64)
             if x.size == n and y.size == a_kept.shape[0] and finite_point(x, y):
-                y_full = scatter_rows(m, kept, y)
-                kkt_dict = kkt.qp_residuals(p, q, sp.csc_matrix(a), l, u, x, dual_sign * y_full)
+                y_full = scatter_rows(m, kept, dual_sign * y)
+                kkt_dict = kkt.qp_residuals(p, q, sp.csc_matrix(a), l, u, x, y_full)
         iterations = None
         stats = info.get("lp_stats") or {}
         for key in ("nb_iterations", "num_iterations", "iterations"):

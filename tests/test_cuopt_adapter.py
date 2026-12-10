@@ -187,7 +187,8 @@ def test_free_rows_are_left_out_and_get_a_zero_dual(fake_cuopt, tmp_path: Path):
     result = CuOptSolverAdapter({"verbose": False}).solve(problem, tmp_path)
 
     data, indices, indptr = fake.model_calls["set_csr_constraint_matrix"]
-    np.testing.assert_allclose(sp.csr_matrix((data, indices, indptr), shape=(1, 2)).toarray(), [[1.0, 1.0]])
+    sent = sp.csr_matrix((data, indices, indptr), shape=(1, 2)).toarray()
+    np.testing.assert_allclose(sent, [[1.0, 1.0]])
     np.testing.assert_allclose(fake.model_calls["set_constraint_lower_bounds"][0], [1.0])
     np.testing.assert_allclose(fake.model_calls["set_constraint_upper_bounds"][0], [1.0])
     assert result.info["free_rows_dropped"] == 2
