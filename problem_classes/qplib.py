@@ -8,7 +8,9 @@ QPLIB instances with many sections this was O(file_size · num_sections)
 and dominated the load step.
 
 This rewrite reads the file once into memory and walks it with a
-single cursor. The output is bit-identical to the previous loader.
+single cursor; that rewrite did not change the output. The objective
+Hessian follows qplib.zib.de's convention (see the objective entries
+below).
 """
 
 from __future__ import annotations
@@ -51,22 +53,32 @@ class QPLIB:
         m_value = cursor.optional_int_with_keyword("constraints")
         m = m_value if m_value is not None else 0
 
-        # nnz in P upper triangle (optional row)
-        nnz_Ptriu_value = cursor.optional_int_with_keyword(
+        # number of listed objective entries (optional row)
+        n_obj_entries_value = cursor.optional_int_with_keyword(
             "quadratic", required_keyword2="objective"
         )
-        nnz_Ptriu = nnz_Ptriu_value if nnz_Ptriu_value is not None else 0
+        n_obj_entries = n_obj_entries_value if n_obj_entries_value is not None else 0
 
-        # P entries (i j v), nnz_Ptriu rows. QPLIB stores the lower
-        # triangle indexed (i, j) so the existing convention transposes
-        # before assembling the symmetric matrix.
-        if nnz_Ptriu > 0:
-            triplets = cursor.read_triplets(nnz_Ptriu)
-            P = spa.csc_matrix(
-                (triplets[:, 2], (triplets[:, 1].astype(int) - 1, triplets[:, 0].astype(int) - 1)),
+        # Objective entries (i j v), n_obj_entries rows. qplib.zib.de defines
+        # the objective as 1/2 x'Q0 x + b0'x + q0 with Q0 the lower-left
+        # triangular matrix of the listed entries (https://qplib.zib.de/doc.html),
+        # so a listed off-diagonal v contributes v/2 x_i x_j. The site's
+        # .gms, .lp and .sol files and its published optima use that
+        # reading: QPLIB_0018 lists "2 1 -19.8356" for the term
+        # -9.9178 x2 x3. P is the symmetric matrix of the same quadratic
+        # form, (Q0 + Q0')/2: the diagonal as listed and each off-diagonal
+        # entry halved in both triangles. Mirroring the entries instead,
+        # as the QPLIB paper's format appendix reads them, doubles every
+        # cross term: 8 of the 19 convex instances then differ from the
+        # published ones (8559 and 8567 become Maros-Meszaros CVXQP1_L and
+        # CVXQP3_L, and 8515 a nonconvex QP).
+        if n_obj_entries > 0:
+            triplets = cursor.read_triplets(n_obj_entries)
+            Q0 = spa.csc_matrix(
+                (triplets[:, 2], (triplets[:, 0].astype(int) - 1, triplets[:, 1].astype(int) - 1)),
                 shape=(n, n),
             )
-            P = (P + spa.triu(P, 1).T).tocsc()
+            P = ((Q0 + Q0.T) * 0.5).tocsc()
         else:
             P = spa.csc_matrix((n, n))
 
