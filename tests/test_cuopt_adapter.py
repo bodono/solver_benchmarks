@@ -172,3 +172,46 @@ def test_docstring_points_at_the_real_convention_check():
     doc = cuopt_adapter.__doc__
     assert "``_probe``" not in doc
     assert "probe_cuopt" in doc
+
+
+def test_free_rows_are_left_out_and_get_a_zero_dual(fake_cuopt, tmp_path: Path):
+    # min x1^2 + x2^2 s.t. x1 + x2 = 1 (row 1), between two rows that bound
+    # nothing (one spelled with infinities, one with the 1e20 a loader may
+    # use): x = (0.5, 0.5) and, in the harness convention, y = -1 on row 1.
+    # cuOpt sees only that row and reports its dual with the opposite sign; a
+    # dual put back on the wrong row would leave a dual residual.
+    A = np.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    problem = _problem(2 * np.eye(2), [0.0, 0.0], A, [-np.inf, 1.0, -1e20], [np.inf, 1.0, 1e20])
+    fake = fake_cuopt.returns("Optimal", x=[0.5, 0.5], y=[1.0], objective=0.5)
+
+    result = CuOptSolverAdapter({"verbose": False}).solve(problem, tmp_path)
+
+    data, indices, indptr = fake.model_calls["set_csr_constraint_matrix"]
+    sent = sp.csr_matrix((data, indices, indptr), shape=(1, 2)).toarray()
+    np.testing.assert_allclose(sent, [[1.0, 1.0]])
+    np.testing.assert_allclose(fake.model_calls["set_constraint_lower_bounds"][0], [1.0])
+    np.testing.assert_allclose(fake.model_calls["set_constraint_upper_bounds"][0], [1.0])
+    assert result.info["free_rows_dropped"] == 2
+    assert result.status == status.OPTIMAL
+    # The residuals are on the full problem, with zero duals on the free rows.
+    assert result.kkt["dual_res_rel"] == pytest.approx(0.0, abs=1e-12)
+    assert result.kkt["primal_res_rel"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_a_problem_without_free_rows_reaches_cuopt_unchanged(fake_cuopt, tmp_path: Path):
+    A = sp.csr_matrix(np.array([[1.0, 2.0], [0.0, 3.0], [4.0, 0.0]]))
+    l = np.array([-1.0, -np.inf, 0.0])
+    u = np.array([np.inf, 5.0, 0.0])
+    problem = _problem(np.zeros((2, 2)), [1.0, 1.0], A, l, u)
+    fake = fake_cuopt.returns("Optimal", x=[0.0, 0.0], y=[0.0, 0.0, 0.0], objective=0.0)
+
+    result = CuOptSolverAdapter({"verbose": False}).solve(problem, tmp_path)
+
+    data, indices, indptr = fake.model_calls["set_csr_constraint_matrix"]
+    np.testing.assert_array_equal(data, A.data)
+    np.testing.assert_array_equal(indices, A.indices)
+    np.testing.assert_array_equal(indptr, A.indptr)
+    np.testing.assert_array_equal(fake.model_calls["set_constraint_lower_bounds"][0], l)
+    np.testing.assert_array_equal(fake.model_calls["set_constraint_upper_bounds"][0], u)
+    assert result.info["free_rows_dropped"] == 0
+    assert result.kkt is not None
