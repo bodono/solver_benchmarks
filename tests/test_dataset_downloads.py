@@ -220,3 +220,28 @@ def test_mittelmann_emps_download_loads_real_problem(tmp_path: Path):
     # This member is EMPS under bzip2, not standard MPS under bzip2.
     assert problem.data["n"] == 69004
     assert problem.data["A"].nnz == 635195
+
+
+@pytest.mark.parametrize(
+    ("problem_name", "published"),
+    [
+        # qplib.zib.de's instance pages. Both have off-diagonal objective entries;
+        # mirroring them instead of counting each once gave 1.345e7 and 3.015e6.
+        ("8845", 10907992.49),
+        ("8906", 2699111.513),
+    ],
+)
+def test_qplib_download_solves_to_the_published_optimum(
+    tmp_path: Path, problem_name: str, published: float
+):
+    data_root = tmp_path / "problem_classes"
+    dataset = get_dataset("qplib")(repo_root=tmp_path, data_root=data_root)
+    dataset.prepare_data([problem_name])
+    problem = dataset.load_problem(problem_name)
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    result = get_solver("clarabel")({"verbose": False}).solve(problem, artifacts)
+
+    assert result.status == status.OPTIMAL
+    assert abs(result.objective_value - published) <= 1e-6 * abs(published)

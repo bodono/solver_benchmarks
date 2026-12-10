@@ -101,6 +101,60 @@ def test_cutest_dataset_mirrors_a_triangular_hessian(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# The objective of a .qplib file.
+# ---------------------------------------------------------------------------
+
+
+def _write_qplib_objective(folder: Path, name: str, entries: list[str]) -> None:
+    """A 2-variable box QP whose objective lists ``entries`` (i j v)."""
+    lines = ["TINY", "QBN", "minimize", "2 variables", "0 constraints"]
+    lines += [f"{len(entries)} quadratic objective"]
+    lines += entries
+    lines += ["0.0", "0", "0.0", "1.0e30", "-1.0", "0", "1.0", "0"]
+    lines += ["0.0", "0", "0.0", "0", "0.0", "0", ""]
+    (folder / f"QPLIB_{name}.qplib").write_text("\n".join(lines))
+
+
+def test_qplib_off_diagonal_objective_entry_counts_once(tmp_path: Path):
+    """qplib.zib.de: 1/2 x'Q0 x with Q0 the lower triangle as listed, so
+    "2 1 -2.0" is the term -x1 x2 (QPLIB_0018 lists "2 1 -19.8356" for
+    -9.9178 x2 x3). Mirroring it gave -2 x1 x2: 8 of the 19 convex QPLIB
+    instances then missed their published optima."""
+    folder = _folder(tmp_path, "qplib_data")
+    (folder / "list_convex_qps.txt").write_text("CCB (1)\n-------\n9999\n")
+    _write_qplib_objective(folder, "9999", ["1 1 2.0", "2 1 -2.0", "2 2 4.0"])
+
+    qp = _dataset("qplib", tmp_path).load_problem("9999").qp
+
+    # x1^2 - x1 x2 + 2 x2^2 = 1/2 x'Px.
+    np.testing.assert_array_equal(qp["P"].toarray(), [[2.0, -1.0], [-1.0, 4.0]])
+    x = np.array([1.0, 1.0])
+    assert 0.5 * x @ qp["P"] @ x == 2.0
+
+
+def test_qplib_objective_entry_above_the_diagonal_gives_the_same_symmetric_p(tmp_path: Path):
+    """No benchmark file lists one, but 1/2 x'Q0 x is the same form whichever
+    triangle holds the entry, so P is its symmetric part either way."""
+    folder = _folder(tmp_path, "qplib_data")
+    (folder / "list_convex_qps.txt").write_text("CCB (1)\n-------\n9999\n")
+    _write_qplib_objective(folder, "9999", ["1 1 2.0", "1 2 -2.0", "2 2 4.0"])
+
+    qp = _dataset("qplib", tmp_path).load_problem("9999").qp
+
+    np.testing.assert_array_equal(qp["P"].toarray(), [[2.0, -1.0], [-1.0, 4.0]])
+
+
+def test_qplib_diagonal_objective_is_kept_as_listed(tmp_path: Path):
+    folder = _folder(tmp_path, "qplib_data")
+    (folder / "list_convex_qps.txt").write_text("CCB (1)\n-------\n9999\n")
+    _write_qplib_objective(folder, "9999", ["1 1 2.5", "2 2 0.1"])
+
+    qp = _dataset("qplib", tmp_path).load_problem("9999").qp
+
+    np.testing.assert_array_equal(qp["P"].toarray(), [[2.5, 0.0], [0.0, 0.1]])
+
+
+# ---------------------------------------------------------------------------
 # Object arrays in an .npz file.
 # ---------------------------------------------------------------------------
 
