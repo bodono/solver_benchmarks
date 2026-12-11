@@ -2288,13 +2288,18 @@ generated settings.
 Figures are drawn by `tools/make_figures.py OUT_DIR FAMILY=RUN_DIR ...`, for the families `qp`, `lp`,
 `sdp`, `lpbig` (the Mittelmann LP set), `infeas` (the infeasible Netlib LPs) and `infsdp` (SDPLIB's
 infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit). Its
-defaults reproduce the published campaigns' figures; three options change what a figure shows:
+defaults reproduce the published campaigns' figures; four options change what a figure shows:
 
 - `--bar-order rank` orders each bar chart by verified solves, most first, then by shifted geometric
   mean (the default, `sgm`, orders by shifted geometric mean alone). A solver that solves more is then
   drawn above a faster one that solves fewer, the order in which solvers are judged; bar lengths need
   not grow down the chart, and one solve more or less can move a bar. `geomean_summary.csv` lists its
   rows in the bars' order.
+- `--solved-panel` draws each solver's verified solves as bars of their own ("problems solved, higher
+  is better", each labelled solved/problems) left of the shifted-geometric-mean bars, in the same rows
+  and colours, instead of as small text under each time label. The pairs and the landing grid get a
+  third panel (profile, solves, times) and are wider (11.5 and 10.6 inches, from 11.0 and 9.6); the
+  standalone bar charts get two panels. `geomean_summary.csv` is the same with or without it.
 - `--no-run-tags` labels a series `--use-run` takes from another tolerance's run by its solver's name
   alone ("HiGHS", not "HiGHS (1e-6)") in the figures and in `geomean_summary.csv`'s `label`, whose
   `source_run` still names the run. The figure alone then does not say which series come from another

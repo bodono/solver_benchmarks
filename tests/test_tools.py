@@ -1415,16 +1415,17 @@ def test_make_figures_use_run_marks_the_substituted_run(make_figures, tmp_path, 
     assert rows.loc["highs_1e-4", "source_run"] == "1e-4"
 
 
-def _bar_order_run(run_dir: Path) -> Path:
-    """clarabel solves 3 of 4 problems in 0.01 s each and fails the fourth;
-    piqp and highs solve all 4, in 100 s and 200 s each. clarabel has the
-    lowest shifted geometric mean (about 21 s, its failure charged 900 s),
-    piqp and highs the most solves."""
+def _bar_order_run(run_dir: Path, solver_ids=("clarabel_1e-4", "piqp_1e-4", "highs_1e-4")) -> Path:
+    """clarabel (the first of ``solver_ids``) solves 3 of 4 problems in 0.01 s
+    each and fails the fourth; piqp and highs (the others) solve all 4, in
+    100 s and 200 s each. clarabel has the lowest shifted geometric mean
+    (about 21 s, its failure charged 900 s), piqp and highs the most solves."""
+    fast, mid, slow = solver_ids
     rows = []
     for problem in ("a", "b", "c", "d"):
         clarabel = (status.TIME_LIMIT, 300.0) if problem == "d" else (status.OPTIMAL, 0.01)
-        for solver_id, (row_status, seconds) in (("clarabel_1e-4", clarabel), ("piqp_1e-4", (status.OPTIMAL, 100.0)),
-                                                 ("highs_1e-4", (status.OPTIMAL, 200.0))):
+        for solver_id, (row_status, seconds) in ((fast, clarabel), (mid, (status.OPTIMAL, 100.0)),
+                                                 (slow, (status.OPTIMAL, 200.0))):
             rows.append(_sized({"dataset": "lp", "problem": problem, "solver_id": solver_id, "status": row_status,
                                 "run_time_seconds": seconds}))
     return _write_run(run_dir, rows)
@@ -1455,6 +1456,192 @@ def test_order_bars_keeps_the_given_order_of_solvers_equal_on_both_keys(make_fig
     assert list(make_figures.order_bars(gm, "sgm")["solver_id"])[0] == "c"
     with pytest.raises(ValueError, match="bar order"):
         make_figures.order_bars(gm, "time")
+
+
+def _capture_figures(monkeypatch) -> dict[str, dict]:
+    """What each figure make_figures saves draws, by file name: its size and,
+    per axes, the visible y tick labels (bold ones apart), bar lengths, texts,
+    end labels (annotations), x label, x range, x ticks drawn, the bounds of
+    the x axis line, and where its texts sit."""
+    from matplotlib.figure import Figure
+    from matplotlib.text import Annotation
+
+    figures: dict[str, dict] = {}
+    savefig = Figure.savefig
+
+    def capture(fig, path, *args, **kwargs):
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        axes = []
+        for ax in fig.axes:
+            ticks = [t for t in ax.get_yticklabels() if t.get_visible()]
+            box = ax.get_window_extent(renderer)
+            ends = [t for t in ax.texts if isinstance(t, Annotation)]
+            lo, hi = ax.get_xlim()
+            axes.append({
+                "xlim": (lo, hi),
+                "xticks": [float(t) for t in ax.get_xticks() if lo <= t <= hi],
+                "spine": ax.spines["bottom"].get_bounds(),
+                "names": [t.get_text() for t in ticks],
+                "bold": [t.get_text() for t in ticks if t.get_fontweight() == "bold"],
+                "bars": [p.get_width() for p in ax.patches],
+                "texts": [t.get_text() for t in ax.texts],
+                "end_labels": [t.get_text() for t in ends],
+                "ends_inside": all(box.x0 <= t.get_window_extent(renderer).x0
+                                   and t.get_window_extent(renderer).x1 <= box.x1 for t in ends),
+                "xlabel": ax.get_xlabel(),
+                "xlabel_box": ax.xaxis.label.get_window_extent(renderer),
+            })
+        figures[Path(path).name] = {"size": tuple(float(v) for v in fig.get_size_inches()), "axes": axes}
+        return savefig(fig, path, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture)
+    return figures
+
+
+@pytest.mark.parametrize("bar_order, expected", [
+    ("sgm", ["clarabel_1e-4", "scs_cpu_1e-4", "piqp_1e-4"]),
+    ("rank", ["scs_cpu_1e-4", "piqp_1e-4", "clarabel_1e-4"]),
+])
+def test_make_figures_solved_panel_draws_the_solves_beside_the_times(make_figures, tmp_path, monkeypatch, bar_order,
+                                                                     expected):
+    # Restored after the test: main() sets them for the whole module.
+    monkeypatch.setattr(make_figures, "SOLVED_PANEL", False)
+    monkeypatch.setattr(make_figures, "BAR_ORDER", "sgm")
+    run_dir = _bar_order_run(tmp_path / "run", ("clarabel_1e-4", "scs_cpu_1e-4", "piqp_1e-4"))
+    plain_dir = tmp_path / "plain"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(plain_dir), f"lp={run_dir}", "--no-size-lookup",
+                                      "--bar-order", bar_order])
+    make_figures.main()
+    figures = _capture_figures(monkeypatch)
+    out_dir = tmp_path / "figs"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"lp={run_dir}", "--no-size-lookup",
+                                      "--bar-order", bar_order, "--solved-panel", "--grid", str(out_dir / "grid.png")])
+
+    make_figures.main()
+
+    # The option changes the figures only.
+    assert (out_dir / "geomean_summary.csv").read_bytes() == (plain_dir / "geomean_summary.csv").read_bytes()
+    summary = pd.read_csv(out_dir / "geomean_summary.csv")
+    for name, subset, n_axes in (("lp_1e-4_pair.png", "all", 3), ("lp_1e-4_pair_largest.png", "largest", 3),
+                                 ("lp_1e-4_geomean.png", "all", 2), ("lp_1e-4_geomean_largest.png", "largest", 2),
+                                 ("grid.png", "largest", 3)):
+        figure = figures[name]
+        assert len(figure["axes"]) == n_axes, name
+        solves, times = figure["axes"][-2:]
+        rows = summary[summary["subset"] == subset]
+        assert list(rows["solver_id"]) == expected, name
+        n_problems = 4
+        # The solves panel carries the solver names, in bar order, SCS in bold.
+        assert solves["names"] == [make_figures.solver_label(s) for s in expected], name
+        assert solves["bold"] == ["SCS (CPU, MKL Pardiso)"], name
+        assert solves["bars"] == list(rows["success_count"]), name
+        assert solves["end_labels"] == [f"{k}/{n_problems}" for k in rows["success_count"]], name
+        assert solves["end_labels"] == (["4/4", "4/4", "3/4"] if bar_order == "rank" else ["3/4", "4/4", "4/4"])
+        # The times panel shares the rows: no names of its own, no solved text.
+        assert times["names"] == [], name
+        assert times["bars"] == pytest.approx(list(rows["run_time_seconds"])), name
+        assert times["end_labels"] == [make_figures.seconds_label(v) for v in rows["run_time_seconds"]], name
+        assert not any("solved" in text for text in times["texts"]), name
+        # The solves panel's x range runs past the problems to fit the end
+        # labels, but its ticks (whole numbers, from 0) and axis line stop at
+        # them; the times panel's axis line is whole.
+        assert solves["xlim"][1] > n_problems, name
+        assert len(solves["xticks"]) > 1 and solves["xticks"][0] == 0, name
+        assert all(t == int(t) and t <= n_problems for t in solves["xticks"]), name
+        assert solves["spine"] == (0, n_problems), name
+        assert times["spine"] is None, name
+        compact = name != "lp_1e-4_geomean.png" and name != "lp_1e-4_geomean_largest.png"
+        assert solves["xlabel"] == ("problems solved,\nhigher is better" if compact
+                                    else "problems solved, higher is better"), name
+        assert times["xlabel"] == ("shifted geometric mean solve time (s),\nlower is better" if compact else
+                                   "shifted geometric mean of solve time (s),\nlower is better; failures charged 900 s")
+        # Every end label is inside its panel, and the panels' x labels do not overlap.
+        assert solves["ends_inside"] and times["ends_inside"], name
+        assert not solves["xlabel_box"].overlaps(times["xlabel_box"]), name
+    assert figures["lp_1e-4_pair.png"]["size"] == make_figures.SOLVED_PAIR_SIZE
+    assert figures["grid.png"]["size"] == (make_figures.SOLVED_GRID_WIDTH, make_figures.SOLVED_GRID_ROW_HEIGHT)
+
+
+def test_make_figures_bars_are_unchanged_without_solved_panel(make_figures, tmp_path, monkeypatch):
+    monkeypatch.setattr(make_figures, "SOLVED_PANEL", False)
+    monkeypatch.setattr(make_figures, "BAR_ORDER", "sgm")
+    run_dir = _bar_order_run(tmp_path / "run", ("clarabel_1e-4", "scs_cpu_1e-4", "piqp_1e-4"))
+    figures = _capture_figures(monkeypatch)
+    out_dir = tmp_path / "figs"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"lp={run_dir}", "--no-size-lookup",
+                                      "--grid", str(out_dir / "grid.png")])
+
+    make_figures.main()
+
+    assert make_figures.SOLVED_PANEL is False
+    rows = pd.read_csv(out_dir / "geomean_summary.csv").query("subset == 'all'")
+    for name, n_axes, size in (("lp_1e-4_pair.png", 2, (11.0, 3.6)), ("lp_1e-4_geomean.png", 1, (8.0, 0.42 * 3 + 1.6)),
+                               ("grid.png", 2, (9.6, 3.5))):
+        figure = figures[name]
+        assert len(figure["axes"]) == n_axes, name
+        assert figure["size"] == pytest.approx(size), name
+        bars = figure["axes"][-1]
+        # One bar panel: the time bars, each labelled with its time and, under it, its solves.
+        assert bars["names"] == [make_figures.solver_label(s) for s in rows["solver_id"]], name
+        assert bars["bars"] == pytest.approx(list(rows["run_time_seconds"])), name
+        assert bars["end_labels"] == [], name
+        assert bars["spine"] is None, name
+        assert bars["texts"][0::2] == [make_figures.seconds_label(v) for v in rows["run_time_seconds"]], name
+        assert bars["texts"][1::2] == [f"\n{k}/4 solved" for k in rows["success_count"]], name
+    assert figures["lp_1e-4_pair.png"]["axes"][1]["xlabel"] == "shifted geometric mean solve time (s), lower is better"
+    assert figures["lp_1e-4_geomean.png"]["axes"][0]["xlabel"] == (
+        "shifted geometric mean of solve time (s), lower is better; failures charged 900 s")
+
+
+def test_fit_end_labels_keeps_long_labels_inside_a_narrow_panel(make_figures, monkeypatch):
+    # Two panels of about an inch each, whose end labels take up half a panel:
+    # the x ranges grow past the bars until every label ends inside its axes.
+    import matplotlib.pyplot as plt
+
+    monkeypatch.setattr(make_figures, "SOLVED_PANEL", False)
+    monkeypatch.setattr(make_figures, "BAR_ORDER", "rank")
+    rows = []
+    for i in range(6):
+        for solver_id, solved in (("scs_cpu_1e-4", 6), ("clarabel_1e-4", 3)):
+            rows.append({"dataset": "lp", "problem": f"p{i}", "solver_id": solver_id,
+                         "status": status.OPTIMAL if i < solved else status.TIME_LIMIT, "run_time_seconds": 250.0})
+    df = pd.DataFrame(rows)
+    fig = plt.figure(figsize=(4.0, 2.0))
+    ax_s, ax_t = make_figures.solved_axes(fig, fig.add_gridspec(1, 1)[0, 0])
+    gm, panels = make_figures.draw_solved_and_time(ax_s, ax_t, df, "", compact=True, family="lp")
+    make_figures.layout_bars(fig, panels)
+    renderer = fig.canvas.get_renderer()
+    try:
+        assert list(gm["solver_id"]) == ["scs_cpu_1e-4", "clarabel_1e-4"]
+        assert [panel.ax for panel in panels] == [ax_s, ax_t]
+        for panel in panels:
+            right = panel.ax.get_window_extent(renderer).x1
+            assert all(label.get_window_extent(renderer).x1 <= right for label in panel.labels)
+            assert panel.ax.get_xlim()[1] > max(label.xy[0] for label in panel.labels)
+        assert ax_s.get_xlim()[1] > 6  # the solves panel spans every problem, and more for "6/6"
+        # Its ticks and axis line stop at the number of problems.
+        lo, hi = ax_s.get_xlim()
+        ticks = [t for t in ax_s.get_xticks() if lo <= t <= hi]
+        assert len(ticks) > 1 and ticks[0] == 0 and all(t == int(t) and t <= 6 for t in ticks)
+        assert ax_s.spines["bottom"].get_bounds() == (0, 6)
+        assert [label.get_text() for label in panels[0].labels] == ["6/6", "3/6"]
+        assert [label.get_text() for label in panels[1].labels] == [
+            make_figures.seconds_label(v) for v in gm["run_time_seconds"]]
+    finally:
+        plt.close(fig)
+
+
+def test_solved_ticks_stop_at_the_number_of_problems(make_figures):
+    # matplotlib's default ticks for the x range (0, 50, ..., 250 here), those
+    # up to the number of problems ...
+    ticks = make_figures.SolvedTicks(157)
+    ticks.set_params(nbins=5)
+    assert list(ticks.tick_values(0, 239.4)) == [0, 50, 100, 150]
+    # ... or, where that leaves only 0 (0, 10, 20 here), 0 and that number.
+    ticks = make_figures.SolvedTicks(6)
+    ticks.set_params(nbins=1)
+    assert list(ticks.tick_values(0, 10.5)) == [0, 6]
 
 
 @pytest.mark.parametrize("lp_all", [False, True], ids=["default", "lp-all"])
