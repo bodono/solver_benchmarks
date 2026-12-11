@@ -625,7 +625,7 @@ def test_bench_modal_wrong_host_shards_are_queued_again_per_distinct_container(b
 
     summary, runners, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, max_host_tries=3)
 
-    assert summary == {"done": 1, "failed": 1, "pending": 0, "spent": pytest.approx(summary["spent"])}
+    assert summary == {"done": 1, "failed": 1, "pending": 0, "cancelled": 0, "spent": pytest.approx(summary["spent"])}
     spawned = runners["cpu"].spawned
     assert [n for _, n, _ in spawned].count("a") == 4
     assert [n for _, n, _ in spawned].count("b") == 3  # gives up after three distinct containers
@@ -668,6 +668,83 @@ def test_bench_modal_gpu_kinds_together_stay_within_the_gpu_limit(bench_modal, t
 
     assert summary["done"] == 16 and summary["failed"] == 0
     assert peak == bench_modal.GPU_LIMIT
+
+
+class _FakeClock:
+    """bench_modal's ``time``: each poll interval (``sleep``) moves the clock an hour on."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += 3600.0
+
+    def strftime(self, fmt):
+        return "00:00"
+
+
+def test_bench_modal_shards_cancelled_at_the_budget_are_counted_and_billed(bench_modal, tmp_path, monkeypatch, capsys):
+    # Seen in a real campaign launch: the budget guard cancelled 3 running shards and the run still ended
+    # "finished: done=48 failed=0 pending=0" with exit status 0, the cancelled shards counted nowhere.
+    clock = _FakeClock()
+    monkeypatch.setattr(bench_modal, "time", clock)
+    shards = bench_modal._prepare_shards([{"name": n, "gpu": False} for n in ("a", "b")])
+    for shard in shards:
+        shard["config"] = str(tmp_path / f"{shard['name']}.yaml")
+        Path(shard["config"]).write_text("run: {}\n")
+    active, peak = set(), [0]
+    runners = {kind: _FakeRunner({}, active, peak) for kind in bench_modal.CPUS}
+    rate = bench_modal.RATES_PER_HOUR["cpu"]
+
+    # Both shards start (each fits an hour of the budget), neither has finished at the next poll
+    # an hour later, when the projected spend (two container-hours) is over the budget.
+    summary = bench_modal._orchestrate(shards, runners, campaign="camp", budget_usd=1.5 * rate,
+                                       caps=bench_modal.MAX_IN_FLIGHT)
+
+    assert summary == {"done": 0, "failed": 0, "pending": 0, "cancelled": 2, "spent": pytest.approx(2 * rate)}
+    assert not active  # both calls were cancelled
+    assert f"finished: done=0 failed=0 pending=0 cancelled=2 spent~${2 * rate:.2f}" in capsys.readouterr().out
+    assert bench_modal._exit_status(summary) == 1
+
+
+@pytest.mark.parametrize("scripts, budget, want", [
+    ({}, 1e6, {"done": 2, "failed": 0, "pending": 0, "cancelled": 0}),
+    ({"b": [{"name": "b", "exit": 1, "rows": 0}]}, 1e6, {"done": 1, "failed": 1, "pending": 0, "cancelled": 0}),
+    ({}, 0.5, {"done": 0, "failed": 0, "pending": 2, "cancelled": 0}),  # no shard fits the budget
+])
+def test_bench_modal_exit_status_is_zero_only_when_every_shard_finished(bench_modal, tmp_path, monkeypatch,
+                                                                         scripts, budget, want):
+    shards = bench_modal._prepare_shards([{"name": n, "gpu": False} for n in ("a", "b")])
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, budget_usd=budget)
+
+    assert {k: summary[k] for k in want} == want
+    assert bench_modal._exit_status(summary) == (0 if want["done"] == 2 else 1)
+
+
+@pytest.mark.parametrize("counts, status", [
+    ({"done": 3, "failed": 0, "pending": 0, "cancelled": 0}, None),
+    ({"done": 2, "failed": 1, "pending": 0, "cancelled": 0}, 1),
+    ({"done": 2, "failed": 0, "pending": 1, "cancelled": 0}, 1),
+    ({"done": 2, "failed": 0, "pending": 0, "cancelled": 1}, 1),
+])
+def test_bench_modal_run_exits_non_zero_unless_every_shard_finished(bench_modal, tmp_path, monkeypatch,
+                                                                     counts, status):
+    # main is the entrypoint the stand-in decorator was given.
+    main = bench_modal.app.local_entrypoint.return_value.call_args.args[0]
+    spec = tmp_path / "campaign.json"
+    spec.write_text(json.dumps([{"name": "s", "gpu": False, "config": str(tmp_path / "s.yaml")}]))
+    monkeypatch.setattr(bench_modal, "_orchestrate", lambda shards, runners, **kwargs: {**counts, "spent": 1.0})
+
+    if status is None:
+        main(campaign="camp", spec=str(spec))
+    else:
+        with pytest.raises(SystemExit) as raised:
+            main(campaign="camp", spec=str(spec))
+        assert raised.value.code == status
 
 
 def _write_pins(tmp_path, data) -> str:
