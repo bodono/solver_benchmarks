@@ -5,7 +5,11 @@ interior-point solver with Python bindings for problems of the form
 ``min 1/2 x'Px + c'x`` s.t. ``Ax + s = b``, ``s`` in a product of cones. The
 0.0.1 release solves zero and nonnegative cones, i.e. LPs and convex QPs; it
 already has second-order and PSD cone descriptors, but solving with them raises
-``NotImplementedError``.
+``NotImplementedError``. Its main branch solves second-order cones too (from
+cpo3-org/cpo3#18; checked at 3d20e201 of 2026-12-07, which still reads version
+0.0.1); PSD cones still raise. A build from a commit of the repository is told
+apart from the release by the commit its row records
+(``metadata.runtime.solver_package_vcs``, from pip's ``direct_url.json``).
 
 The harness's QP form (``l <= Ax <= u``) is converted to that cone form the
 same way as for QTQP. Cone-form problems are passed through when they use only
@@ -103,9 +107,11 @@ _INFO_FIELDS = (
 )
 
 
-# cpo3 takes Clarabel's names; its defaults (Settings::default in the cpo3
-# 0.0.1 source, src/settings.rs) are Clarabel's too. Not checked against an
-# installed cpo3 by the tests: it is not installed where they ran.
+# cpo3 takes Clarabel's names, and its defaults are Clarabel's too: 1e-8 for
+# these three and for tol_infeas_abs / tol_infeas_rel, read from cpo3.Settings()
+# of the 0.0.1 release and of a build of the main branch at 3d20e201
+# (2026-12-07). tests/test_cpo3_adapter.py checks them against the installed
+# cpo3 whenever it is importable.
 CPO3_DEFAULT_TOLERANCES = {"tol_feas": 1e-8, "tol_gap_abs": 1e-8, "tol_gap_rel": 1e-8}
 
 

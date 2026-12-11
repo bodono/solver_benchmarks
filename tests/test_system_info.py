@@ -579,3 +579,57 @@ def test_runtime_metadata_records_numerical_library_versions_and_usable_cpus():
         "scipy": metadata.version("scipy"),
     }
     assert runtime["usable_cpu_count"] >= 1
+
+
+class _Distribution:
+    def __init__(self, direct_url):
+        self.direct_url = direct_url
+
+    def read_text(self, name):
+        assert name == "direct_url.json"
+        return self.direct_url
+
+
+@pytest.mark.parametrize(
+    ("direct_url", "expected"),
+    [
+        # pip install "cpo3 @ git+https://github.com/cpo3-org/cpo3.git@<sha>"
+        (
+            json.dumps({
+                "url": "https://github.com/cpo3-org/cpo3.git",
+                "vcs_info": {"vcs": "git", "commit_id": "3d20e201e08717ef5784152f85bbc907723af59f",
+                             "requested_revision": "3d20e201e08717ef5784152f85bbc907723af59f"},
+            }),
+            {"vcs": "git", "url": "https://github.com/cpo3-org/cpo3.git",
+             "commit_id": "3d20e201e08717ef5784152f85bbc907723af59f",
+             "requested_revision": "3d20e201e08717ef5784152f85bbc907723af59f"},
+        ),
+        # A local directory: its path is not recorded (it can name the user).
+        (json.dumps({"url": "file:///home/someone/cpo3", "dir_info": {"editable": True}}), None),
+        (None, None),  # installed from an index: no direct_url.json
+        ("not json", None),
+    ],
+    ids=["git", "local-dir", "index", "unreadable"],
+)
+def test_package_vcs_records_the_commit_of_a_repository_install(monkeypatch, direct_url, expected):
+    from solver_benchmarks.core import system_info
+
+    monkeypatch.setattr(system_info.metadata, "distribution", lambda package: _Distribution(direct_url))
+    system_info._package_vcs.cache_clear()
+    try:
+        assert system_info._package_vcs("cpo3") == expected
+    finally:
+        system_info._package_vcs.cache_clear()
+
+
+def test_runtime_metadata_records_the_vcs_commit_of_the_solver_package(monkeypatch):
+    from solver_benchmarks.core import environment
+
+    commit = {"vcs": "git", "url": "https://github.com/cpo3-org/cpo3.git", "commit_id": "3d20e201"}
+    monkeypatch.setattr(environment, "_package_version", lambda package: "0.0.1")
+    monkeypatch.setattr(environment, "_package_vcs", lambda package: commit if package == "cpo3" else None)
+    runtime = environment.runtime_metadata("cpo3")
+    assert runtime["solver_package_versions"] == {"cpo3": "0.0.1"}
+    assert runtime["solver_package_vcs"] == {"cpo3": commit}
+    # An index install records no source, so the key stays empty.
+    assert environment.runtime_metadata("scs")["solver_package_vcs"] == {}
