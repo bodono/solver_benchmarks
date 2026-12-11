@@ -7,6 +7,15 @@ an scs-python built against cuDSS.
 Results land on the ``scs-bench-results`` volume under NAME/<shard>/ and
 are fetched with ``modal volume get scs-bench-results NAME results/NAME``.
 
+The run ends with ``finished: done=D failed=F pending=P cancelled=C spent~$S``
+and exits with status 0 only when every shard finished (``done``); otherwise
+with status 1. ``failed``: the shard's run exited non-zero, or no host of the
+required kind took it within its tries. ``pending``: never started, because
+the budget (``--budget-usd``) could not fund it. ``cancelled``: running when
+the projected spend reached the budget, and stopped then (``spent`` includes
+its time up to that point). Rows a shard committed before it stopped stay on
+the volume.
+
 Code and data are kept apart. Every image carries the checkout, harness and
 reader modules (``problem_classes/*.py``) included, and each shard runs from
 it (``--repo-root /root/repo``), so the results' commit is the code that ran.
@@ -935,7 +944,13 @@ def _prepare_shards(shards: list[dict], *, cpu_kind: str = "cpu", big: str = "",
 
 def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_usd: float,
                  caps: Mapping[str, int], max_host_tries: int = MAX_HOST_TRIES, poll_seconds: float = 20.0) -> dict:
-    """Spawn the shards within the caps and the budget, poll them, queue wrong-host ones again."""
+    """Spawn the shards within the caps and the budget, poll them, queue wrong-host ones again.
+
+    Returns the counts of the ``finished:`` line: every shard is ``done``,
+    ``failed``, ``pending`` (never started) or ``cancelled`` (stopped while it
+    ran, when the projected spend reached the budget), and ``spent`` includes
+    the cancelled shards' time.
+    """
     pending = deque(shards)
     tries: Counter = Counter()  # distinct wrong-host containers per shard
     wrong_results: Counter = Counter()  # every wrong-host result per shard
@@ -943,7 +958,7 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
     poll_errors: Counter = Counter()  # consecutive transient poll errors per call
     running: dict = {}  # call -> (shard, start)
     spent = 0.0
-    done = failed = 0
+    done = failed = cancelled = 0
     print(f"campaign {campaign!r}: {len(shards)} shards, caps {dict(caps)} (GPUs at most {GPU_LIMIT}), "
           f"budget ${budget_usd:.0f}", flush=True)
     while pending or running:
@@ -954,11 +969,14 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
         projected = spent + sum((time.time() - t0) / 3600 * RATES_PER_HOUR[sh["kind"]] for sh, t0 in running.values())
         if projected >= budget_usd:
             print(f"BUDGET REACHED: projected ${projected:.2f} >= ${budget_usd:.0f}; cancelling {len(running)} running, dropping {len(pending)} pending")
-            for call in running:
+            for call, (sh, t0) in running.items():
                 try:
                     call.cancel()
                 except Exception as exc:
                     print(f"cancel failed: {exc}")
+                # It did not finish, and its container ran (and is billed) until now.
+                spent += (time.time() - t0) / 3600 * RATES_PER_HOUR[sh["kind"]]
+                cancelled += 1
             break
         launched = 0
         if pending and not running and all(projected + RATES_PER_HOUR[sh["kind"]] > budget_usd for sh in pending):
@@ -1038,8 +1056,13 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
                   f"spent~${spent:.2f} projected~${projected:.2f}", flush=True)
         if pending or running:
             time.sleep(poll_seconds)
-    print(f"finished: done={done} failed={failed} pending={len(pending)} spent~${spent:.2f}")
-    return {"done": done, "failed": failed, "pending": len(pending), "spent": spent}
+    print(f"finished: done={done} failed={failed} pending={len(pending)} cancelled={cancelled} spent~${spent:.2f}")
+    return {"done": done, "failed": failed, "pending": len(pending), "cancelled": cancelled, "spent": spent}
+
+
+def _exit_status(summary: Mapping) -> int:
+    """0 when every shard of the run finished, else 1 (some failed, were cancelled or never started)."""
+    return 0 if summary["failed"] == summary["pending"] == summary["cancelled"] == 0 else 1
 
 
 @app.local_entrypoint()
@@ -1090,4 +1113,9 @@ def main(
     runners = {"cpu": run_shard_cpu, "cpu_big": run_shard_cpu_big, "pdlp": run_shard_pdlp, "gpu": run_shard_gpu,
                "cuopt": run_shard_cuopt, "qtqp_cpu": run_shard_qtqp_cpu, "qtqp_gpu": run_shard_qtqp_gpu,
                "cpo3_cpu": run_shard_cpo3_cpu}
-    _orchestrate(shards, runners, campaign=campaign, budget_usd=budget_usd, caps=caps, max_host_tries=max_host_tries)
+    summary = _orchestrate(shards, runners, campaign=campaign, budget_usd=budget_usd, caps=caps,
+                           max_host_tries=max_host_tries)
+    # A script or chain that launches the run can tell a complete run from a
+    # partial one by the exit status alone.
+    if _exit_status(summary):
+        raise SystemExit(1)
