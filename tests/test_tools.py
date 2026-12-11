@@ -1461,7 +1461,8 @@ def test_order_bars_keeps_the_given_order_of_solvers_equal_on_both_keys(make_fig
 def _capture_figures(monkeypatch) -> dict[str, dict]:
     """What each figure make_figures saves draws, by file name: its size and,
     per axes, the visible y tick labels (bold ones apart), bar lengths, texts,
-    end labels (annotations), x label and where its texts sit."""
+    end labels (annotations), x label, x range, x ticks drawn, the bounds of
+    the x axis line, and where its texts sit."""
     from matplotlib.figure import Figure
     from matplotlib.text import Annotation
 
@@ -1476,7 +1477,11 @@ def _capture_figures(monkeypatch) -> dict[str, dict]:
             ticks = [t for t in ax.get_yticklabels() if t.get_visible()]
             box = ax.get_window_extent(renderer)
             ends = [t for t in ax.texts if isinstance(t, Annotation)]
+            lo, hi = ax.get_xlim()
             axes.append({
+                "xlim": (lo, hi),
+                "xticks": [float(t) for t in ax.get_xticks() if lo <= t <= hi],
+                "spine": ax.spines["bottom"].get_bounds(),
                 "names": [t.get_text() for t in ticks],
                 "bold": [t.get_text() for t in ticks if t.get_fontweight() == "bold"],
                 "bars": [p.get_width() for p in ax.patches],
@@ -1538,6 +1543,14 @@ def test_make_figures_solved_panel_draws_the_solves_beside_the_times(make_figure
         assert times["bars"] == pytest.approx(list(rows["run_time_seconds"])), name
         assert times["end_labels"] == [make_figures.seconds_label(v) for v in rows["run_time_seconds"]], name
         assert not any("solved" in text for text in times["texts"]), name
+        # The solves panel's x range runs past the problems to fit the end
+        # labels, but its ticks (whole numbers, from 0) and axis line stop at
+        # them; the times panel's axis line is whole.
+        assert solves["xlim"][1] > n_problems, name
+        assert len(solves["xticks"]) > 1 and solves["xticks"][0] == 0, name
+        assert all(t == int(t) and t <= n_problems for t in solves["xticks"]), name
+        assert solves["spine"] == (0, n_problems), name
+        assert times["spine"] is None, name
         compact = name != "lp_1e-4_geomean.png" and name != "lp_1e-4_geomean_largest.png"
         assert solves["xlabel"] == ("problems solved,\nhigher is better" if compact
                                     else "problems solved, higher is better"), name
@@ -1573,6 +1586,7 @@ def test_make_figures_bars_are_unchanged_without_solved_panel(make_figures, tmp_
         assert bars["names"] == [make_figures.solver_label(s) for s in rows["solver_id"]], name
         assert bars["bars"] == pytest.approx(list(rows["run_time_seconds"])), name
         assert bars["end_labels"] == [], name
+        assert bars["spine"] is None, name
         assert bars["texts"][0::2] == [make_figures.seconds_label(v) for v in rows["run_time_seconds"]], name
         assert bars["texts"][1::2] == [f"\n{k}/4 solved" for k in rows["success_count"]], name
     assert figures["lp_1e-4_pair.png"]["axes"][1]["xlabel"] == "shifted geometric mean solve time (s), lower is better"
@@ -1605,12 +1619,29 @@ def test_fit_end_labels_keeps_long_labels_inside_a_narrow_panel(make_figures, mo
             right = panel.ax.get_window_extent(renderer).x1
             assert all(label.get_window_extent(renderer).x1 <= right for label in panel.labels)
             assert panel.ax.get_xlim()[1] > max(label.xy[0] for label in panel.labels)
-        assert ax_s.get_xlim()[1] >= 6  # the solves panel spans every problem
+        assert ax_s.get_xlim()[1] > 6  # the solves panel spans every problem, and more for "6/6"
+        # Its ticks and axis line stop at the number of problems.
+        lo, hi = ax_s.get_xlim()
+        ticks = [t for t in ax_s.get_xticks() if lo <= t <= hi]
+        assert len(ticks) > 1 and ticks[0] == 0 and all(t == int(t) and t <= 6 for t in ticks)
+        assert ax_s.spines["bottom"].get_bounds() == (0, 6)
         assert [label.get_text() for label in panels[0].labels] == ["6/6", "3/6"]
         assert [label.get_text() for label in panels[1].labels] == [
             make_figures.seconds_label(v) for v in gm["run_time_seconds"]]
     finally:
         plt.close(fig)
+
+
+def test_solved_ticks_stop_at_the_number_of_problems(make_figures):
+    # matplotlib's default ticks for the x range (0, 50, ..., 250 here), those
+    # up to the number of problems ...
+    ticks = make_figures.SolvedTicks(157)
+    ticks.set_params(nbins=5)
+    assert list(ticks.tick_values(0, 239.4)) == [0, 50, 100, 150]
+    # ... or, where that leaves only 0 (0, 10, 20 here), 0 and that number.
+    ticks = make_figures.SolvedTicks(6)
+    ticks.set_params(nbins=1)
+    assert list(ticks.tick_values(0, 10.5)) == [0, 6]
 
 
 @pytest.mark.parametrize("lp_all", [False, True], ids=["default", "lp-all"])

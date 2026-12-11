@@ -603,6 +603,23 @@ class EndLabels:
         self.floor = floor
 
 
+class SolvedTicks(MaxNLocator):
+    """The x ticks of the solves panel: matplotlib's default ticks for its x
+    range, whole numbers only, and none past the number of problems, which
+    the x range runs past to fit the end labels. Where that leaves only 0 (a
+    panel too narrow for a default step within the number of problems), the
+    ticks are 0 and the number of problems."""
+
+    def __init__(self, n_problems: int) -> None:
+        super().__init__(nbins="auto", steps=[1, 2, 2.5, 5, 10], integer=True)
+        self.n_problems = n_problems
+
+    def tick_values(self, vmin: float, vmax: float) -> np.ndarray:
+        ticks = super().tick_values(vmin, vmax)
+        ticks = ticks[ticks <= self.n_problems]
+        return ticks if len(ticks) > 1 else np.array([0.0, float(self.n_problems)])
+
+
 def solved_axes(fig, cell) -> tuple[Any, Any]:
     """The solves and times axes of --solved-panel, side by side in ``cell``
     (a SubplotSpec of ``fig``)."""
@@ -617,7 +634,8 @@ def draw_solved_and_time(ax_s, ax_t, df: pd.DataFrame, title: str, compact: bool
     rows (BAR_ORDER) and colours as :func:`draw_geomean`'s.
 
     Each solves bar ends in a bold ``solved/problems`` label and each time bar
-    in its time; the solves panel spans at least every problem in ``df``.
+    in its time; the solves panel spans at least every problem in ``df``, and
+    its x ticks and axis line stop at that number (:class:`SolvedTicks`).
     Returns ``draw_geomean``'s table and the panels' end labels, whose x
     ranges :func:`layout_bars` sets once the figure is laid out.
     """
@@ -648,8 +666,11 @@ def draw_solved_and_time(ax_s, ax_t, df: pd.DataFrame, title: str, compact: bool
         ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
         ax.tick_params(axis="x", labelsize=fs - 1)
         finish_bar_axes(ax)
-    # matplotlib's default ticks, but whole numbers only.
-    ax_s.xaxis.set_major_locator(MaxNLocator(nbins="auto", steps=[1, 2, 2.5, 5, 10], integer=True))
+    # The x range runs past the number of problems to fit the end labels
+    # (fit_end_labels); the ticks and the axis line stop at it at any x range,
+    # so that the axis does not read as a larger total.
+    ax_s.xaxis.set_major_locator(SolvedTicks(n_problems))
+    ax_s.spines["bottom"].set_bounds(0, n_problems)
     ax_s.set_yticklabels(labels, fontsize=fs)
     for tick, scs in zip(ax_s.get_yticklabels(), is_scs, strict=True):
         if scs:
