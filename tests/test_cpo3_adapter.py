@@ -415,3 +415,16 @@ def test_cpo3_numerical_failure_is_solver_error(tmp_path, monkeypatch):
     assert result.status == status.SOLVER_ERROR
     assert "factorization failed" in result.info["error"]
     assert result.run_time_seconds is not None
+
+
+def test_cpo3_defaults_are_the_ones_the_harness_assumes():
+    # requested_tolerance falls back to CPO3_DEFAULT_TOLERANCES for an unset
+    # knob, and tools/make_campaign.py's certificate settings take cpo3's
+    # tol_infeas_abs / tol_infeas_rel defaults as 1e-8: hold both to the
+    # installed cpo3 (0.0.1 and the main branch at 3d20e201 agree).
+    cpo3 = pytest.importorskip("cpo3")
+    from solver_benchmarks.solvers.cpo3_adapter import CPO3_DEFAULT_TOLERANCES
+
+    defaults = cpo3.Settings()
+    assert {name: getattr(defaults, name) for name in CPO3_DEFAULT_TOLERANCES} == CPO3_DEFAULT_TOLERANCES
+    assert (defaults.tol_infeas_abs, defaults.tol_infeas_rel) == (1e-8, 1e-8)

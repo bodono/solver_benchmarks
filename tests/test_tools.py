@@ -276,7 +276,7 @@ def _load_bench_modal(monkeypatch, **environ):
     with only the image variables in ``environ`` set."""
     from unittest import mock
 
-    for name in ("SCS_PYTHON_REF", "SCS_BUILD_THREADS", "BENCH_MODAL_PINS", "QTQP_REPO", "CPO3_REPO"):
+    for name in ("SCS_PYTHON_REF", "SCS_BUILD_THREADS", "BENCH_MODAL_PINS", "QTQP_REPO", "CPO3_REPO", "CPO3_REF"):
         monkeypatch.delenv(name, raising=False)
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
@@ -803,6 +803,105 @@ def test_bench_modal_refuses_an_scs_pin_when_scs_is_built_from_source(monkeypatc
 def test_bench_modal_refuses_a_local_checkout_that_is_not_there(monkeypatch, tmp_path):
     with pytest.raises(SystemExit, match="CPO3_REPO"):
         _load_bench_modal(monkeypatch, CPO3_REPO=str(tmp_path / "nonexistent"))
+
+
+CPO3_COMMIT = "3d20e201e08717ef5784152f85bbc907723af59f"
+
+
+def test_bench_modal_builds_cpo3_from_a_commit_before_the_checkout(monkeypatch):
+    bench_modal = _load_bench_modal(monkeypatch, CPO3_REF=CPO3_COMMIT)
+    assert bench_modal.CPO3_REF == CPO3_COMMIT
+    commands = _image_commands()
+    build = [c for c in commands if "git+https://github.com/cpo3-org/cpo3.git@" in c]
+    assert build == [f"PATH=/root/.cargo/bin:$PATH MATURIN_PEP517_ARGS=--locked "
+                     f"pip install --no-deps 'cpo3 @ git+https://github.com/cpo3-org/cpo3.git@{CPO3_COMMIT}'"]
+    at = commands.index(build[0])
+    assert commands[at - 1] == bench_modal.RUSTUP
+    # The build fails unless pip installed that commit, and it is recorded for host.txt.
+    assert commands[at + 1] == bench_modal._cpo3_commit_check(CPO3_COMMIT)
+    assert f"commit {CPO3_COMMIT}" in commands[at + 2] and bench_modal.CPO3_BUILD_RECORD in commands[at + 2]
+    # The checkout is the cpo3 image's last layer, so a harness change keeps the cpo3 build cached.
+    assert commands[-1] == "pip install --no-deps -e /root/repo"
+
+
+def test_bench_modal_installs_the_released_cpo3_without_a_commit(monkeypatch):
+    _load_bench_modal(monkeypatch)
+    assert not any("cpo3-org/cpo3" in c for c in _image_commands())
+    assert any(c[0].endswith("pip_install") and "cpo3>=0.0.1" in c[1]
+               for c in sys.modules["modal"].mock_calls)
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [
+        {"CPO3_REF": "3d20e201"},  # not a full SHA
+        {"CPO3_REF": "main"},
+        {"CPO3_REF": CPO3_COMMIT, "CPO3_REPO": "."},
+    ],
+    ids=["short", "branch", "with-local-checkout"],
+)
+def test_bench_modal_refuses_a_cpo3_build_it_cannot_identify(monkeypatch, environ):
+    with pytest.raises(SystemExit, match="CPO3_REF"):
+        _load_bench_modal(monkeypatch, **environ)
+
+
+def test_bench_modal_refuses_a_cpo3_pin_with_a_cpo3_commit(monkeypatch, tmp_path):
+    pins = _write_pins(tmp_path, {"pins": {"cpu": {"cpo3": "0.0.1"}}})
+    with pytest.raises(SystemExit, match="drop the cpo3 pin"):
+        _load_bench_modal(monkeypatch, BENCH_MODAL_PINS=pins, CPO3_REF=CPO3_COMMIT)
+
+
+def test_bench_modal_cpo3_shards_need_the_commit_the_images_build(bench_modal):
+    shard = [{"name": "lp_netlib_cpo3_1e-4", "gpu": False, "runner": "cpo3_cpu_small",
+              "cpo3_ref": CPO3_COMMIT[:12]}]
+    with pytest.raises(SystemExit, match="CPO3_REF"):
+        bench_modal._prepare_shards([dict(s) for s in shard])
+    with pytest.raises(SystemExit, match="needs cpo3"):
+        bench_modal._prepare_shards([dict(s) for s in shard], cpo3_ref="0" * 40)
+    (out,) = bench_modal._prepare_shards([dict(s) for s in shard], cpo3_ref=CPO3_COMMIT, require_cpu="25/1")
+    assert out["kind"] == "cpo3_cpu_small" and out["controls"]["require_cpu"] == "25/1"
+
+
+def test_bench_modal_cpo3_kinds_mirror_the_cpu_kinds(bench_modal):
+    # cpo3_cpu_small has the cpu kind's 16 GiB and ceiling, cpo3_cpu the
+    # big-CPU kind's 64 GiB and ceiling, so a cpo3 run can place each problem
+    # on the memory the other solvers had.
+    for cpo3_kind, cpu_kind in (("cpo3_cpu_small", "cpu"), ("cpo3_cpu", "cpu_big")):
+        assert cpo3_kind in bench_modal.CPU_KINDS
+        assert bench_modal.HARD_CAPS[cpo3_kind] == bench_modal.HARD_CAPS[cpu_kind]
+        assert bench_modal.RATES_PER_HOUR[cpo3_kind] == bench_modal.RATES_PER_HOUR[cpu_kind]
+        assert bench_modal.CPUS[cpo3_kind] == bench_modal.CPUS[cpu_kind]
+    memory = {c.kwargs["max_containers"]: c.kwargs["memory"] for c in bench_modal.app.function.call_args_list
+              if "max_containers" in c.kwargs and c.kwargs.get("image") is bench_modal.cpo3_image}
+    assert memory == {32: 16384, 16: 65536}
+
+
+def test_bench_modal_host_record_names_a_repository_build(bench_modal, tmp_path, monkeypatch):
+    import importlib.metadata as md
+
+    class Distribution:
+        version = "0.0.1"  # importlib.metadata.version reads it through distribution()
+
+        def read_text(self, name):
+            return json.dumps({"url": "https://github.com/cpo3-org/cpo3.git",
+                               "vcs_info": {"vcs": "git", "commit_id": CPO3_COMMIT}})
+
+    real = md.distribution
+
+    def distribution(name):
+        if name == "cpo3":
+            return Distribution()
+        return real(name)
+
+    monkeypatch.setattr(md, "distribution", distribution)
+    record = tmp_path / "cpo3_build.txt"
+    record.write_text(f"commit {CPO3_COMMIT} https://github.com/cpo3-org/cpo3.git\nrustc 1.97.1\n")
+    monkeypatch.setattr(bench_modal, "CPO3_BUILD_RECORD", str(record))
+    lines = bench_modal._host_report().splitlines()
+    assert f"vcs cpo3 {CPO3_COMMIT} https://github.com/cpo3-org/cpo3.git" in lines
+    assert lines[-4:-2] == [f"cpo3_build commit {CPO3_COMMIT} https://github.com/cpo3-org/cpo3.git",
+                            "cpo3_build rustc 1.97.1"]
+    assert lines[-2].startswith("scs-python ")  # the SCS lines stay last
 
 
 def _image_commands() -> list[str]:

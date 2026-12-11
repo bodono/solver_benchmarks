@@ -60,8 +60,8 @@ them is set by environment variables on the launching machine:
 ``BENCH_MODAL_PINS=path/to/pins.json``
     Solver and library versions per image, e.g.
     ``{"pins": {"cpu": {"osqp": "1.1.3", "numpy": "2.5.3"}, "cuopt": {"cuopt-cu12": "26.8.0"}}}``.
-    Image keys are those of IMAGE_KEYS; ``qtqp_cpu`` and ``cpo3_cpu`` build
-    on ``cpu``. A value is a version (``==``) or a specifier (``<1.16``). A
+    Image keys are those of IMAGE_KEYS; ``qtqp_cpu`` and the cpo3 kinds
+    (``cpo3_cpu``, ``cpo3_cpu_small``) build on ``cpu``. A value is a version (``==``) or a specifier (``<1.16``). A
     pin must name a package the image installs. The file may also give
     ``scs_python_ref`` and ``scs_build_threads``.
 ``SCS_BUILD_THREADS=1`` (or ``serial_psd``)
@@ -75,6 +75,14 @@ them is set by environment variables on the launching machine:
     "1", "0" or "serial_psd"). See "SCS built from source" below.
 ``QTQP_REPO`` / ``CPO3_REPO``
     Build QTQP / cpo3 from a local checkout instead of PyPI.
+``CPO3_REF=<commit of cpo3-org/cpo3>``
+    Build cpo3 from that commit of its repository instead of PyPI (a full
+    40-character SHA; not with CPO3_REPO). pip records the commit in cpo3's
+    ``direct_url.json``; the image build fails unless it is that commit, and
+    every row (``metadata.runtime.solver_package_vcs``) and host.txt (a
+    ``vcs cpo3 ...`` line and ``cpo3_build`` lines with the Rust toolchain)
+    record it. A shard in the spec may carry ``cpo3_ref``: the run refuses to
+    start unless the images build that commit.
 """
 
 from __future__ import annotations
@@ -359,15 +367,23 @@ def _with_scs_source(image: modal.Image) -> modal.Image:
     )
 
 
-cpu_image = (
-    _with_scs_source(
-        modal.Image.debian_slim(python_version="3.12")
-        .apt_install("build-essential", "libopenblas-dev", "liblapack-dev", "git")
-        .pip_install(*_pinned("cpu", [*HARNESS_PKGS, *SOLVER_PKGS, "scs"]))
+def _with_repo(image: modal.Image) -> modal.Image:
+    """``image`` with the checkout (harness and reader modules) installed, as
+    the last layers: a change to the checkout rebuilds only these."""
+    return image.add_local_dir(str(REPO), "/root/repo", ignore=REPO_IGNORE, copy=True).run_commands(
+        "pip install --no-deps -e /root/repo"
     )
-    .add_local_dir(str(REPO), "/root/repo", ignore=REPO_IGNORE, copy=True)
-    .run_commands("pip install --no-deps -e /root/repo")
+
+
+# The cpu image without the checkout; the cpo3 image adds its build to this,
+# so that a harness change does not rebuild cpo3. The cpu image's layers are
+# the same as before the split.
+cpu_base_image = _with_scs_source(
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("build-essential", "libopenblas-dev", "liblapack-dev", "git")
+    .pip_install(*_pinned("cpu", [*HARNESS_PKGS, *SOLVER_PKGS, "scs"]))
 )
+cpu_image = _with_repo(cpu_base_image)
 
 CUDA_IMAGE = "nvidia/cuda:12.6.3-devel-ubuntu22.04"
 
@@ -492,26 +508,64 @@ qtqp_gpu_image = (
 )
 
 # cpo3 (Rust/PyO3 interior-point solver). The released wheel is installed from
-# PyPI; set CPO3_REPO=/path/to/checkout to build it inside the image with
-# maturin from a local checkout instead. As for QTQP, nothing here may depend on
-# a local path that is not guaranteed to exist.
+# PyPI. CPO3_REF=<commit> builds that commit of cpo3-org/cpo3 instead (pip from
+# the git URL, with maturin and the stable Rust toolchain; Cargo.lock is held
+# with --locked), and CPO3_REPO=/path/to/checkout a local checkout. cpo3's main
+# branch has kept the release's version number, so a build from a commit is
+# identified by the commit, which pip writes to cpo3's direct_url.json (PEP
+# 610): the build fails unless it is CPO3_REF, CPO3_BUILD_RECORD keeps it with
+# the toolchain for host.txt, and every row records it
+# (metadata.runtime.solver_package_vcs). As for QTQP, nothing here may depend
+# on a local path that is not guaranteed to exist.
 CPO3_PIN = "cpo3>=0.0.1"
+CPO3_URL = "https://github.com/cpo3-org/cpo3.git"
+CPO3_REF = _full_sha("CPO3_REF", os.environ.get("CPO3_REF"))
+CPO3_BUILD_RECORD = "/opt/cpo3_build.txt"
 CPO3_IGNORE = ["target", ".venv", ".git", "**/__pycache__", "benchmarks", "**/*.so"]
+RUSTUP = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+
+
+def _cpo3_commit_check(ref: str) -> str:
+    """An image step that fails unless the installed cpo3 came from commit ``ref``."""
+    return (
+        "python -c \"import importlib.metadata as md, json; "
+        "u = json.loads(md.distribution('cpo3').read_text('direct_url.json') or '{}'); "
+        "c = u.get('vcs_info', {}).get('commit_id'); "
+        f"assert c == '{ref}', f'cpo3 built from {{c}}, not {ref}'; "
+        "print('cpo3', md.version('cpo3'), 'from', u['url'], c)\""
+    )
 
 
 def _with_cpo3(image: modal.Image) -> modal.Image:
     local = _local_checkout("CPO3_REPO")
+    if local and CPO3_REF:
+        raise SystemExit("CPO3_REPO and CPO3_REF are both set; give one")
     if local:
         return (
             image.apt_install("curl")
-            .run_commands("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal", "pip install maturin")
+            .run_commands(RUSTUP, "pip install maturin")
             .add_local_dir(local, "/root/cpo3", ignore=CPO3_IGNORE, copy=True)
             .run_commands("PATH=/root/.cargo/bin:$PATH pip install /root/cpo3")
+        )
+    if CPO3_REF:
+        if "cpo3" in PINS.get("cpu", {}):
+            raise SystemExit(f"BENCH_MODAL_PINS pins cpo3, but CPO3_REF={CPO3_REF} builds it from that commit; "
+                             "drop the cpo3 pin")
+        return image.apt_install("curl").run_commands(
+            RUSTUP,
+            # --no-deps: numpy and scipy stay the pinned ones of the cpu image.
+            f"PATH=/root/.cargo/bin:$PATH MATURIN_PEP517_ARGS=--locked "
+            f"pip install --no-deps 'cpo3 @ git+{CPO3_URL}@{CPO3_REF}'",
+            _cpo3_commit_check(CPO3_REF),
+            f"(echo 'commit {CPO3_REF} {CPO3_URL}'; /root/.cargo/bin/rustc --version; "
+            f"/root/.cargo/bin/cargo --version) > {CPO3_BUILD_RECORD} && cat {CPO3_BUILD_RECORD}",
         )
     return image.pip_install(*_pinned("cpu", [CPO3_PIN]))
 
 
-cpo3_image = _with_cpo3(cpu_image).run_commands("python -c 'import cpo3; print(cpo3.Settings())'")
+cpo3_image = _with_repo(
+    _with_cpo3(cpu_base_image).run_commands("python -c 'import cpo3; print(cpo3.Settings())'")
+)
 
 _unused_pins = sorted({(image, name) for image, pins in PINS.items() for name in pins} - _USED_PINS)
 if _unused_pins:
@@ -523,18 +577,24 @@ VOLUMES = {"/data": data_vol, "/results": results_vol}
 # --- Runner kinds -----------------------------------------------------------------
 
 # Reserved CPU cores per runner kind (Modal's cpu=); the default thread count.
-CPUS = {"cpu": 4, "cpu_big": 4, "pdlp": 4, "qtqp_cpu": 4, "cpo3_cpu": 4, "gpu": 8, "cuopt": 8, "qtqp_gpu": 8}
+CPUS = {"cpu": 4, "cpu_big": 4, "pdlp": 4, "qtqp_cpu": 4, "cpo3_cpu": 4, "cpo3_cpu_small": 4, "gpu": 8, "cuopt": 8,
+        "qtqp_gpu": 8}
 # Runner kinds on CPU hosts, to which --require-cpu applies, and on GPU hosts,
 # to which --require-gpu applies.
-CPU_KINDS = {"cpu", "cpu_big", "pdlp", "qtqp_cpu", "cpo3_cpu"}
+CPU_KINDS = {"cpu", "cpu_big", "pdlp", "qtqp_cpu", "cpo3_cpu", "cpo3_cpu_small"}
 GPU_KINDS = {"gpu", "cuopt", "qtqp_gpu"}
 # Containers of each kind at once, by default (--max-in-flight changes them).
-MAX_IN_FLIGHT = {"cpu": 16, "cpu_big": 8, "pdlp": 8, "gpu": 2, "cuopt": 1, "qtqp_cpu": 8, "qtqp_gpu": 2, "cpo3_cpu": 8}
+MAX_IN_FLIGHT = {"cpu": 16, "cpu_big": 8, "pdlp": 8, "gpu": 2, "cuopt": 1, "qtqp_cpu": 8, "qtqp_gpu": 2, "cpo3_cpu": 8,
+                 "cpo3_cpu_small": 16}
 # The most --max-in-flight may ask for, and each function's max_containers:
 # 32 CPU and 16 big-CPU containers, 10 GPUs (the workspace's GPU limit; above
 # it Modal queues the extra shards while the budget guard charges them from
-# spawn). The other 64 GiB CPU kinds stay at their defaults.
-HARD_CAPS = {"cpu": 32, "cpu_big": 16, "pdlp": 8, "qtqp_cpu": 8, "cpo3_cpu": 8, "gpu": 10, "cuopt": 10, "qtqp_gpu": 10}
+# spawn). cpo3's two kinds take the same ceilings as cpu (cpo3_cpu_small, 16
+# GiB) and cpu_big (cpo3_cpu, 64 GiB), so that a cpo3 run can place each
+# problem on the memory the other solvers had; the other 64 GiB CPU kinds stay
+# at their defaults.
+HARD_CAPS = {"cpu": 32, "cpu_big": 16, "pdlp": 8, "qtqp_cpu": 8, "cpo3_cpu": 16, "cpo3_cpu_small": 32, "gpu": 10,
+             "cuopt": 10, "qtqp_gpu": 10}
 GPU_LIMIT = 10  # GPU containers at once, all GPU kinds together
 MAX_HOST_TRIES = 40  # distinct wrong-host containers per shard (one container can reject several)
 # A container whose stop did not take effect can return the same requeued shard
@@ -595,7 +655,9 @@ HOST_PACKAGES = sorted({"scs", "numpy", "scipy", *(_req_name(r) for r in SOLVER_
 
 def _host_report() -> str:
     """The host and software of this container, in the lines host.txt records:
-    CPU, core count, GPU, cuDSS packages, ``pkg NAME VERSION`` lines, the
+    CPU, core count, GPU, cuDSS packages, ``pkg NAME VERSION`` lines,
+    ``vcs NAME COMMIT URL`` for a package pip built from a repository commit,
+    ``cpo3_build ...`` (CPO3_BUILD_RECORD of a CPO3_REF build), the
     scs-python / scs_source commits of a source build and its threading
     (``scs_build ...``: SCS_BUILD_RECORD of a threaded build, else ``threads 0``)."""
     import importlib.metadata as md
@@ -618,6 +680,21 @@ def _host_report() -> str:
             lines.append(f"pkg {pkg} {md.version(pkg)}")
         except md.PackageNotFoundError:
             pass
+    # A package pip built from a repository commit (cpo3 with CPO3_REF): the
+    # commit from its direct_url.json (PEP 610), since the version number can
+    # be a release's.
+    for pkg in HOST_PACKAGES:
+        try:
+            url = json.loads(md.distribution(pkg).read_text("direct_url.json") or "{}")
+        except (md.PackageNotFoundError, OSError, ValueError):
+            continue
+        commit = (url.get("vcs_info") or {}).get("commit_id") if isinstance(url, dict) else None
+        if commit:
+            lines.append(f"vcs {pkg} {commit} {url.get('url', '')}")
+    try:
+        lines.extend(f"cpo3_build {line}" for line in Path(CPO3_BUILD_RECORD).read_text().splitlines() if line.strip())
+    except OSError:
+        pass
     commits = [_command_output(["git", "-C", d, "rev-parse", "HEAD"]).strip() or "none"
                for d in ("/opt/scs-python", "/opt/scs-python/scs_source")]
     lines.append(f"scs-python {commits[0]} scs_source {commits[1]}")
@@ -751,6 +828,12 @@ def run_shard_cpo3_cpu(campaign: str, name: str, config_yaml: str, controls: str
     return _run_kind("cpo3_cpu", campaign, name, config_yaml, controls)
 
 
+# cpo3 on the cpu kind's 16 GiB, for problems that fit there.
+@_function("cpo3_cpu_small", cpo3_image, 16384)
+def run_shard_cpo3_cpu_small(campaign: str, name: str, config_yaml: str, controls: str = "") -> dict:
+    return _run_kind("cpo3_cpu_small", campaign, name, config_yaml, controls)
+
+
 @app.function(image=cpu_image, cpu=2.0)
 def probe_cpu() -> str:
     import platform
@@ -871,7 +954,8 @@ def probe_cuopt() -> str:
 #   GPU shard: A100-80GB $2.50 + 8 cores x $0.135 + 64 GiB x $0.024 ~ $5.12/h
 #   big CPU shard (also the PDLP shard): 4 cores x $0.135 + 64 GiB x $0.024 ~ $2.08/h
 RATES_PER_HOUR = {"cpu": 0.92 * 1.2, "cpu_big": 2.08 * 1.2, "pdlp": 2.08 * 1.2, "gpu": 5.12 * 1.2, "cuopt": 5.12 * 1.2,
-                  "qtqp_cpu": 2.08 * 1.2, "qtqp_gpu": 5.12 * 1.2, "cpo3_cpu": 2.08 * 1.2}
+                  "qtqp_cpu": 2.08 * 1.2, "qtqp_gpu": 5.12 * 1.2, "cpo3_cpu": 2.08 * 1.2,
+                  "cpo3_cpu_small": 0.92 * 1.2}
 
 
 def _parse_max_in_flight(text: str) -> dict[str, int]:
@@ -909,7 +993,7 @@ def _check_host_requirement(name: str, req_cpu: str, req_gpu: str) -> None:
 
 def _prepare_shards(shards: list[dict], *, cpu_kind: str = "cpu", big: str = "", threads: int = 0,
                     require_cpu: str = "", require_gpu: str = "", scs_python_ref: str = "",
-                    scs_build_threads: str = "") -> list[dict]:
+                    scs_build_threads: str = "", cpo3_ref: str = "") -> list[dict]:
     """Give each shard its runner kind and its run controls; refuse a spec this run cannot honour."""
     if threads < 0:
         raise SystemExit(f"--threads must be 0 (the reserved cores) or more, got {threads}")
@@ -933,6 +1017,10 @@ def _prepare_shards(shards: list[dict], *, cpu_kind: str = "cpu", big: str = "",
         if want_ref and not (scs_python_ref and (scs_python_ref.startswith(want_ref) or want_ref.startswith(scs_python_ref))):
             raise SystemExit(f"{s['name']} needs scs-python {want_ref}; the images build "
                              f"{scs_python_ref or 'the PyPI scs'} (set SCS_PYTHON_REF)")
+        want_cpo3 = str(s.get("cpo3_ref") or "")
+        if want_cpo3 and not (cpo3_ref and (cpo3_ref.startswith(want_cpo3) or want_cpo3.startswith(cpo3_ref))):
+            raise SystemExit(f"{s['name']} needs cpo3 {want_cpo3}; the images build "
+                             f"{cpo3_ref or 'the PyPI cpo3 (or CPO3_REPO)'} (set CPO3_REF)")
         if "scs_build_threads" in s:
             want = _thread_mode(s["scs_build_threads"], f"{s['name']}: scs_build_threads")
             if want != scs_build_threads:
@@ -1104,15 +1192,16 @@ def main(
         shards = [s for s in shards if s["name"] in wanted]
     shards = _prepare_shards(shards, cpu_kind=cpu_kind, big=big, threads=threads, require_cpu=require_cpu,
                              require_gpu=require_gpu, scs_python_ref=SCS_PYTHON_REF,
-                             scs_build_threads=SCS_BUILD_THREADS)
+                             scs_build_threads=SCS_BUILD_THREADS, cpo3_ref=CPO3_REF)
     print(f"scs-python {SCS_PYTHON_REF or '(PyPI scs; GPU image: default branch)'}; "
+          f"cpo3 {CPO3_REF or '(PyPI or CPO3_REPO)'}; "
           f"SCS_BUILD_THREADS={SCS_BUILD_THREADS or '0'}; "
           f"pins {json.dumps(PINS, sort_keys=True) if PINS else '(none)'}; "
           f"threads {threads or 'reserved cores'}; require_cpu {require_cpu or '(any)'}; "
           f"require_gpu {require_gpu or '(any)'}", flush=True)
     runners = {"cpu": run_shard_cpu, "cpu_big": run_shard_cpu_big, "pdlp": run_shard_pdlp, "gpu": run_shard_gpu,
                "cuopt": run_shard_cuopt, "qtqp_cpu": run_shard_qtqp_cpu, "qtqp_gpu": run_shard_qtqp_gpu,
-               "cpo3_cpu": run_shard_cpo3_cpu}
+               "cpo3_cpu": run_shard_cpo3_cpu, "cpo3_cpu_small": run_shard_cpo3_cpu_small}
     summary = _orchestrate(shards, runners, campaign=campaign, budget_usd=budget_usd, caps=caps,
                            max_host_tries=max_host_tries)
     # A script or chain that launches the run can tell a complete run from a
