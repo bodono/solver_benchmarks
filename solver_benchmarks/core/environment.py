@@ -7,7 +7,7 @@ import platform
 import sys
 from collections.abc import Mapping
 
-from .system_info import _detect_cpu_model, _package_version, usable_cpu_count
+from .system_info import _detect_cpu_model, _package_vcs, _package_version, usable_cpu_count
 
 SOLVER_PACKAGES = {
     "clarabel": ("clarabel",),
@@ -47,7 +47,10 @@ def runtime_metadata(solver_name: str, environ: Mapping[str, str] | None = None)
     the BLAS / OpenMP thread variables of ``environ`` (default: this
     process's environment, which in a worker is what the runner gave it;
     ``None`` for a variable that is not set), and the installed versions
-    of the solver's backing package(s) and of NumPy and SciPy. System-level snapshots
+    of the solver's backing package(s) and of NumPy and SciPy, with the
+    version-control commit of any of those packages pip installed from a
+    repository (``solver_package_vcs``; empty for index installs: a build
+    from a commit can carry a release's version number). System-level snapshots
     (memory, full CPU detail) are captured *once* per run in the
     manifest's ``system`` block — duplicating them here would bloat
     every results row without adding signal. The CPU model is the
@@ -58,6 +61,11 @@ def runtime_metadata(solver_name: str, environ: Mapping[str, str] | None = None)
     package_versions = {
         package: _package_version(package)
         for package in SOLVER_PACKAGES.get(solver_name, ())
+    }
+    package_vcs = {
+        package: vcs
+        for package in SOLVER_PACKAGES.get(solver_name, ())
+        if (vcs := _package_vcs(package)) is not None
     }
     # ``python_executable`` is recorded as the basename only (e.g.
     # ``python3.12``) rather than the full path, since the full path
@@ -78,6 +86,7 @@ def runtime_metadata(solver_name: str, environ: Mapping[str, str] | None = None)
         "usable_cpu_count": usable_cpu_count(),
         "thread_env": {name: environ.get(name) for name in THREAD_LIMIT_ENV_VARS},
         "solver_package_versions": package_versions,
+        "solver_package_vcs": package_vcs,
         # The BLAS/LAPACK behind most solvers ships with these, and in an
         # environment matrix each environment can have its own builds; the
         # manifest's system block only describes the driver's.

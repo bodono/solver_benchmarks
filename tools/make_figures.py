@@ -33,7 +33,9 @@ Output: for each family and tolerance, a Dolan-Moré performance profile over
 all problems and over the largest quartile by nonzeros, plus a
 shifted-geometric-mean bar chart, with the SCS series drawn in front (bars
 by shifted geometric mean, or with ``--bar-order rank`` by verified solves
-and then shifted geometric mean);
+and then shifted geometric mean; each bar is labelled with its time and, in
+small type, its verified solves, or with ``--solved-panel`` the solves get a
+bar panel of their own beside the times, in the same order);
 ``verification_summary.csv`` lists, per family and solver, the tolerances
 its rows were checked at and what verification changed, after the late rule
 (``late`` counts the claims it kept or promoted that the late rule made
@@ -68,7 +70,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from solver_benchmarks.analysis.load import load_results
 from solver_benchmarks.analysis.profiles import performance_profile, shifted_geomean
@@ -187,6 +189,11 @@ NEUTRAL = False
 # Order of the bars in the geomean charts, pairs and grid, and of their rows in
 # geomean_summary.csv (--bar-order; see order_bars).
 BAR_ORDER = "sgm"
+# --solved-panel: the verified solves drawn as bars of their own ("problems
+# solved, higher is better") left of the shifted-geometric-mean bars, in the
+# same rows, instead of as small text under each time label (draw_solved_and_time).
+# Off by default, so figure sets made without it reproduce.
+SOLVED_PANEL = False
 SOLVER_COLORS = {"scs_cpu": "#1f77b4", "scs_cudss": "#d62728", "clarabel": "#7f7f7f", "piqp": "#e377c2",
                  "osqp": "#8c564b", "proxqp": "#bcbd22", "highs": "#9467bd", "pdlp": "#17becf",
                  "cuopt": "#2ca02c", "cvxopt": "#8c6d31", "sdpa": "#a55194", "qtqp_mkl": "#393b79",
@@ -477,26 +484,68 @@ def order_bars(gm: pd.DataFrame, order: str = "sgm") -> pd.DataFrame:
     return gm.reset_index(drop=True)
 
 
-def draw_geomean(ax, df: pd.DataFrame, title: str, compact: bool = False, family: str | None = None) -> pd.DataFrame:
-    # Instances a solver could not attempt (Clarabel's large PSD blocks, for
-    # example) are excluded from its shard rather than recorded;
-    # shifted_geomean charges every (problem, solver) pair without a row as a
-    # failure, as the profiles do.
+def geomean_bars(df: pd.DataFrame, family: str | None = None) -> tuple[pd.DataFrame, int]:
+    """``shifted_geomean``'s table of ``df`` in bar order (BAR_ORDER), and the
+    number of problems in ``df``.
+
+    Instances a solver could not attempt (Clarabel's large PSD blocks, for
+    example) are excluded from its shard rather than recorded;
+    shifted_geomean charges every (problem, solver) pair without a row as a
+    failure, as the profiles do.
+    """
     gm = shifted_geomean(df, metric="run_time_seconds", max_value=failure_penalty(family))
+    if not gm.empty:
+        gm = order_bars(gm, BAR_ORDER)
+    return gm, df.groupby(["dataset", "problem"]).ngroups
+
+
+def bar_style(solver_ids: Iterable[str]) -> tuple[list[str], list[bool], list[str], list[str]]:
+    """Labels, SCS highlighting (bold labels), and face and edge colours of
+    the bars of ``solver_ids``, top bar first."""
+    ids = [str(s) for s in solver_ids]
+    labels = [solver_label(s) for s in ids]
+    is_scs = [base_solver(s) in SCS_STYLE and not NEUTRAL for s in ids]
+    if NEUTRAL:
+        colors = [NEUTRAL_COLORS.get(base_solver(s), "#c4c4c4") for s in ids]
+        edges = colors
+    else:
+        colors = [SCS_STYLE[base_solver(s)][0] if scs else "#c4c4c4" for s, scs in zip(ids, is_scs, strict=True)]
+        edges = [SCS_STYLE[base_solver(s)][0] if scs else "#9a9a9a" for s, scs in zip(ids, is_scs, strict=True)]
+    return labels, is_scs, colors, edges
+
+
+def seconds_label(value: float) -> str:
+    return f"{value:.1f} s" if value < 20 else f"{value:.0f} s"
+
+
+def time_axis_label(family: str | None, compact: bool, two_lines: bool = False) -> str:
+    """The x label of the shifted-geometric-mean bars; ``two_lines`` breaks it
+    where a narrow panel needs it."""
+    if compact:
+        head, tail = "shifted geometric mean solve time (s),", "lower is better"
+    else:
+        head = "shifted geometric mean of solve time (s),"
+        tail = f"lower is better; failures charged {failure_penalty(family):.0f} s"
+    return head + ("\n" if two_lines else " ") + tail
+
+
+def finish_bar_axes(ax) -> None:
+    """Top bar first; no frame but the x axis; light vertical grid lines."""
+    ax.invert_yaxis()
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    ax.grid(True, axis="x", which="major", color="#e0e0e0", linewidth=0.8, zorder=0)
+    ax.set_axisbelow(True)
+
+
+def draw_geomean(ax, df: pd.DataFrame, title: str, compact: bool = False, family: str | None = None) -> pd.DataFrame:
+    gm, n_problems = geomean_bars(df, family)
     if gm.empty:
         return gm
     value_col = "run_time_seconds"  # shifted_geomean names its value column after the metric
-    gm = order_bars(gm, BAR_ORDER)
-    n_problems = df.groupby(["dataset", "problem"]).ngroups
     fs = 9.5 if compact else 10
-    labels = [solver_label(s) for s in gm["solver_id"]]
-    is_scs = [base_solver(s) in SCS_STYLE and not NEUTRAL for s in gm["solver_id"]]
-    if NEUTRAL:
-        colors = [NEUTRAL_COLORS.get(base_solver(s), "#c4c4c4") for s in gm["solver_id"]]
-        edges = colors
-    else:
-        colors = [SCS_STYLE[base_solver(s)][0] if scs else "#c4c4c4" for s, scs in zip(gm["solver_id"], is_scs, strict=True)]
-        edges = [SCS_STYLE[base_solver(s)][0] if scs else "#9a9a9a" for s, scs in zip(gm["solver_id"], is_scs, strict=True)]
+    labels, is_scs, colors, edges = bar_style(gm["solver_id"])
     y = np.arange(len(gm))
     ax.barh(y, gm[value_col], height=0.68, color=colors, edgecolor=edges, linewidth=0.8, zorder=3)
     ax.set_yticks(y)
@@ -508,26 +557,174 @@ def draw_geomean(ax, df: pd.DataFrame, title: str, compact: bool = False, family
     ax.set_xlim(0, hi * 1.28)
     pad = hi * 0.012
     for yi, (v, solved) in enumerate(zip(gm[value_col], gm["success_count"], strict=True)):
-        ax.text(v + pad, yi, f"{v:.1f} s" if v < 20 else f"{v:.0f} s", va="center", ha="left", fontsize=fs - 1, color="#222222")
+        ax.text(v + pad, yi, seconds_label(v), va="center", ha="left", fontsize=fs - 1, color="#222222")
         ax.text(v + pad, yi, f"\n{int(solved)}/{n_problems} solved", va="top", ha="left", fontsize=fs - 2.5, color="#666666", linespacing=0.6)
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
     ax.tick_params(axis="x", labelsize=fs - 1)
-    pen = failure_penalty(family)
-    ax.set_xlabel("shifted geometric mean solve time (s), lower is better" if compact else
-                  f"shifted geometric mean of solve time (s), lower is better; failures charged {pen:.0f} s", fontsize=fs - 1)
+    ax.set_xlabel(time_axis_label(family, compact), fontsize=fs - 1)
     if title:
         ax.set_title(title, fontsize=10.5, loc="left", pad=10, wrap=True)
-    ax.invert_yaxis()
-    for side in ("top", "right", "left"):
-        ax.spines[side].set_visible(False)
-    ax.tick_params(axis="y", length=0)
-    ax.grid(True, axis="x", which="major", color="#e0e0e0", linewidth=0.8, zorder=0)
-    ax.set_axisbelow(True)
+    finish_bar_axes(ax)
     return gm
+
+
+# --solved-panel layout. End labels sit END_LABEL_PAD points past their bar's
+# end, and every panel's x range is fitted once the figure is laid out (see
+# fit_end_labels) so the longest label ends END_LABEL_MARGIN points inside
+# the axes, whatever the counts, times and panel widths.
+END_LABEL_PAD = 3.0
+END_LABEL_MARGIN = 4.0
+# Figure sizes (inches) and width ratios. The two bar panels share one cell
+# of the figure's grid (solved_axes), so the gap between them is their own
+# (SOLVED_BAR_WSPACE, a fraction of their mean width) and not the one
+# tight_layout makes for the solver names between the profile and the bars.
+# The pairs and the grid are wider than without the option (11.0 and 9.6
+# inches) to make room for the third panel. The pair's profile keeps about
+# its width; the grid's stays narrower, as without the option, so that the
+# grid's text shrinks less where a page scales the figure to its width.
+SOLVED_PAIR_SIZE = (11.5, 3.8)
+SOLVED_PAIR_RATIOS = (1.0, 1.25)  # profile, both bar panels
+SOLVED_GRID_WIDTH = 10.6
+SOLVED_GRID_ROW_HEIGHT = 3.6
+SOLVED_GRID_RATIOS = (1.0, 1.39)
+SOLVED_BAR_RATIOS = (0.75, 1.0)  # solves, times
+SOLVED_BAR_WSPACE = 0.12
+SOLVED_GEOMEAN_WIDTH = 9.0
+
+
+class EndLabels:
+    """The end labels of one bar panel, for fit_end_labels; its x range
+    covers at least ``floor``. (Not a dataclass: this file is loaded by path,
+    outside sys.modules, where dataclasses cannot resolve its annotations.)"""
+
+    def __init__(self, ax: Any, labels: list[Any], floor: float = 0.0) -> None:
+        self.ax = ax
+        self.labels = labels
+        self.floor = floor
+
+
+class SolvedTicks(MaxNLocator):
+    """The x ticks of the solves panel: matplotlib's default ticks for its x
+    range, whole numbers only, and none past the number of problems, which
+    the x range runs past to fit the end labels. Where that leaves only 0 (a
+    panel too narrow for a default step within the number of problems), the
+    ticks are 0 and the number of problems."""
+
+    def __init__(self, n_problems: int) -> None:
+        super().__init__(nbins="auto", steps=[1, 2, 2.5, 5, 10], integer=True)
+        self.n_problems = n_problems
+
+    def tick_values(self, vmin: float, vmax: float) -> np.ndarray:
+        ticks = super().tick_values(vmin, vmax)
+        ticks = ticks[ticks <= self.n_problems]
+        return ticks if len(ticks) > 1 else np.array([0.0, float(self.n_problems)])
+
+
+def solved_axes(fig, cell) -> tuple[Any, Any]:
+    """The solves and times axes of --solved-panel, side by side in ``cell``
+    (a SubplotSpec of ``fig``)."""
+    inner = cell.subgridspec(1, 2, width_ratios=list(SOLVED_BAR_RATIOS), wspace=SOLVED_BAR_WSPACE)
+    return fig.add_subplot(inner[0, 0]), fig.add_subplot(inner[0, 1])
+
+
+def draw_solved_and_time(ax_s, ax_t, df: pd.DataFrame, title: str, compact: bool = False,
+                         family: str | None = None) -> tuple[pd.DataFrame, list[EndLabels]]:
+    """The bars of --solved-panel: verified solves on ``ax_s``, which carries
+    the solver names, and the shifted geometric mean on ``ax_t``, in the same
+    rows (BAR_ORDER) and colours as :func:`draw_geomean`'s.
+
+    Each solves bar ends in a bold ``solved/problems`` label and each time bar
+    in its time; the solves panel spans at least every problem in ``df``, and
+    its x ticks and axis line stop at that number (:class:`SolvedTicks`).
+    Returns ``draw_geomean``'s table and the panels' end labels, whose x
+    ranges :func:`layout_bars` sets once the figure is laid out.
+    """
+    gm, n_problems = geomean_bars(df, family)
+    if gm.empty:
+        return gm, []
+    fs = 9.5 if compact else 10
+    labels, is_scs, colors, edges = bar_style(gm["solver_id"])
+    y = np.arange(len(gm))
+    solved = [int(k) for k in gm["success_count"]]
+    times = [float(v) for v in gm["run_time_seconds"]]
+    panels: list[EndLabels] = []
+    for ax, values, texts, style, floor in (
+            (ax_s, solved, [f"{k}/{n_problems}" for k in solved],
+             {"fontsize": fs, "fontweight": "bold", "color": "#111111"}, float(n_problems)),
+            (ax_t, times, [seconds_label(v) for v in times], {"fontsize": fs - 1, "color": "#222222"}, 0.0)):
+        ax.barh(y, values, height=0.68, color=colors, edgecolor=edges, linewidth=0.8, zorder=3)
+        ax.set_yticks(y)
+        ends = []
+        for yi, (value, text) in enumerate(zip(values, texts, strict=True)):
+            label = ax.annotate(text, xy=(value, yi), xytext=(END_LABEL_PAD, 0), textcoords="offset points",
+                                va="center", ha="left", **style)
+            # Kept inside the axes by fit_end_labels, not by tight_layout.
+            label.set_in_layout(False)
+            ends.append(label)
+        panels.append(EndLabels(ax, ends, floor))
+        ax.set_xlim(0, max(max(values), floor) or 1.0)
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        ax.tick_params(axis="x", labelsize=fs - 1)
+        finish_bar_axes(ax)
+    # The x range runs past the number of problems to fit the end labels
+    # (fit_end_labels); the ticks and the axis line stop at it at any x range,
+    # so that the axis does not read as a larger total.
+    ax_s.xaxis.set_major_locator(SolvedTicks(n_problems))
+    ax_s.spines["bottom"].set_bounds(0, n_problems)
+    ax_s.set_yticklabels(labels, fontsize=fs)
+    for tick, scs in zip(ax_s.get_yticklabels(), is_scs, strict=True):
+        if scs:
+            tick.set_fontweight("bold")
+    ax_t.tick_params(axis="y", labelleft=False)
+    ax_t.set_ylim(ax_s.get_ylim())
+    ax_s.set_xlabel("problems solved,\nhigher is better" if compact else "problems solved, higher is better",
+                    fontsize=fs - 1)
+    ax_t.set_xlabel(time_axis_label(family, compact, two_lines=True), fontsize=fs - 1)
+    if title:
+        ax_s.set_title(title, fontsize=10.5, loc="left", pad=10, wrap=True)
+    return gm, panels
+
+
+def fit_end_labels(fig, panels: Iterable[EndLabels]) -> None:
+    """Set each panel's x range to 0 .. the least value at which each end
+    label (END_LABEL_PAD points past its bar's end) ends END_LABEL_MARGIN
+    points inside the axes, and at least the panel's floor."""
+    renderer = fig.canvas.get_renderer()
+    margin = END_LABEL_MARGIN * fig.dpi / 72.0
+    for panel in panels:
+        width = panel.ax.get_window_extent(renderer).width
+        right = panel.floor
+        for label in panel.labels:
+            value, row = label.xy
+            # Pixels from the bar's end to the label's end: the same at any x range.
+            reach = label.get_window_extent(renderer).x1 - panel.ax.transData.transform((value, row))[0] + margin
+            if reach >= width:
+                print(f"warning: bar panel too narrow for its label {label.get_text()!r}", file=sys.stderr)
+                continue
+            right = max(right, value * width / (width - reach))
+        panel.ax.set_xlim(0, right or 1.0)
+
+
+def layout_bars(fig, panels: list[EndLabels], **tight: float) -> None:
+    """``fig.tight_layout(**tight)`` with the end labels of ``panels`` fitted
+    inside their axes. Twice: the fitted x ranges can change the tick labels
+    the layout makes room for."""
+    for _ in range(2):
+        fig.tight_layout(**tight)
+        fit_end_labels(fig, panels)
 
 
 def plot_geomean(df: pd.DataFrame, title: str, path: Path, family: str | None = None) -> pd.DataFrame:
     n = df["solver_id"].nunique()
+    if SOLVED_PANEL:
+        fig = plt.figure(figsize=(SOLVED_GEOMEAN_WIDTH, 0.42 * n + 1.9))
+        ax_s, ax_t = solved_axes(fig, fig.add_gridspec(1, 1)[0, 0])
+        gm, panels = draw_solved_and_time(ax_s, ax_t, df, title, family=family)
+        if not gm.empty:
+            layout_bars(fig, panels, w_pad=2.0)
+            fig.savefig(path, dpi=220)
+        plt.close(fig)
+        return gm
     fig, ax = plt.subplots(figsize=(8.0, 0.42 * n + 1.6))
     gm = draw_geomean(ax, df, title, family=family)
     if not gm.empty:
@@ -541,7 +738,21 @@ GRID_ROWS = (("qp", "largest"), ("lp", "largest"), ("lpbig", "all"))
 
 
 def plot_pair(df: pd.DataFrame, title: str, path: Path, family: str) -> None:
-    """One row of the landing grid on its own: profile left, geomean bars right."""
+    """One row of the landing grid on its own: profile left, geomean bars right
+    (with --solved-panel, solves and then times)."""
+    if SOLVED_PANEL:
+        fig = plt.figure(figsize=SOLVED_PAIR_SIZE)
+        cells = fig.add_gridspec(1, 2, width_ratios=list(SOLVED_PAIR_RATIOS))
+        ax_p = fig.add_subplot(cells[0, 0])
+        ax_s, ax_t = solved_axes(fig, cells[0, 1])
+        if not draw_profile(ax_p, df, title, compact=True):
+            plt.close(fig)
+            return
+        _, panels = draw_solved_and_time(ax_s, ax_t, df, "", compact=True, family=family)
+        layout_bars(fig, panels, w_pad=1.5)
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        return
     fig, (ax_p, ax_g) = plt.subplots(1, 2, figsize=(11.0, 3.6), gridspec_kw={"width_ratios": [1.0, 1.05]})
     if not draw_profile(ax_p, df, title, compact=True):
         plt.close(fig)
@@ -553,9 +764,24 @@ def plot_pair(df: pd.DataFrame, title: str, path: Path, family: str) -> None:
 
 
 def plot_grid(frames: dict, path: Path) -> None:
-    """3 x 2 landing-page figure: one family per row, profile left, bars right."""
+    """3 x 2 landing-page figure: one family per row, profile left, bars right
+    (3 x 3 with --solved-panel: profile, solves, times)."""
     rows = [(fam, sub) for fam, sub in GRID_ROWS if (fam, sub) in frames]
     if not rows:
+        return
+    if SOLVED_PANEL:
+        fig = plt.figure(figsize=(SOLVED_GRID_WIDTH, SOLVED_GRID_ROW_HEIGHT * len(rows)))
+        cells = fig.add_gridspec(len(rows), 2, width_ratios=list(SOLVED_GRID_RATIOS))
+        panels: list[EndLabels] = []
+        for i, (fam, sub) in enumerate(rows):
+            df, title, overrides = frames[(fam, sub)]
+            LABEL_OVERRIDE.clear()
+            LABEL_OVERRIDE.update(overrides)
+            draw_profile(fig.add_subplot(cells[i, 0]), df, title, compact=True)
+            panels += draw_solved_and_time(*solved_axes(fig, cells[i, 1]), df, "", compact=True, family=fam)[1]
+        layout_bars(fig, panels, h_pad=2.0, w_pad=1.5)
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
         return
     fig, axes = plt.subplots(len(rows), 2, figsize=(9.6, 3.5 * len(rows)), gridspec_kw={"width_ratios": [1.0, 1.0]})
     axes = np.atleast_2d(axes)
@@ -710,6 +936,13 @@ def main() -> None:
                          "one that solves more. rank: by verified solves, most first, then by shifted geometric "
                          "mean, so position follows the solved count printed on each bar; bar lengths then need "
                          "not grow down the chart, and a difference of one solve can move a bar")
+    ap.add_argument("--solved-panel", action="store_true",
+                    help="draw each solver's verified solves as a bar panel of their own (\"problems solved, higher "
+                         "is better\", each bar labelled solved/problems) left of the shifted-geometric-mean bars, "
+                         "in the same rows and colours, in the geomean charts, pairs and grid, instead of as small "
+                         "text under each time label. The pairs and grid gain a third panel and get wider; "
+                         "geomean_summary.csv is the same either way. Off by default, so figure sets made without "
+                         "it reproduce")
     ap.add_argument("--no-run-tags", dest="run_tags", action="store_false",
                     help="label a series --use-run takes from another tolerance's run by its solver's name alone "
                          "(\"HiGHS\", not \"HiGHS (1e-6)\") in the legends, bar labels and geomean_summary.csv's "
@@ -724,9 +957,10 @@ def main() -> None:
                          "that the run has, and no longer match those campaigns'")
     args = ap.parse_args()
     policy = verification_policy(args)
-    global NEUTRAL, BAR_ORDER
+    global NEUTRAL, BAR_ORDER, SOLVED_PANEL
     NEUTRAL = bool(args.neutral)
     BAR_ORDER = args.bar_order
+    SOLVED_PANEL = bool(args.solved_panel)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     summary = []
     verification = []

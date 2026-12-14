@@ -276,7 +276,7 @@ def _load_bench_modal(monkeypatch, **environ):
     with only the image variables in ``environ`` set."""
     from unittest import mock
 
-    for name in ("SCS_PYTHON_REF", "SCS_BUILD_THREADS", "BENCH_MODAL_PINS", "QTQP_REPO", "CPO3_REPO"):
+    for name in ("SCS_PYTHON_REF", "SCS_BUILD_THREADS", "BENCH_MODAL_PINS", "QTQP_REPO", "CPO3_REPO", "CPO3_REF"):
         monkeypatch.delenv(name, raising=False)
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
@@ -625,7 +625,7 @@ def test_bench_modal_wrong_host_shards_are_queued_again_per_distinct_container(b
 
     summary, runners, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, max_host_tries=3)
 
-    assert summary == {"done": 1, "failed": 1, "pending": 0, "spent": pytest.approx(summary["spent"])}
+    assert summary == {"done": 1, "failed": 1, "pending": 0, "cancelled": 0, "spent": pytest.approx(summary["spent"])}
     spawned = runners["cpu"].spawned
     assert [n for _, n, _ in spawned].count("a") == 4
     assert [n for _, n, _ in spawned].count("b") == 3  # gives up after three distinct containers
@@ -668,6 +668,83 @@ def test_bench_modal_gpu_kinds_together_stay_within_the_gpu_limit(bench_modal, t
 
     assert summary["done"] == 16 and summary["failed"] == 0
     assert peak == bench_modal.GPU_LIMIT
+
+
+class _FakeClock:
+    """bench_modal's ``time``: each poll interval (``sleep``) moves the clock an hour on."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += 3600.0
+
+    def strftime(self, fmt):
+        return "00:00"
+
+
+def test_bench_modal_shards_cancelled_at_the_budget_are_counted_and_billed(bench_modal, tmp_path, monkeypatch, capsys):
+    # Seen in a real campaign launch: the budget guard cancelled 3 running shards and the run still ended
+    # "finished: done=48 failed=0 pending=0" with exit status 0, the cancelled shards counted nowhere.
+    clock = _FakeClock()
+    monkeypatch.setattr(bench_modal, "time", clock)
+    shards = bench_modal._prepare_shards([{"name": n, "gpu": False} for n in ("a", "b")])
+    for shard in shards:
+        shard["config"] = str(tmp_path / f"{shard['name']}.yaml")
+        Path(shard["config"]).write_text("run: {}\n")
+    active, peak = set(), [0]
+    runners = {kind: _FakeRunner({}, active, peak) for kind in bench_modal.CPUS}
+    rate = bench_modal.RATES_PER_HOUR["cpu"]
+
+    # Both shards start (each fits an hour of the budget), neither has finished at the next poll
+    # an hour later, when the projected spend (two container-hours) is over the budget.
+    summary = bench_modal._orchestrate(shards, runners, campaign="camp", budget_usd=1.5 * rate,
+                                       caps=bench_modal.MAX_IN_FLIGHT)
+
+    assert summary == {"done": 0, "failed": 0, "pending": 0, "cancelled": 2, "spent": pytest.approx(2 * rate)}
+    assert not active  # both calls were cancelled
+    assert f"finished: done=0 failed=0 pending=0 cancelled=2 spent~${2 * rate:.2f}" in capsys.readouterr().out
+    assert bench_modal._exit_status(summary) == 1
+
+
+@pytest.mark.parametrize("scripts, budget, want", [
+    ({}, 1e6, {"done": 2, "failed": 0, "pending": 0, "cancelled": 0}),
+    ({"b": [{"name": "b", "exit": 1, "rows": 0}]}, 1e6, {"done": 1, "failed": 1, "pending": 0, "cancelled": 0}),
+    ({}, 0.5, {"done": 0, "failed": 0, "pending": 2, "cancelled": 0}),  # no shard fits the budget
+])
+def test_bench_modal_exit_status_is_zero_only_when_every_shard_finished(bench_modal, tmp_path, monkeypatch,
+                                                                         scripts, budget, want):
+    shards = bench_modal._prepare_shards([{"name": n, "gpu": False} for n in ("a", "b")])
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, budget_usd=budget)
+
+    assert {k: summary[k] for k in want} == want
+    assert bench_modal._exit_status(summary) == (0 if want["done"] == 2 else 1)
+
+
+@pytest.mark.parametrize("counts, status", [
+    ({"done": 3, "failed": 0, "pending": 0, "cancelled": 0}, None),
+    ({"done": 2, "failed": 1, "pending": 0, "cancelled": 0}, 1),
+    ({"done": 2, "failed": 0, "pending": 1, "cancelled": 0}, 1),
+    ({"done": 2, "failed": 0, "pending": 0, "cancelled": 1}, 1),
+])
+def test_bench_modal_run_exits_non_zero_unless_every_shard_finished(bench_modal, tmp_path, monkeypatch,
+                                                                     counts, status):
+    # main is the entrypoint the stand-in decorator was given.
+    main = bench_modal.app.local_entrypoint.return_value.call_args.args[0]
+    spec = tmp_path / "campaign.json"
+    spec.write_text(json.dumps([{"name": "s", "gpu": False, "config": str(tmp_path / "s.yaml")}]))
+    monkeypatch.setattr(bench_modal, "_orchestrate", lambda shards, runners, **kwargs: {**counts, "spent": 1.0})
+
+    if status is None:
+        main(campaign="camp", spec=str(spec))
+    else:
+        with pytest.raises(SystemExit) as raised:
+            main(campaign="camp", spec=str(spec))
+        assert raised.value.code == status
 
 
 def _write_pins(tmp_path, data) -> str:
@@ -726,6 +803,105 @@ def test_bench_modal_refuses_an_scs_pin_when_scs_is_built_from_source(monkeypatc
 def test_bench_modal_refuses_a_local_checkout_that_is_not_there(monkeypatch, tmp_path):
     with pytest.raises(SystemExit, match="CPO3_REPO"):
         _load_bench_modal(monkeypatch, CPO3_REPO=str(tmp_path / "nonexistent"))
+
+
+CPO3_COMMIT = "3d20e201e08717ef5784152f85bbc907723af59f"
+
+
+def test_bench_modal_builds_cpo3_from_a_commit_before_the_checkout(monkeypatch):
+    bench_modal = _load_bench_modal(monkeypatch, CPO3_REF=CPO3_COMMIT)
+    assert bench_modal.CPO3_REF == CPO3_COMMIT
+    commands = _image_commands()
+    build = [c for c in commands if "git+https://github.com/cpo3-org/cpo3.git@" in c]
+    assert build == [f"PATH=/root/.cargo/bin:$PATH MATURIN_PEP517_ARGS=--locked "
+                     f"pip install --no-deps 'cpo3 @ git+https://github.com/cpo3-org/cpo3.git@{CPO3_COMMIT}'"]
+    at = commands.index(build[0])
+    assert commands[at - 1] == bench_modal.RUSTUP
+    # The build fails unless pip installed that commit, and it is recorded for host.txt.
+    assert commands[at + 1] == bench_modal._cpo3_commit_check(CPO3_COMMIT)
+    assert f"commit {CPO3_COMMIT}" in commands[at + 2] and bench_modal.CPO3_BUILD_RECORD in commands[at + 2]
+    # The checkout is the cpo3 image's last layer, so a harness change keeps the cpo3 build cached.
+    assert commands[-1] == "pip install --no-deps -e /root/repo"
+
+
+def test_bench_modal_installs_the_released_cpo3_without_a_commit(monkeypatch):
+    _load_bench_modal(monkeypatch)
+    assert not any("cpo3-org/cpo3" in c for c in _image_commands())
+    assert any(c[0].endswith("pip_install") and "cpo3>=0.0.1" in c[1]
+               for c in sys.modules["modal"].mock_calls)
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [
+        {"CPO3_REF": "3d20e201"},  # not a full SHA
+        {"CPO3_REF": "main"},
+        {"CPO3_REF": CPO3_COMMIT, "CPO3_REPO": "."},
+    ],
+    ids=["short", "branch", "with-local-checkout"],
+)
+def test_bench_modal_refuses_a_cpo3_build_it_cannot_identify(monkeypatch, environ):
+    with pytest.raises(SystemExit, match="CPO3_REF"):
+        _load_bench_modal(monkeypatch, **environ)
+
+
+def test_bench_modal_refuses_a_cpo3_pin_with_a_cpo3_commit(monkeypatch, tmp_path):
+    pins = _write_pins(tmp_path, {"pins": {"cpu": {"cpo3": "0.0.1"}}})
+    with pytest.raises(SystemExit, match="drop the cpo3 pin"):
+        _load_bench_modal(monkeypatch, BENCH_MODAL_PINS=pins, CPO3_REF=CPO3_COMMIT)
+
+
+def test_bench_modal_cpo3_shards_need_the_commit_the_images_build(bench_modal):
+    shard = [{"name": "lp_netlib_cpo3_1e-4", "gpu": False, "runner": "cpo3_cpu_small",
+              "cpo3_ref": CPO3_COMMIT[:12]}]
+    with pytest.raises(SystemExit, match="CPO3_REF"):
+        bench_modal._prepare_shards([dict(s) for s in shard])
+    with pytest.raises(SystemExit, match="needs cpo3"):
+        bench_modal._prepare_shards([dict(s) for s in shard], cpo3_ref="0" * 40)
+    (out,) = bench_modal._prepare_shards([dict(s) for s in shard], cpo3_ref=CPO3_COMMIT, require_cpu="25/1")
+    assert out["kind"] == "cpo3_cpu_small" and out["controls"]["require_cpu"] == "25/1"
+
+
+def test_bench_modal_cpo3_kinds_mirror_the_cpu_kinds(bench_modal):
+    # cpo3_cpu_small has the cpu kind's 16 GiB and ceiling, cpo3_cpu the
+    # big-CPU kind's 64 GiB and ceiling, so a cpo3 run can place each problem
+    # on the memory the other solvers had.
+    for cpo3_kind, cpu_kind in (("cpo3_cpu_small", "cpu"), ("cpo3_cpu", "cpu_big")):
+        assert cpo3_kind in bench_modal.CPU_KINDS
+        assert bench_modal.HARD_CAPS[cpo3_kind] == bench_modal.HARD_CAPS[cpu_kind]
+        assert bench_modal.RATES_PER_HOUR[cpo3_kind] == bench_modal.RATES_PER_HOUR[cpu_kind]
+        assert bench_modal.CPUS[cpo3_kind] == bench_modal.CPUS[cpu_kind]
+    memory = {c.kwargs["max_containers"]: c.kwargs["memory"] for c in bench_modal.app.function.call_args_list
+              if "max_containers" in c.kwargs and c.kwargs.get("image") is bench_modal.cpo3_image}
+    assert memory == {32: 16384, 16: 65536}
+
+
+def test_bench_modal_host_record_names_a_repository_build(bench_modal, tmp_path, monkeypatch):
+    import importlib.metadata as md
+
+    class Distribution:
+        version = "0.0.1"  # importlib.metadata.version reads it through distribution()
+
+        def read_text(self, name):
+            return json.dumps({"url": "https://github.com/cpo3-org/cpo3.git",
+                               "vcs_info": {"vcs": "git", "commit_id": CPO3_COMMIT}})
+
+    real = md.distribution
+
+    def distribution(name):
+        if name == "cpo3":
+            return Distribution()
+        return real(name)
+
+    monkeypatch.setattr(md, "distribution", distribution)
+    record = tmp_path / "cpo3_build.txt"
+    record.write_text(f"commit {CPO3_COMMIT} https://github.com/cpo3-org/cpo3.git\nrustc 1.97.1\n")
+    monkeypatch.setattr(bench_modal, "CPO3_BUILD_RECORD", str(record))
+    lines = bench_modal._host_report().splitlines()
+    assert f"vcs cpo3 {CPO3_COMMIT} https://github.com/cpo3-org/cpo3.git" in lines
+    assert lines[-4:-2] == [f"cpo3_build commit {CPO3_COMMIT} https://github.com/cpo3-org/cpo3.git",
+                            "cpo3_build rustc 1.97.1"]
+    assert lines[-2].startswith("scs-python ")  # the SCS lines stay last
 
 
 def _image_commands() -> list[str]:
@@ -1316,16 +1492,17 @@ def test_make_figures_use_run_marks_the_substituted_run(make_figures, tmp_path, 
     assert rows.loc["highs_1e-4", "source_run"] == "1e-4"
 
 
-def _bar_order_run(run_dir: Path) -> Path:
-    """clarabel solves 3 of 4 problems in 0.01 s each and fails the fourth;
-    piqp and highs solve all 4, in 100 s and 200 s each. clarabel has the
-    lowest shifted geometric mean (about 21 s, its failure charged 900 s),
-    piqp and highs the most solves."""
+def _bar_order_run(run_dir: Path, solver_ids=("clarabel_1e-4", "piqp_1e-4", "highs_1e-4")) -> Path:
+    """clarabel (the first of ``solver_ids``) solves 3 of 4 problems in 0.01 s
+    each and fails the fourth; piqp and highs (the others) solve all 4, in
+    100 s and 200 s each. clarabel has the lowest shifted geometric mean
+    (about 21 s, its failure charged 900 s), piqp and highs the most solves."""
+    fast, mid, slow = solver_ids
     rows = []
     for problem in ("a", "b", "c", "d"):
         clarabel = (status.TIME_LIMIT, 300.0) if problem == "d" else (status.OPTIMAL, 0.01)
-        for solver_id, (row_status, seconds) in (("clarabel_1e-4", clarabel), ("piqp_1e-4", (status.OPTIMAL, 100.0)),
-                                                 ("highs_1e-4", (status.OPTIMAL, 200.0))):
+        for solver_id, (row_status, seconds) in ((fast, clarabel), (mid, (status.OPTIMAL, 100.0)),
+                                                 (slow, (status.OPTIMAL, 200.0))):
             rows.append(_sized({"dataset": "lp", "problem": problem, "solver_id": solver_id, "status": row_status,
                                 "run_time_seconds": seconds}))
     return _write_run(run_dir, rows)
@@ -1356,6 +1533,192 @@ def test_order_bars_keeps_the_given_order_of_solvers_equal_on_both_keys(make_fig
     assert list(make_figures.order_bars(gm, "sgm")["solver_id"])[0] == "c"
     with pytest.raises(ValueError, match="bar order"):
         make_figures.order_bars(gm, "time")
+
+
+def _capture_figures(monkeypatch) -> dict[str, dict]:
+    """What each figure make_figures saves draws, by file name: its size and,
+    per axes, the visible y tick labels (bold ones apart), bar lengths, texts,
+    end labels (annotations), x label, x range, x ticks drawn, the bounds of
+    the x axis line, and where its texts sit."""
+    from matplotlib.figure import Figure
+    from matplotlib.text import Annotation
+
+    figures: dict[str, dict] = {}
+    savefig = Figure.savefig
+
+    def capture(fig, path, *args, **kwargs):
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        axes = []
+        for ax in fig.axes:
+            ticks = [t for t in ax.get_yticklabels() if t.get_visible()]
+            box = ax.get_window_extent(renderer)
+            ends = [t for t in ax.texts if isinstance(t, Annotation)]
+            lo, hi = ax.get_xlim()
+            axes.append({
+                "xlim": (lo, hi),
+                "xticks": [float(t) for t in ax.get_xticks() if lo <= t <= hi],
+                "spine": ax.spines["bottom"].get_bounds(),
+                "names": [t.get_text() for t in ticks],
+                "bold": [t.get_text() for t in ticks if t.get_fontweight() == "bold"],
+                "bars": [p.get_width() for p in ax.patches],
+                "texts": [t.get_text() for t in ax.texts],
+                "end_labels": [t.get_text() for t in ends],
+                "ends_inside": all(box.x0 <= t.get_window_extent(renderer).x0
+                                   and t.get_window_extent(renderer).x1 <= box.x1 for t in ends),
+                "xlabel": ax.get_xlabel(),
+                "xlabel_box": ax.xaxis.label.get_window_extent(renderer),
+            })
+        figures[Path(path).name] = {"size": tuple(float(v) for v in fig.get_size_inches()), "axes": axes}
+        return savefig(fig, path, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture)
+    return figures
+
+
+@pytest.mark.parametrize("bar_order, expected", [
+    ("sgm", ["clarabel_1e-4", "scs_cpu_1e-4", "piqp_1e-4"]),
+    ("rank", ["scs_cpu_1e-4", "piqp_1e-4", "clarabel_1e-4"]),
+])
+def test_make_figures_solved_panel_draws_the_solves_beside_the_times(make_figures, tmp_path, monkeypatch, bar_order,
+                                                                     expected):
+    # Restored after the test: main() sets them for the whole module.
+    monkeypatch.setattr(make_figures, "SOLVED_PANEL", False)
+    monkeypatch.setattr(make_figures, "BAR_ORDER", "sgm")
+    run_dir = _bar_order_run(tmp_path / "run", ("clarabel_1e-4", "scs_cpu_1e-4", "piqp_1e-4"))
+    plain_dir = tmp_path / "plain"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(plain_dir), f"lp={run_dir}", "--no-size-lookup",
+                                      "--bar-order", bar_order])
+    make_figures.main()
+    figures = _capture_figures(monkeypatch)
+    out_dir = tmp_path / "figs"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"lp={run_dir}", "--no-size-lookup",
+                                      "--bar-order", bar_order, "--solved-panel", "--grid", str(out_dir / "grid.png")])
+
+    make_figures.main()
+
+    # The option changes the figures only.
+    assert (out_dir / "geomean_summary.csv").read_bytes() == (plain_dir / "geomean_summary.csv").read_bytes()
+    summary = pd.read_csv(out_dir / "geomean_summary.csv")
+    for name, subset, n_axes in (("lp_1e-4_pair.png", "all", 3), ("lp_1e-4_pair_largest.png", "largest", 3),
+                                 ("lp_1e-4_geomean.png", "all", 2), ("lp_1e-4_geomean_largest.png", "largest", 2),
+                                 ("grid.png", "largest", 3)):
+        figure = figures[name]
+        assert len(figure["axes"]) == n_axes, name
+        solves, times = figure["axes"][-2:]
+        rows = summary[summary["subset"] == subset]
+        assert list(rows["solver_id"]) == expected, name
+        n_problems = 4
+        # The solves panel carries the solver names, in bar order, SCS in bold.
+        assert solves["names"] == [make_figures.solver_label(s) for s in expected], name
+        assert solves["bold"] == ["SCS (CPU, MKL Pardiso)"], name
+        assert solves["bars"] == list(rows["success_count"]), name
+        assert solves["end_labels"] == [f"{k}/{n_problems}" for k in rows["success_count"]], name
+        assert solves["end_labels"] == (["4/4", "4/4", "3/4"] if bar_order == "rank" else ["3/4", "4/4", "4/4"])
+        # The times panel shares the rows: no names of its own, no solved text.
+        assert times["names"] == [], name
+        assert times["bars"] == pytest.approx(list(rows["run_time_seconds"])), name
+        assert times["end_labels"] == [make_figures.seconds_label(v) for v in rows["run_time_seconds"]], name
+        assert not any("solved" in text for text in times["texts"]), name
+        # The solves panel's x range runs past the problems to fit the end
+        # labels, but its ticks (whole numbers, from 0) and axis line stop at
+        # them; the times panel's axis line is whole.
+        assert solves["xlim"][1] > n_problems, name
+        assert len(solves["xticks"]) > 1 and solves["xticks"][0] == 0, name
+        assert all(t == int(t) and t <= n_problems for t in solves["xticks"]), name
+        assert solves["spine"] == (0, n_problems), name
+        assert times["spine"] is None, name
+        compact = name != "lp_1e-4_geomean.png" and name != "lp_1e-4_geomean_largest.png"
+        assert solves["xlabel"] == ("problems solved,\nhigher is better" if compact
+                                    else "problems solved, higher is better"), name
+        assert times["xlabel"] == ("shifted geometric mean solve time (s),\nlower is better" if compact else
+                                   "shifted geometric mean of solve time (s),\nlower is better; failures charged 900 s")
+        # Every end label is inside its panel, and the panels' x labels do not overlap.
+        assert solves["ends_inside"] and times["ends_inside"], name
+        assert not solves["xlabel_box"].overlaps(times["xlabel_box"]), name
+    assert figures["lp_1e-4_pair.png"]["size"] == make_figures.SOLVED_PAIR_SIZE
+    assert figures["grid.png"]["size"] == (make_figures.SOLVED_GRID_WIDTH, make_figures.SOLVED_GRID_ROW_HEIGHT)
+
+
+def test_make_figures_bars_are_unchanged_without_solved_panel(make_figures, tmp_path, monkeypatch):
+    monkeypatch.setattr(make_figures, "SOLVED_PANEL", False)
+    monkeypatch.setattr(make_figures, "BAR_ORDER", "sgm")
+    run_dir = _bar_order_run(tmp_path / "run", ("clarabel_1e-4", "scs_cpu_1e-4", "piqp_1e-4"))
+    figures = _capture_figures(monkeypatch)
+    out_dir = tmp_path / "figs"
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out_dir), f"lp={run_dir}", "--no-size-lookup",
+                                      "--grid", str(out_dir / "grid.png")])
+
+    make_figures.main()
+
+    assert make_figures.SOLVED_PANEL is False
+    rows = pd.read_csv(out_dir / "geomean_summary.csv").query("subset == 'all'")
+    for name, n_axes, size in (("lp_1e-4_pair.png", 2, (11.0, 3.6)), ("lp_1e-4_geomean.png", 1, (8.0, 0.42 * 3 + 1.6)),
+                               ("grid.png", 2, (9.6, 3.5))):
+        figure = figures[name]
+        assert len(figure["axes"]) == n_axes, name
+        assert figure["size"] == pytest.approx(size), name
+        bars = figure["axes"][-1]
+        # One bar panel: the time bars, each labelled with its time and, under it, its solves.
+        assert bars["names"] == [make_figures.solver_label(s) for s in rows["solver_id"]], name
+        assert bars["bars"] == pytest.approx(list(rows["run_time_seconds"])), name
+        assert bars["end_labels"] == [], name
+        assert bars["spine"] is None, name
+        assert bars["texts"][0::2] == [make_figures.seconds_label(v) for v in rows["run_time_seconds"]], name
+        assert bars["texts"][1::2] == [f"\n{k}/4 solved" for k in rows["success_count"]], name
+    assert figures["lp_1e-4_pair.png"]["axes"][1]["xlabel"] == "shifted geometric mean solve time (s), lower is better"
+    assert figures["lp_1e-4_geomean.png"]["axes"][0]["xlabel"] == (
+        "shifted geometric mean of solve time (s), lower is better; failures charged 900 s")
+
+
+def test_fit_end_labels_keeps_long_labels_inside_a_narrow_panel(make_figures, monkeypatch):
+    # Two panels of about an inch each, whose end labels take up half a panel:
+    # the x ranges grow past the bars until every label ends inside its axes.
+    import matplotlib.pyplot as plt
+
+    monkeypatch.setattr(make_figures, "SOLVED_PANEL", False)
+    monkeypatch.setattr(make_figures, "BAR_ORDER", "rank")
+    rows = []
+    for i in range(6):
+        for solver_id, solved in (("scs_cpu_1e-4", 6), ("clarabel_1e-4", 3)):
+            rows.append({"dataset": "lp", "problem": f"p{i}", "solver_id": solver_id,
+                         "status": status.OPTIMAL if i < solved else status.TIME_LIMIT, "run_time_seconds": 250.0})
+    df = pd.DataFrame(rows)
+    fig = plt.figure(figsize=(4.0, 2.0))
+    ax_s, ax_t = make_figures.solved_axes(fig, fig.add_gridspec(1, 1)[0, 0])
+    gm, panels = make_figures.draw_solved_and_time(ax_s, ax_t, df, "", compact=True, family="lp")
+    make_figures.layout_bars(fig, panels)
+    renderer = fig.canvas.get_renderer()
+    try:
+        assert list(gm["solver_id"]) == ["scs_cpu_1e-4", "clarabel_1e-4"]
+        assert [panel.ax for panel in panels] == [ax_s, ax_t]
+        for panel in panels:
+            right = panel.ax.get_window_extent(renderer).x1
+            assert all(label.get_window_extent(renderer).x1 <= right for label in panel.labels)
+            assert panel.ax.get_xlim()[1] > max(label.xy[0] for label in panel.labels)
+        assert ax_s.get_xlim()[1] > 6  # the solves panel spans every problem, and more for "6/6"
+        # Its ticks and axis line stop at the number of problems.
+        lo, hi = ax_s.get_xlim()
+        ticks = [t for t in ax_s.get_xticks() if lo <= t <= hi]
+        assert len(ticks) > 1 and ticks[0] == 0 and all(t == int(t) and t <= 6 for t in ticks)
+        assert ax_s.spines["bottom"].get_bounds() == (0, 6)
+        assert [label.get_text() for label in panels[0].labels] == ["6/6", "3/6"]
+        assert [label.get_text() for label in panels[1].labels] == [
+            make_figures.seconds_label(v) for v in gm["run_time_seconds"]]
+    finally:
+        plt.close(fig)
+
+
+def test_solved_ticks_stop_at_the_number_of_problems(make_figures):
+    # matplotlib's default ticks for the x range (0, 50, ..., 250 here), those
+    # up to the number of problems ...
+    ticks = make_figures.SolvedTicks(157)
+    ticks.set_params(nbins=5)
+    assert list(ticks.tick_values(0, 239.4)) == [0, 50, 100, 150]
+    # ... or, where that leaves only 0 (0, 10, 20 here), 0 and that number.
+    ticks = make_figures.SolvedTicks(6)
+    ticks.set_params(nbins=1)
+    assert list(ticks.tick_values(0, 10.5)) == [0, 6]
 
 
 @pytest.mark.parametrize("lp_all", [False, True], ids=["default", "lp-all"])

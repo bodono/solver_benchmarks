@@ -20,6 +20,7 @@ crash from a hardware-info call gone wrong.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import os
 import platform
@@ -302,6 +303,42 @@ def _package_version(package: str) -> str | None:
         return metadata.version(package)
     except metadata.PackageNotFoundError:
         return None
+
+
+@functools.cache
+def _package_vcs(package: str) -> dict[str, str] | None:
+    """Where ``package`` was installed from, if pip installed it from a
+    version-control URL, else None.
+
+    pip records a ``git+https://...@<commit>`` install in the distribution's
+    ``direct_url.json`` (PEP 610) with the commit it checked out. A package
+    built from a commit of its repository can carry the same version as a
+    release (cpo3's main branch still reads 0.0.1), so the commit is what
+    tells the two builds apart. Installs from an index, a wheel file or a
+    local directory give None: a local path can name the user, and it does
+    not identify the source. Cached like ``_package_version``.
+    """
+    try:
+        text = metadata.distribution(package).read_text("direct_url.json")
+    except (metadata.PackageNotFoundError, OSError):
+        return None
+    try:
+        record = json.loads(text) if text else None
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    vcs_info = record.get("vcs_info")
+    if not isinstance(vcs_info, dict) or not vcs_info.get("commit_id"):
+        return None
+    out = {
+        "vcs": str(vcs_info.get("vcs", "")),
+        "url": str(record.get("url", "")),
+        "commit_id": str(vcs_info["commit_id"]),
+    }
+    if vcs_info.get("requested_revision"):
+        out["requested_revision"] = str(vcs_info["requested_revision"])
+    return out
 
 
 def _safe(fn, label: str) -> Any:
