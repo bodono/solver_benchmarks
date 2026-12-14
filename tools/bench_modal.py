@@ -9,8 +9,9 @@ are fetched with ``modal volume get scs-bench-results NAME results/NAME``.
 
 The run ends with ``finished: done=D failed=F pending=P cancelled=C spent~$S``
 and exits with status 0 only when every shard finished (``done``); otherwise
-with status 1. ``failed``: the shard's run exited non-zero, or no host of the
-required kind took it within its tries. ``pending``: never started, because
+with status 1. ``failed``: the shard's run exited non-zero, no host of the
+required kind took it within its tries, or too many of its containers were
+lost in a row (``--max-lost-containers``). ``pending``: never started, because
 the budget (``--budget-usd``) could not fund it. ``cancelled``: running when
 the projected spend reached the budget, and stopped then (``spent`` includes
 its time up to that point). Rows a shard committed before it stopped stay on
@@ -45,6 +46,12 @@ below and any host will do):
 ``--require-gpu 'GPU NAME|FAMILY/MODEL'``
     The same for GPU kinds: the GPU name as nvidia-smi gives it and, after the
     bar (optional), the host CPU.
+``--max-lost-containers N``
+    A shard fails (exit 137) instead of starting another container once N of
+    its containers in a row were lost in this launch, out of memory or
+    preempted, without adding a row (default MAX_LOST_CONTAINERS). Modal runs a
+    lost container's input again up to a limit of its own, but a wrong-host
+    requeue is a new input, so without this an out-of-memory shard can loop.
 
 A shard in the spec may also carry ``campaign`` (its results go under that
 campaign instead of --campaign), ``require_cpu`` / ``require_gpu`` (in place
@@ -603,6 +610,12 @@ MAX_HOST_TRIES = 40  # distinct wrong-host containers per shard (one container c
 # loop until the budget guard trips. Higher tolerates more rejected inputs per
 # container; lower fails a shard sooner when containers drain slowly.
 WRONG_HOST_RESULTS_PER_TRY = 3
+# Containers of a shard lost in a row (a host.txt block with no end line and no
+# new row: out of memory or preempted) before the shard fails. Modal re-runs a
+# lost input up to a limit of its own, counted per input, and a wrong-host
+# requeue starts a new input; host.txt keeps the count across inputs. 9 is the
+# most Modal allowed one out-of-memory input in a run with no requeue.
+MAX_LOST_CONTAINERS = 9
 MAX_POLL_ERRORS = 30  # consecutive transient errors polling one call (about 10 minutes)
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "RAYON_NUM_THREADS")
 SHARD_TIMEOUT = 20 * 3600
@@ -706,8 +719,34 @@ def _host_report() -> str:
     return "".join(line + "\n" for line in lines if line)
 
 
+_BLOCK_START = re.compile(r"=== container start (\S+) .*\brows_before=(\d+)")
+
+
+def _lost_containers(host_txt: str, rows: int, since: str = "") -> int:
+    """How many containers in a row the shard lost without adding a row: the
+    newest ``=== container start`` blocks of its host.txt that have no end
+    line, started with ``rows`` rows (the count now) and at or after ``since``
+    (a UTC time written as the start lines write it: the launch). The count
+    stops at a block that ended, started before ``since`` or started with
+    another row count."""
+    blocks = []  # [start time, rows_before, ended]
+    for line in host_txt.splitlines():
+        m = _BLOCK_START.match(line)
+        if m:
+            blocks.append([m.group(1), int(m.group(2)), False])
+        elif line.startswith("=== container end") and blocks:
+            blocks[-1][2] = True
+    lost = 0
+    for started, rows_before, ended in reversed(blocks):
+        if ended or rows_before != rows or started < since:
+            break
+        lost += 1
+    return lost
+
+
 def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, threads: int = 0,
-         require_cpu: str = "", require_gpu: str = "") -> dict:
+         require_cpu: str = "", require_gpu: str = "", max_lost_containers: int = MAX_LOST_CONTAINERS,
+         since: float = 0.0) -> dict:
     # Modal places a container on whatever host type is free (AMD Zen 3 and Zen 4,
     # several Intel generations), and they differ in speed. When a host type is
     # required, a container on another host does nothing, stops taking inputs (so
@@ -734,6 +773,18 @@ def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, 
 
     def rows_now() -> int:
         return sum(1 for line in results.read_text().splitlines() if line.strip()) if results.exists() else 0
+
+    # Lost containers of this launch (``since``, the orchestrator's start, in
+    # seconds since the epoch), counted across Modal inputs (see
+    # MAX_LOST_CONTAINERS). A container Modal reuses from another shard may see
+    # an older host.txt and count fewer, never more.
+    host_file = run_dir / "host.txt"
+    lost = _lost_containers(host_file.read_text() if host_file.exists() else "", rows_now(),
+                            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)))
+    if lost >= max_lost_containers:
+        error = f"{lost} containers lost in a row without a new row (out of memory or preempted)"
+        print(f"{name}: {error}; not starting another", flush=True)
+        return {"name": name, "exit": 137, "rows": rows_now(), "seconds": 0.0, "error": error}
 
     # Modal's cpu= request is a reservation (containers see and may burst to
     # more cores), so every threading runtime gets the same count: OpenMP, MKL,
@@ -777,7 +828,8 @@ def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, 
 
 
 def _run_kind(kind: str, campaign: str, name: str, config_yaml: str, controls: str) -> dict:
-    """``controls``: the JSON of the shard's run controls (threads, require_cpu, require_gpu)."""
+    """``controls``: the JSON of the shard's run controls (threads, require_cpu, require_gpu,
+    max_lost_containers, since)."""
     return _run(campaign, name, config_yaml, CPUS[kind], **json.loads(controls or "{}"))
 
 
@@ -1031,7 +1083,8 @@ def _prepare_shards(shards: list[dict], *, cpu_kind: str = "cpu", big: str = "",
 
 
 def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_usd: float,
-                 caps: Mapping[str, int], max_host_tries: int = MAX_HOST_TRIES, poll_seconds: float = 20.0) -> dict:
+                 caps: Mapping[str, int], max_host_tries: int = MAX_HOST_TRIES,
+                 max_lost_containers: int = MAX_LOST_CONTAINERS, poll_seconds: float = 20.0) -> dict:
     """Spawn the shards within the caps and the budget, poll them, queue wrong-host ones again.
 
     Returns the counts of the ``finished:`` line: every shard is ``done``,
@@ -1039,6 +1092,9 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
     ran, when the projected spend reached the budget), and ``spent`` includes
     the cancelled shards' time.
     """
+    # Containers count only the lost containers of this launch, so a relaunch
+    # (on a larger runner kind, say) tries the shard again.
+    lost_limit = {"max_lost_containers": max_lost_containers, "since": time.time()}
     pending = deque(shards)
     tries: Counter = Counter()  # distinct wrong-host containers per shard
     wrong_results: Counter = Counter()  # every wrong-host result per shard
@@ -1080,7 +1136,7 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
                 continue
             pending.popleft()
             call = runners[k].spawn(sh.get("campaign") or campaign, sh["name"], Path(sh["config"]).read_text(),
-                                    json.dumps(sh["controls"]))
+                                    json.dumps({**sh["controls"], **lost_limit}))
             running[call] = (sh, time.time())
             in_flight[k] += 1
             gpus += k in GPU_KINDS
@@ -1170,6 +1226,7 @@ def main(
     require_cpu: str = "",
     require_gpu: str = "",
     max_host_tries: int = MAX_HOST_TRIES,
+    max_lost_containers: int = MAX_LOST_CONTAINERS,
 ):
     if probe:
         print(probe_cpu.remote())
@@ -1182,6 +1239,8 @@ def main(
     caps = _parse_max_in_flight(max_in_flight)
     if max_host_tries < 1:
         raise SystemExit(f"--max-host-tries must be at least 1, got {max_host_tries}")
+    if max_lost_containers < 1:
+        raise SystemExit(f"--max-lost-containers must be at least 1, got {max_lost_containers}")
     shards = json.loads(Path(spec).read_text())
     if only:
         shards = [s for s in shards if only in s["name"]]
@@ -1203,7 +1262,7 @@ def main(
                "cuopt": run_shard_cuopt, "qtqp_cpu": run_shard_qtqp_cpu, "qtqp_gpu": run_shard_qtqp_gpu,
                "cpo3_cpu": run_shard_cpo3_cpu, "cpo3_cpu_small": run_shard_cpo3_cpu_small}
     summary = _orchestrate(shards, runners, campaign=campaign, budget_usd=budget_usd, caps=caps,
-                           max_host_tries=max_host_tries)
+                           max_host_tries=max_host_tries, max_lost_containers=max_lost_containers)
     # A script or chain that launches the run can tell a complete run from a
     # partial one by the exit status alone.
     if _exit_status(summary):
