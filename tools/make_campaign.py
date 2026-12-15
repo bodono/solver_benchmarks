@@ -93,10 +93,9 @@ class CertificateKnob(NamedTuple):
         return max(tol, self.default) if self.larger_is_tighter else min(tol, self.default)
 
 
-# SCS's eps_infeas is the tighter of the tag and SCS's default, 1e-7
-# (maintainer decision, 2026-11-21: "it should be the tighter of the tag and
-# 1e-7"): 1e-7 at the 1e-4 to 1e-6 tags and the tag at 1e-8, in every family
-# and on every problem. SCS's default is 1e-7 whatever eps_abs and eps_rel
+# SCS's eps_infeas is the tighter of the tag and SCS's default, 1e-7: 1e-7
+# at the 1e-4 to 1e-6 tags and the tag at 1e-8, in every family and on
+# every problem. SCS's default is 1e-7 whatever eps_abs and eps_rel
 # are, and a certificate threshold looser than the default is not how users
 # run SCS; at 1e-4 the tag also cost SCS feasible solves (README, "The
 # tolerance"). SCS still looks for a certificate on every problem (detection

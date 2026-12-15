@@ -1823,9 +1823,8 @@ feasible problems close enough to infeasible to admit an approximate
 certificate, and it is not how users run the solver. A solver whose
 certificate test is not gated on `κ/τ`, as Clarabel's, cpo3's and QTQP's
 are, is exposed. SCS's is not gated, and its `eps_infeas` was the first
-knob held to the tighter of the tag and its default `1e-7` (maintainer
-decision, 2026-11-21: "it should be the tighter of the tag and 1e-7"), so
-`1e-7` at the `1e-4` to `1e-6` tags and the tag at `1e-8`, in every family
+knob held to the tighter of the tag and its default `1e-7`, so `1e-7` at
+the `1e-4` to `1e-6` tags and the tag at `1e-8`, in every family
 (`SCS_EPS_INFEAS_DEFAULT` in `tools/make_campaign.py`). SCS's default does
 not change with `eps_abs` and `eps_rel`. SCS still looks for a certificate
 on every problem, and its certificates are verified at ten times the tag

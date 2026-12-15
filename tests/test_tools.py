@@ -1247,8 +1247,7 @@ def test_two_different_shards_with_one_name_are_refused(make_campaign, tmp_path,
 
 
 # SCS's eps_infeas at each tag: the tighter of the tag and SCS's 1e-7
-# default (maintainer, 2026-11-21: "it should be the tighter of the tag and
-# 1e-7"), written out rather than computed.
+# default, written out rather than computed.
 SCS_EPS_INFEAS_AT_TAG = {1e-4: 1e-7, 5e-5: 1e-7, 1e-5: 1e-7, 1e-6: 1e-7, 1e-7: 1e-7, 5e-8: 5e-8, 1e-8: 1e-8}
 
 
@@ -1309,11 +1308,11 @@ def _general_settings(make_campaign, variant: dict, tol: float, timeout: float) 
 
 
 def test_every_campaign_solver_runs_the_same_settings_on_every_problem(make_campaign):
-    """No campaign solver is told whether a problem is feasible (maintainer,
-    2026-11-19): a solver variant's settings are identical in every family
-    and at every tolerance tag, apart from the tag (through its tolerances
-    and the certificate rule) and its time limit, and the infeasible LPs run
-    the LP family's variants as they are."""
+    """No campaign solver is told whether a problem is feasible: a solver
+    variant's settings are identical in every family and at every tolerance
+    tag, apart from the tag (through its tolerances and the certificate
+    rule) and its time limit, and the infeasible LPs run the LP family's
+    variants as they are."""
     general: dict[str, dict] = {}
     for tol in (1e-4, 1e-6, 5e-5, 1e-8):
         for family in make_campaign.FAMILIES:
