@@ -646,6 +646,150 @@ def test_bench_modal_a_container_that_keeps_taking_the_shard_cannot_loop(bench_m
     assert len(runners["cpu"].spawned) == bench_modal.WRONG_HOST_RESULTS_PER_TRY * 2
 
 
+def _started(time_of_day: str, rows: int = 0) -> str:
+    """A host.txt block as _run starts it, on 2026-12-11."""
+    return (f"=== container start 2026-12-11T{time_of_day}Z task=ta-{time_of_day} rows_before={rows} host=25/1\n"
+            "threads 4\npkg scs 3.3.2\n")
+
+
+def _ended(rows: int) -> str:
+    return f"=== container end 2026-12-11T23:00:00Z exit=0 rows_after={rows}\n"
+
+
+def test_bench_modal_counts_the_containers_a_shard_lost_in_a_row(bench_modal):
+    count = bench_modal._lost_containers
+    three = _started("12:00:00") + _started("12:10:00") + _started("12:20:00")
+
+    assert count("", 0) == 0
+    assert count(three, 0) == 3
+    # A block with an end line (a run that finished, in an earlier launch) ends the count.
+    assert count(_started("10:00:00") + _ended(0) + _started("12:10:00") + _started("12:20:00"), 0) == 2
+    # A container that added rows before it was lost made progress: count from the next one.
+    progress = _started("12:00:00", 0) + _started("12:10:00", 2) + _started("12:20:00", 2)
+    assert count(progress, 2) == 2
+    assert count(progress, 3) == 0  # the newest added a row before it was lost
+    # Only the containers of this launch count.
+    assert count(three, 0, since="2026-12-11T12:05:00Z") == 2
+    assert count(three, 0, since="2026-12-11T12:20:00Z") == 1
+    assert count(three, 0, since="2026-12-12T00:00:00Z") == 0
+
+
+def test_bench_modal_a_shard_whose_containers_keep_getting_lost_ends_without_running(bench_modal, tmp_path,
+                                                                                     monkeypatch):
+    import calendar
+
+    calls = _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    run_dir = tmp_path / "results" / "camp" / "shard"
+    run_dir.mkdir(parents=True)
+    lost = _started("12:00:00") + _started("12:10:00") + _started("12:20:00")
+    (run_dir / "host.txt").write_text(lost)
+
+    result = bench_modal._run("camp", "shard", "run: {}\n", max_lost_containers=3)
+
+    assert result == {"name": "shard", "exit": 137, "rows": 0, "seconds": 0.0,
+                      "error": "3 containers lost in a row without a new row (out of memory or preempted)"}
+    assert calls == []
+    assert (run_dir / "host.txt").read_text() == lost  # no block for a container that runs nothing
+
+    # Under the limit, or after losses in an earlier launch, the shard runs.
+    next_day = calendar.timegm((2026, 12, 12, 0, 0, 0))
+    for kwargs in ({"max_lost_containers": 4}, {"max_lost_containers": 3, "since": next_day}):
+        (run_dir / "host.txt").write_text(lost)
+        assert bench_modal._run("camp", "shard", "run: {}\n", **kwargs)["exit"] == 0
+    assert len(calls) == 2
+
+
+def test_bench_modal_a_wrong_host_requeue_keeps_the_lost_container_count(bench_modal, tmp_path, monkeypatch,
+                                                                          capsys):
+    # Seen on a cpo3 run: a one-problem shard ran out of memory on every Milan (25/1) container.
+    # Modal runs a lost container's input again, up to a limit of its own, but each time the retry
+    # landed on another host the shard was queued again as a new input, whose count starts at zero,
+    # and the shard looped for hours. host.txt carries the count from one input to the next.
+    from unittest import mock
+
+    class ContainerLost(Exception):
+        pass
+
+    def out_of_memory(*args, **kwargs):
+        raise ContainerLost  # the container dies with its host.txt block open
+
+    monkeypatch.setattr(bench_modal.subprocess, "Popen", out_of_memory)
+    monkeypatch.setitem(sys.modules, "modal.experimental", mock.MagicMock())
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(bench_modal.results_vol, "commit", lambda: None)
+    monkeypatch.setattr(bench_modal.time, "sleep", lambda seconds: None)
+    containers = iter(range(100))
+
+    def container(host, kind, args):
+        # Inside a container, / (the results volume, /tmp) is tmp_path.
+        with monkeypatch.context() as inside:
+            inside.setattr(bench_modal, "Path", lambda p: tmp_path / str(p).lstrip("/"))
+            inside.setattr(bench_modal, "_cpu_family_model", lambda: host)
+            inside.setenv("MODAL_TASK_ID", f"ta-{next(containers)}")
+            return bench_modal._run_kind(kind, *args)
+
+    class Call:
+        """One Modal input: its container on a Milan host is lost, and Modal's retry lands on another host."""
+
+        def __init__(self, kind, args):
+            self.kind, self.args = kind, args
+
+        def get(self, timeout=None):
+            try:
+                return container("25/1", self.kind, self.args)
+            except ContainerLost:
+                return container("25/17", self.kind, self.args)
+
+        def cancel(self):
+            pass
+
+    class Runner:
+        def __init__(self, kind):
+            self.kind, self.spawned = kind, 0
+
+        def spawn(self, *args):
+            self.spawned += 1
+            return Call(self.kind, args)
+
+    (tmp_path / "solo.yaml").write_text("run: {}\n")
+    shards = bench_modal._prepare_shards([{"name": "solo", "gpu": False, "runner": "cpo3_cpu",
+                                           "config": str(tmp_path / "solo.yaml")}], require_cpu="25/1")
+    runners = {kind: Runner(kind) for kind in bench_modal.CPUS}
+
+    summary = bench_modal._orchestrate(shards, runners, campaign="camp", budget_usd=1e6,
+                                       caps=bench_modal.MAX_IN_FLIGHT, max_lost_containers=3)
+
+    assert summary["failed"] == 1 and summary["done"] == 0
+    # Three inputs each lost a Milan container and were queued again from another host; the
+    # fourth found three lost containers and ended the shard, long before max_host_tries.
+    assert runners["cpo3_cpu"].spawned == 4 < bench_modal.MAX_HOST_TRIES
+    host_txt = (tmp_path / "results" / "camp" / "solo" / "host.txt").read_text()
+    assert host_txt.count("=== container start ") == 3 and "=== container end" not in host_txt
+    out = capsys.readouterr().out
+    assert "queued again (try 3)" in out and "queued again (try 4)" not in out
+    assert "EXIT 137 3 containers lost in a row without a new row (out of memory or preempted)" in out
+
+
+def test_bench_modal_max_lost_containers_reaches_the_run(bench_modal, tmp_path, monkeypatch):
+    main = bench_modal.app.local_entrypoint.return_value.call_args.args[0]
+    spec = tmp_path / "campaign.json"
+    spec.write_text(json.dumps([{"name": "s", "gpu": False, "config": str(tmp_path / "s.yaml")}]))
+    seen = {}
+
+    def orchestrate(shards, runners, **kwargs):
+        seen.update(kwargs)
+        return {"done": 1, "failed": 0, "pending": 0, "cancelled": 0, "spent": 0.0}
+
+    monkeypatch.setattr(bench_modal, "_orchestrate", orchestrate)
+
+    main(campaign="camp", spec=str(spec))
+    assert seen["max_lost_containers"] == bench_modal.MAX_LOST_CONTAINERS
+    main(campaign="camp", spec=str(spec), max_lost_containers=5)
+    assert seen["max_lost_containers"] == 5
+    with pytest.raises(SystemExit, match="--max-lost-containers"):
+        main(campaign="camp", spec=str(spec), max_lost_containers=0)
+
+
 @pytest.mark.parametrize("shard, require_cpu, require_gpu", [
     ({"name": "s", "gpu": False}, "zen3", ""),
     ({"name": "s", "gpu": False, "require_cpu": "25-1"}, "", ""),
