@@ -11,7 +11,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from solver_benchmarks.core import solve_start, status, warmup
+from solver_benchmarks.core import memory_limit, solve_start, status, warmup
 from solver_benchmarks.core.atomic import atomic_write_text
 from solver_benchmarks.core.environment import runtime_metadata
 from solver_benchmarks.core.parent_watch import watch_parent
@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     _die_with_runner(_runner_pid())
     payload = json.loads(Path(args.payload).read_text())
     if payload.get("memory_limit_mb"):
-        _limit_memory(payload["memory_limit_mb"])
+        _limit_memory(payload["memory_limit_mb"], Path(payload["artifacts_dir"]))
     result = run_payload(payload)
     output = Path(payload["artifacts_dir"]) / "worker_result.json"
     # Atomic write so the parent never observes a half-serialized record.
@@ -77,12 +77,11 @@ def _die(runner_pid: int | None) -> None:
     os._exit(1)
 
 
-def _limit_memory(limit_mb: int) -> None:
-    """Cap this process's data segment."""
-    import resource
-
-    limit_bytes = int(limit_mb) * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_DATA, (limit_bytes, limit_bytes))
+def _limit_memory(limit_mb: int, artifacts_dir: Path) -> None:
+    """Cap this process's data segment, or say on stderr that the cap cannot
+    be set and go on without it, and write the outcome for the runner, which
+    records it in the row (core/memory_limit.py)."""
+    warmup.write_state(artifacts_dir / memory_limit.STATE_FILE, memory_limit.apply(limit_mb))
 
 
 def run_payload(payload: dict) -> ProblemResult:

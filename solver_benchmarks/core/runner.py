@@ -26,7 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from solver_benchmarks.core import solve_start, status, warmup
+from solver_benchmarks.core import memory_limit, solve_start, status, warmup
 from solver_benchmarks.core.config import (
     DatasetConfig,
     RunConfig,
@@ -1333,11 +1333,15 @@ def _run_one(
     # (start-up, loading the problem, the warm-up) does not count against
     # the timeout: the runner adds it to the deadline (core/solve_start.py).
     solve_state = artifacts_dir / solve_start.STATE_FILE
+    # The worker writes here whether it applied run.worker_memory_limit_mb
+    # (core/memory_limit.py); every row of the solve records it.
+    memory_limit_state = artifacts_dir / memory_limit.STATE_FILE
 
     def launch():
         atomic_write_text(payload_path, json.dumps(payload, indent=2, default=str))
         warmup_state.unlink(missing_ok=True)
         solve_state.unlink(missing_ok=True)
+        memory_limit_state.unlink(missing_ok=True)
         _emit_progress(stream_output, f"starting {problem.name} with {solver_config.id}")
         launched_at = time.time()
         return _run_subprocess(
@@ -1375,8 +1379,15 @@ def _run_one(
                 pass
         completed = launch()
 
+    def with_memory_limit(metadata: dict) -> dict:
+        """``metadata`` with the worker's ``memory_limit`` record, when the run sets a cap."""
+        record = memory_limit.row_record(config.worker_memory_limit_mb, memory_limit_state)
+        if record is not None:
+            metadata["memory_limit"] = record
+        return metadata
+
     def metadata_with_warmup() -> dict:
-        """A row the runner records itself keeps the warm-up's record."""
+        """A row the runner records itself keeps the warm-up's and the memory limit's records."""
         metadata = _metadata_with_environment(
             problem,
             solver_config,
@@ -1391,7 +1402,7 @@ def _run_one(
             metadata["warmup"] = state.get("record")
         elif not config.warmup:
             metadata["warmup"] = warmup.off_record()
-        return metadata
+        return with_memory_limit(metadata)
 
     if completed.timed_out:
         _emit_progress(stream_output, f"timeout {problem.name} with {solver_config.id}")
@@ -1430,6 +1441,7 @@ def _run_one(
             environment_metadata=environment_metadata,
             resume_signature=resume_signature,
         )
+        with_memory_limit(result.metadata)
         _apply_time_limit(result, time_limit)
         _emit_progress(
             stream_output,

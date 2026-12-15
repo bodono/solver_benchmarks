@@ -964,6 +964,12 @@ def _validate_worker_memory_limit(value: Any) -> int | None:
         raise ValueError(
             f"run.worker_memory_limit_mb must be an integer >= 1 or null, got {value!r}"
         )
+    if value >= 2**43:
+        # 2**43 MiB is 2**63 bytes, which Python 3.11 and 3.12 cannot pass to
+        # setrlimit (a signed C long): OverflowError in every worker.
+        raise ValueError(
+            f"run.worker_memory_limit_mb must be below 2**43 (8 EiB), got {value!r}"
+        )
     return value
 
 
