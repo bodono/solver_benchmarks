@@ -1787,38 +1787,50 @@ fail at its `1e-8`. So the infeasibility knobs (SCS's `eps_infeas`, OSQP's
 `eps_prim_inf` and `eps_dual_inf`, Clarabel's `tol_infeas_abs` and
 `tol_infeas_rel`, and the like) are deliberately not read when a row is
 verified, whatever a run sets them to. Campaigns instead ask each solver for
-its certificates at the same tag as its solutions: every variant
+its certificates no more loosely than the tag of its solutions: every variant
 `tools/make_campaign.py` writes requests exactly its tolerance tag in its
-solution knobs (HiGHS below `1e-7` excepted: its residual tolerances stay at
-their `1e-7` default), and sets every infeasibility knob its solver has to the
-tag as well (`CERTIFICATE_KNOBS` there; the last column of the table below),
-except SCS's `eps_infeas`, which is never looser than SCS's default (below);
-and a campaign's solutions and certificates are both verified at ten times
-the tag, the rule of the published 3.3.2 figures. That puts the request and
-the check at the same nominal tolerance (for SCS at tags above `1e-7`, a
-tighter request), not the same test: each solver still
-measures its certificates in its own units (above), and Clarabel's, cpo3's
-and QTQP's `tol_infeas_abs` is not a residual tolerance but the margin a
-certificate's objective term must clear (`b'y < −tol_infeas_abs`), so at the
-tag it is stricter than its `1e-8` default, while `tol_infeas_rel`, their
-residual test, is looser. PIQP, HiGHS, CVXOPT and SDPA have no such knob
-the adapter can set, and the table says why.
+solution knobs (HiGHS excepted, below), and sets every infeasibility knob
+its solver has to the tighter of the tag and the solver's own default, knob
+by knob (`CERTIFICATE_RULE` there; the last column of the table below); and
+a campaign's solutions and certificates are both verified at ten times the
+tag, the rule of the published 3.3.2 figures. So no solver is asked for
+certificates more loosely than they are checked, or than its users get
+them. That is not the same test: each solver still measures its
+certificates in its own units (above). For most knobs the smaller value is
+the tighter one. Clarabel's, cpo3's and QTQP's `tol_infeas_abs` is not a
+residual tolerance but the margin a certificate's objective term must clear
+(`b'y < −tol_infeas_abs`), where larger is tighter, so it stays at the tag
+(from `1e-8` up), while `tol_infeas_rel`, their residual test, is held at
+their `1e-8` default. ProxQP's and PIQP's knobs are each both a residual
+bound and an objective margin, so neither value is tighter in both parts:
+they take the smaller, which keeps the residual part, the one verification
+checks, no looser than their `1e-4` default (they are the tag at every tag
+up to `1e-4`). HiGHS has no certificate knob of its own: its infeasibility
+verdicts use its primal and dual feasibility tolerances, which are also its
+solution tolerances, and its other tolerances stay at their `1e-7` default.
+So from the `1e-7` tag up HiGHS runs at its defaults, as one variant,
+`highs_1e-7`, whatever the tag (one shard per dataset;
+`make_figures --use-run highs=1e-7` shows it in the other tolerances'
+figures, verified at ten times each figure's tolerance), and below `1e-7`
+as `highs_<tag>` with its feasibility tolerances at the tag (it then
+requests `1e-7`, its residual tolerances' default). CVXOPT's `feastol` is
+its certificate test and one of its solution tolerances: it is the tighter
+of the tag and its `1e-7` default, and `abstol` and `reltol` stay at the
+tag. SDPA has no such knob the adapter can set.
 
 The knobs are set in every family, the feasible ones included, where a
 certificate is always a failure (see [Known outcomes](#known-outcomes)).
 There a knob looser than the solver's default can only end solves early, on
 feasible problems close enough to infeasible to admit an approximate
-certificate. A solver whose certificate test is not gated on `κ/τ`, as
-Clarabel's, cpo3's and QTQP's are, is exposed. SCS's is not gated, and a
-campaign never sets its `eps_infeas` looser than SCS's default: it is the
-tighter of the tag and SCS's default `1e-7` (maintainer decision,
-2026-11-21: "it should be the tighter of the tag and 1e-7"), so
-`1e-7` at the `1e-4` to `1e-6` tags and the tag at `1e-8`, in every family
+certificate, and it is not how users run the solver. A solver whose
+certificate test is not gated on `κ/τ`, as Clarabel's, cpo3's and QTQP's
+are, is exposed. SCS's is not gated, and its `eps_infeas` was the first
+knob held to the tighter of the tag and its default `1e-7`, so `1e-7` at
+the `1e-4` to `1e-6` tags and the tag at `1e-8`, in every family
 (`SCS_EPS_INFEAS_DEFAULT` in `tools/make_campaign.py`). SCS's default does
-not change with `eps_abs` and `eps_rel`, and a certificate threshold looser
-than the default is not how users run SCS. SCS still looks for a
-certificate on every problem, and its certificates are verified at ten
-times the tag like every solver's. The tag would also have cost SCS
+not change with `eps_abs` and `eps_rel`. SCS still looks for a certificate
+on every problem, and its certificates are verified at ten times the tag
+like every solver's. The tag would have cost SCS
 feasible solves: on the 93 feasible NETLIB LPs at `1e-4` (SCS 3.3.1, a 60 s
 limit, verified statuses) SCS solved 79 with `eps_infeas` at the tag against
 83 at its default, because `agg3`, `fffff800`, `fit2d` and `israel` ended in
@@ -1828,14 +1840,23 @@ certificates instead of solutions, and at `1e-6` it solved 76 against 77
 `STADAT1` ended in certificates. On the 29 infeasible NETLIB LPs at `1e-4`
 the tag gained SCS one certificate (`bgindy`, 24 against 23). On the
 feasible NETLIB LPs at `1e-4` Clarabel solved 90 either way, and OSQP's
-knobs at `1e-4` are its defaults. PDLP (default `1e-8`), cuOpt, the SDP
-family and the large LPs are not measured. Nor are the knobs the tag sets tighter than
-their defaults, which on an infeasible problem can only lose or delay a
-certificate: OSQP's `eps_prim_inf` / `eps_dual_inf` and ProxQP's
-`eps_primal_inf` / `eps_dual_inf` (default `1e-4`) at tags below `1e-4`,
-SCS's `eps_infeas` at tags below `1e-7`, and the `tol_infeas_abs` margin of
-Clarabel, cpo3 and QTQP at every tag above `1e-8`. Nor is turning on cuOpt's
-PDLP infeasibility detection (see [Published Results](#published-results)),
+knobs at `1e-4` are its defaults. PDLP's test, a bare ratio, accepted
+ordinary iterates of feasible LPs: with its knobs at the `1e-4` to `1e-6`
+tags (its default is `1e-8`), 165 of its 167 infeasibility claims on the NETLIB (feasible set),
+Kennington and MIPLIB LPs of the `scs340_2026-12` campaign were on problems
+another solver verified optimal. Every other solver's knobs have been held
+to the same rule since that campaign (before it, from #148, `make_campaign`
+set them to the tag). A tighter test passes at a subset of the checks a
+looser one passes at, so only a solve that ends on a claim can come out
+differently under it. cuOpt, the SDP family and the large LPs are not
+measured. Nor are the knobs the tag sets tighter than their defaults, which
+on an infeasible problem can only lose or delay a certificate: OSQP's,
+ProxQP's and PIQP's (default `1e-4`) at tags below `1e-4`, SCS's
+`eps_infeas`, HiGHS's feasibility tolerances and CVXOPT's `feastol` at tags
+below `1e-7`, Clarabel's, cpo3's and QTQP's `tol_infeas_rel` and PDLP's
+knobs at tags below `1e-8`, and the `tol_infeas_abs` margin of Clarabel,
+cpo3 and QTQP at every tag above `1e-8`. Nor is turning on cuOpt's PDLP
+infeasibility detection (see [Published Results](#published-results)),
 which needs a GPU.
 
 Archived campaigns keep the settings they recorded and are verified by the
@@ -1852,20 +1873,20 @@ version that leaves a knob unset is checked at today's default, except SCS
 before 3.0 and qtqp before 0.0.7, whose rows must set their tolerances (the
 tolerance is otherwise unknown).
 
-| Solver | Knobs (the loosest is requested) | Default request | Defaults | Infeasibility knobs `make_campaign` sets to the tag |
+| Solver | Knobs (the loosest is requested) | Default request | Defaults | Infeasibility knobs `make_campaign` sets to the tighter of the tag and their default |
 |---|---|---|---|---|
-| `clarabel` | `tol_feas`, `tol_gap_abs`, `tol_gap_rel` (`eps_abs` / `eps` set the first two, `eps_rel` / `eps` the last) | `1e-8` | checked on clarabel 0.11.1 | `tol_infeas_abs`, `tol_infeas_rel` (default `1e-8`; its `reduced_tol_infeas_*`, like its other reduced tolerances, stay at their defaults) |
+| `clarabel` | `tol_feas`, `tol_gap_abs`, `tol_gap_rel` (`eps_abs` / `eps` set the first two, `eps_rel` / `eps` the last) | `1e-8` | checked on clarabel 0.11.1 | `tol_infeas_abs`, `tol_infeas_rel` (default `1e-8`; `tol_infeas_abs` is a margin, larger is tighter, so it stays at the tag from `1e-8` up; its `reduced_tol_infeas_*`, like its other reduced tolerances, stay at their defaults) |
 | `cplex` | `simplex.tolerances.feasibility`, `simplex.tolerances.optimality`, `barrier.convergetol` for LP and QP models, `barrier.qcpconvergetol` for models with quadratic constraints (default `1e-7`, no `eps` aliases) | `1e-6` | QCP default checked on CPLEX 22.2 | not in campaigns |
-| `cpo3` | `tol_feas`, `tol_gap_abs`, `tol_gap_rel` (as Clarabel) | `1e-8` | checked on cpo3 0.0.1 and on a build of its main branch at 3d20e201 (2026-12-07), and by the tests against the installed cpo3 | `tol_infeas_abs`, `tol_infeas_rel` (as Clarabel) |
-| `cuopt` | `absolute_primal_tolerance`, `absolute_dual_tolerance`, `absolute_gap_tolerance`, `relative_primal_tolerance`, `relative_dual_tolerance`, `relative_gap_tolerance` (`eps` and `optimality_tolerance` set all six, `eps_abs` / `eps_rel` three each) | `1e-4` | documented, not checked | `primal_infeasible_tolerance`, `dual_infeasible_tolerance` (its PDLP's; default `1e-10` in the cuOpt 26.08 and 26.10 source, not checked on a GPU; they act only with PDLP's `infeasibility_detection`, off by cuOpt's default and on in every campaign variant and by the adapter's default; by cuOpt's documentation its dual simplex detects infeasibility either way) |
-| `cvxopt` | `abstol`, `reltol`, `feastol` (`eps_abs` / `eps` set `abstol` and `feastol`, `eps_rel` / `eps` `reltol`) | `1e-6` | checked on cvxopt 1.3.3 | none of its own: its certificate test is `feastol`, already the tag |
+| `cpo3` | `tol_feas`, `tol_gap_abs`, `tol_gap_rel` (as Clarabel) | `1e-8` | checked on cpo3 0.0.1 and on a build of its main branch at 3d20e201 (2026-12-07), and by the tests against the installed cpo3 | `tol_infeas_abs`, `tol_infeas_rel` (as Clarabel; default `1e-8`) |
+| `cuopt` | `absolute_primal_tolerance`, `absolute_dual_tolerance`, `absolute_gap_tolerance`, `relative_primal_tolerance`, `relative_dual_tolerance`, `relative_gap_tolerance` (`eps` and `optimality_tolerance` set all six, `eps_abs` / `eps_rel` three each) | `1e-4` | documented, not checked | `primal_infeasible_tolerance`, `dual_infeasible_tolerance` (its PDLP's; default `1e-10` in the cuOpt 26.08 and 26.10 source, not checked on a GPU, so `1e-10` at every tag above it; they act only with PDLP's `infeasibility_detection`, off by cuOpt's default and on in every campaign variant and by the adapter's default; by cuOpt's documentation its dual simplex detects infeasibility either way) |
+| `cvxopt` | `abstol`, `reltol`, `feastol` (`eps_abs` / `eps` set `abstol` and `feastol`, `eps_rel` / `eps` `reltol`) | `1e-6` | checked on cvxopt 1.3.3 | `feastol` (default `1e-7`; its certificate test, and its feasibility tolerance too; `abstol` and `reltol` stay at the tag) |
 | `ecos` | `feastol`, `abstol`, `reltol` (as CVXOPT) | `1e-8` | documented, not checked | not in campaigns |
 | `gurobi` | `FeasibilityTol`, `OptimalityTol`, `BarConvTol` (any case; no `eps` aliases) | `1e-6` | documented, not checked | not in campaigns |
-| `highs` | `primal_feasibility_tolerance`, `dual_feasibility_tolerance`, `primal_residual_tolerance`, `dual_residual_tolerance`, `optimality_tolerance`, and `ipm_optimality_tolerance` (`solver` `choose`, `ipm`, `ipx`, `hipo`) or `pdlp_optimality_tolerance` (`pdlp`, `hipdlp`); `kkt_tolerance` changed from its `1e-7` default replaces them all (no `eps` aliases) | `1e-7` | checked on highspy 1.15.1 | none: its infeasibility verdicts use its feasibility tolerances |
+| `highs` | `primal_feasibility_tolerance`, `dual_feasibility_tolerance`, `primal_residual_tolerance`, `dual_residual_tolerance`, `optimality_tolerance`, and `ipm_optimality_tolerance` (`solver` `choose`, `ipm`, `ipx`, `hipo`) or `pdlp_optimality_tolerance` (`pdlp`, `hipdlp`); `kkt_tolerance` changed from its `1e-7` default replaces them all (no `eps` aliases) | `1e-7` | checked on highspy 1.15.1 | `primal_feasibility_tolerance`, `dual_feasibility_tolerance` (default `1e-7`; no certificate knob of its own: its infeasibility verdicts use these, its solution tolerances too, so from the `1e-7` tag up it runs at its defaults, as `highs_1e-7`) |
 | `mosek` | `MSK_DPAR_INTPNT_TOL_PFEAS`, `MSK_DPAR_INTPNT_TOL_DFEAS`, `MSK_DPAR_INTPNT_TOL_REL_GAP` for LPs, `MSK_DPAR_INTPNT_QO_TOL_PFEAS`, `MSK_DPAR_INTPNT_QO_TOL_DFEAS`, `MSK_DPAR_INTPNT_QO_TOL_REL_GAP` for QPs, and the corresponding `MSK_DPAR_INTPNT_CO_TOL_*` settings for cone data (no `eps` aliases) | `1e-8` | cone defaults checked on MOSEK 11.2 | not in campaigns |
 | `osqp` | `eps_abs`, `eps_rel` | `1e-3` | checked on osqp 1.1.3 | `eps_prim_inf`, `eps_dual_inf` (default `1e-4`) |
 | `pdlp` | `eps_optimal_absolute`, `eps_optimal_relative` (set by `eps_abs` / `eps_rel`; a `parameters_text` that sets the detailed criteria is read with OR-Tools) | `1e-6` | checked on OR-Tools 9.15 | `eps_primal_infeasible`, `eps_dual_infeasible` (termination criteria, default `1e-8`), through `parameters_text` |
-| `piqp` | `eps_abs`, `eps_rel`, and while `check_duality_gap` is on `eps_duality_gap_abs`, `eps_duality_gap_rel` (filled from `eps_abs` / `eps_rel`) | `1e-8` | checked on piqp 0.6.4 | none in piqp 0.6.4, which declares infeasibility from `eps_abs`, `eps_rel` (the tag) and `infeasibility_threshold`, a threshold on its proximal-point residuals, not a certificate tolerance |
+| `piqp` | `eps_abs`, `eps_rel`, and while `check_duality_gap` is on `eps_duality_gap_abs`, `eps_duality_gap_rel` (filled from `eps_abs` / `eps_rel`) | `1e-8` | checked on piqp 0.6.4 and 0.8.1 | `eps_primal_inf`, `eps_dual_inf` (default `1e-4`; since piqp 0.7.0, the floor of the `piqp` extra; piqp 0.6 declared infeasibility from `eps_abs`, `eps_rel` and `infeasibility_threshold`, a threshold on its proximal-point residuals) |
 | `proxqp` | `eps_abs`, `eps_rel`, and while `check_duality_gap` is on (the adapter's default) `eps_duality_gap_abs`, `eps_duality_gap_rel` (filled from `eps_abs` / `eps_rel`) | `1e-5` | checked on proxsuite 0.7.3 | `eps_primal_inf`, `eps_dual_inf` (default `1e-4`; fields of the settings of the QP object the adapter builds) |
 | `qtqp` | `tol_feas`, `tol_gap_abs`, `tol_gap_rel` (as Clarabel; `atol` / `rtol` supply them; before qtqp 0.0.7 `atol` and `rtol` themselves, which must then both be set) | `1e-8` | checked on qtqp 0.0.7 | `tol_infeas_abs`, `tol_infeas_rel` (default `1e-8`) |
 | `scs` | `eps_abs`, `eps_rel` (`eps` sets both) | `1e-4` | SCS 3.x documentation | `eps_infeas` (default `1e-7`; set to the tighter of the tag and `1e-7`, never looser than the default) |
@@ -2274,10 +2295,13 @@ infeasibility. So a solver variant's settings are the same in every family
 it runs in, apart from its time limit, which is the harness's budget for the
 family (300 s for QPs, LPs and the infeasible LPs, 900 s for SDPs, 1800 s for
 the large LPs), and the same at every tolerance tag apart from the
-tolerances the tag sets (its solution tolerances and its infeasibility knobs,
-SCS's never looser than its default, see
-[Independent KKT verification](#independent-kkt-verification)). Every
-solver keeps its infeasibility detection on everywhere. cuOpt is the one
+tolerances the tag sets (its solution tolerances, and its infeasibility knobs
+at the tighter of the tag and the solver's default, see
+[Independent KKT verification](#independent-kkt-verification); HiGHS, whose
+infeasibility test is its feasibility tolerances, runs at its defaults at
+every tag from `1e-7` up, as one variant, `highs_1e-7`, which
+`make_figures --use-run highs=1e-7` shows in the other tolerances'
+figures). Every solver keeps its infeasibility detection on everywhere. cuOpt is the one
 campaign solver whose detection is off by its default (its PDLP's
 `infeasibility_detection`): every cuOpt variant turns it on, in every family,
 as the adapter now does unless configured; earlier campaigns, `scs33_2026-09`
@@ -2535,7 +2559,7 @@ Adapter expectations:
 - Declare what the [warm-up](#warm-up) imports before the timed region. Set the class attribute `solver_modules` to the modules every solve imports (the solver's package, e.g. `solver_modules = ("my_solver",)`). If a setting chooses a backend module or a GPU, override `warmup_modules()` to return `WarmupModules(modules=..., gpu=...)` (from `solver_benchmarks.solvers.base`) for the instance's settings: the backend's module, and `gpu=True` with the modules that load the solver's CUDA libraries for a solve on a GPU (the worker then creates the CUDA context and warms the cuBLAS they loaded). It must not raise; a setting the solver will refuse gives the default answer. Modules the solver imports on its own at its first solve need not be listed: the warm-up's tiny solve imports them.
 - The warm-up then solves a tiny problem of the real one's form and cone types through your `solve`, with `warmup_settings()`: by default the instance's settings with `verbose: false`. If a setting can name a file the solver writes, override `warmup_settings()` to leave it out (as the SCS, HiGHS, Gurobi and cuOpt adapters do; a file the solver reads for the real problem, such as a starting basis, does not fit the tiny one either), so the tiny solve never writes where the run keeps its files. Supporting the tiny problem needs nothing more: it is a valid problem of the same form, so a `solve` that handles the real problem handles it, and one that skips a cone type skips both (the row then notes that the warm-up was incomplete). `tests/test_warmup.py` solves every tiny problem with every installed solver.
 - Reject unknown setting names with a `SolverConfigError` naming them, and translate the shared aliases (`eps` / `eps_abs` / `eps_rel` with `translate_tolerance_aliases`, `max_iter` with `pop_max_iter`, `time_limit*` with `pop_time_limit`, `threads` with `pop_threads`) where the solver has an equivalent, recording what was inserted in `info["settings_translated"]`, or mark them ignored. A solver with a thread setting runs on `threads_or_default(threads)` (one thread unless configured) and records it on `info["threads"]`; set `info["threads"] = None` where the adapter cannot set it.
-- Define the classmethod `requested_tolerance(settings, *, problem_kind, is_lp, versions)`: run the adapter's own alias translation on a copy of the settings and return `loosest_tolerance(settings, {knob: library default, ...})` (see `solver_benchmarks/solvers/base.py`), listing the solver's feasibility and gap tolerances (not its infeasibility tolerances, which no adapter uses). The [independent KKT verification](#independent-kkt-verification) holds every row of the solver, solutions and certificates alike, to ten times it; the base class raises, so an adapter without it leaves its rows unverifiable (and a test fails). Add its row to the adapter table there. If the solver joins `tools/make_campaign.py`, add its infeasibility knobs to `CERTIFICATE_KNOBS` (an empty tuple, with the reason, when it has none the adapter can set) and to the last column of that row; `solver_variants` refuses a solver without an entry.
+- Define the classmethod `requested_tolerance(settings, *, problem_kind, is_lp, versions)`: run the adapter's own alias translation on a copy of the settings and return `loosest_tolerance(settings, {knob: library default, ...})` (see `solver_benchmarks/solvers/base.py`), listing the solver's feasibility and gap tolerances (not its infeasibility tolerances, which no adapter uses). The [independent KKT verification](#independent-kkt-verification) holds every row of the solver, solutions and certificates alike, to ten times it; the base class raises, so an adapter without it leaves its rows unverifiable (and a test fails). Add its row to the adapter table there. If the solver joins `tools/make_campaign.py`, add its infeasibility knobs to `CERTIFICATE_RULE`, each with its default and whether a larger value is the tighter test (an empty entry, with the reason, when it has none the adapter can set), and to the last column of that row; `solver_variants` refuses a solver without an entry.
 - Put solver-specific scalar metadata in `info`.
 - Put large or per-iteration data in `trace` or explicit artifact files.
 - Write extra files under `artifacts_dir`, never global paths.
@@ -2696,7 +2720,8 @@ Current tests cover:
 - The campaign tools `tools/make_figures.py` and `tools/make_campaign.py`
   against the analysis API they use and against each other (families, time
   limits, tolerance tags), the infeasibility knobs every campaign solver is
-  given, that every solver's settings are the same in every family apart
+  given (the tighter of the tag and the solver's default, with the defaults
+  checked against the installed libraries), that every solver's settings are the same in every family apart
   from the tolerance tag and the time limit and keep infeasibility detection
   on (cuOpt's included), every CPU solver variant of the campaign against the installed
   solvers, and `tools/bench_modal.py` against a stand-in for Modal.

@@ -11,7 +11,9 @@ Usage: python tools/make_campaign.py OUT_DIR [--families qp,lp,sdp] [--tols 1e-4
 Families: qp, lp, sdp, lpbig (the Mittelmann LP set) and infeas (the
 infeasible NETLIB LPs, with the LP solvers). Solver ids end in the tolerance
 tag (``clarabel_1e-4``, ``clarabel_5e-5``), which is how tools/make_figures.py
-tells the tolerances apart.
+tells the tolerances apart; HiGHS's ends in the tolerance it requests, which
+is 1e-7 at every tag from 1e-7 up (``highs_1e-7``, one shard per dataset
+however many such tags; see ``solver_variants``).
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 
@@ -75,73 +78,114 @@ def tolerance_tag(tol: float) -> str:
     return f"{mantissa}e{int(exponent)}"
 
 
-# The infeasibility (certificate) tolerances of each campaign solver, which
-# solver_variants sets to the variant's tag (approved 2026-11-19), SCS's
-# excepted: it is never looser than SCS's default (SCS_EPS_INFEAS_DEFAULT).
-# Verification holds a row's certificates to the same 10 x tag as its
-# solutions (README, "The tolerance"), so a campaign asks every solver for
-# certificates at the tag: the request and the check are at the same
-# nominal tolerance, though each solver still measures certificates in its
-# own units. For Clarabel, cpo3 and QTQP, tol_infeas_rel is the residual
-# test and tol_infeas_abs the margin a certificate's objective term must
-# clear (b'y < -tol_infeas_abs), stricter at the tag than its 1e-8 default.
-# The knobs are set in every family. On a feasible problem a certificate is
-# always a failure, so there a knob looser than the solver's default can
-# only end solves early: at 1e-4, SCS (eps_infeas default 1e-7, no
-# kappa/tau gate) solved 4 fewer of the 93 feasible NETLIB LPs and 7 fewer
-# of the 138 Maros-Meszaros QPs with eps_infeas at the tag than at its
-# default (README, "The tolerance").
-# An empty tuple is a solver with no such knob the adapter can set:
-# - piqp 0.6.4: none; it declares infeasibility from eps_abs / eps_rel (set
-#   to the tag) and infeasibility_threshold, a threshold on its proximal-point
-#   residuals, not a certificate tolerance.
-# - highs: none; its infeasibility verdicts use its feasibility tolerances.
-# - cvxopt: none of its own; feastol, set to the tag, is also its
-#   certificate test.
-# - sdpa: none.
-# PDLP's are TerminationCriteria fields, set through parameters_text.
-# ProxQP's are fields of its QP object's settings (default 1e-4). cuOpt's
-# apply to its PDLP, whose infeasibility detection solver_variants turns on.
-CERTIFICATE_KNOBS: dict[str, tuple[str, ...]] = {
-    "scs": ("eps_infeas",),
-    "clarabel": ("tol_infeas_abs", "tol_infeas_rel"),
-    "osqp": ("eps_prim_inf", "eps_dual_inf"),
-    "cpo3": ("tol_infeas_abs", "tol_infeas_rel"),
-    "qtqp": ("tol_infeas_abs", "tol_infeas_rel"),
-    "cuopt": ("primal_infeasible_tolerance", "dual_infeasible_tolerance"),
-    "pdlp": ("eps_primal_infeasible", "eps_dual_infeasible"),
-    "proxqp": ("eps_primal_inf", "eps_dual_inf"),
-    "piqp": (),
-    "highs": (),
-    "cvxopt": (),
-    "sdpa": (),
-}
+class CertificateKnob(NamedTuple):
+    """One infeasibility (certificate) tolerance of a solver: its default in
+    the library version named in ``CERTIFICATE_RULE``, and whether a larger
+    value is the tighter test (a margin the certificate must clear) rather
+    than a smaller one (a bound its residuals must stay under)."""
 
-# SCS's eps_infeas is the tighter of the tag and SCS's default, 1e-7
-# (maintainer decision, 2026-11-21: "it should be the tighter of the tag and
-# 1e-7"): 1e-7 at the 1e-4 to 1e-6 tags and the tag at 1e-8, in every family
-# and on every problem. SCS's default is 1e-7 whatever eps_abs and eps_rel
+    default: float
+    larger_is_tighter: bool = False
+
+    def at(self, tol: float) -> float:
+        """The tighter of ``tol`` and the default."""
+        tol = float(tol)
+        return max(tol, self.default) if self.larger_is_tighter else min(tol, self.default)
+
+
+# SCS's eps_infeas is the tighter of the tag and SCS's default, 1e-7: 1e-7
+# at the 1e-4 to 1e-6 tags and the tag at 1e-8, in every family and on
+# every problem. SCS's default is 1e-7 whatever eps_abs and eps_rel
 # are, and a certificate threshold looser than the default is not how users
-# run SCS; at 1e-4 the tag also cost SCS feasible solves (above). Below
-# 1e-7 the tag tightens it, as it does the other solvers' knobs. SCS still
-# looks for a certificate on every problem (detection stays on), and its
-# certificates are verified at 10 x the tag like every solver's.
+# run SCS; at 1e-4 the tag also cost SCS feasible solves (README, "The
+# tolerance"). SCS still looks for a certificate on every problem (detection
+# stays on), and its certificates are verified at 10 x the tag like every
+# solver's.
 SCS_EPS_INFEAS_DEFAULT = 1e-7
+
+# HiGHS's default primal and dual feasibility tolerances (and every other
+# tolerance of its, checked on highspy 1.15.1 and 1.16.1).
+HIGHS_DEFAULT_TOLERANCE = 1e-7
+
+# The infeasibility (certificate) tolerances of each campaign solver. Every
+# variant sets each of them to the tighter of the variant's tag and the
+# solver's own default (``CertificateKnob.at``), the rule SCS's eps_infeas
+# had first (above) and the SCS 3.4.0 baseline ran every solver under (since
+# 2026-12-04; before, the other solvers' knobs were at the tag). A knob looser
+# than the solver's default is not how users run it, and it can end solves
+# early, though on a feasible problem a certificate is always a failure:
+# with its knobs at the 1e-4 to 1e-6 tags, PDLP's test (a bare ratio)
+# accepted ordinary iterates of feasible LPs, and 165 of its 167 claims on
+# the NETLIB, Kennington and MIPLIB LPs of that baseline were on problems
+# another solver verified optimal. A tighter test passes at a subset of the
+# checks a looser one passes at, so a run the looser test never stopped
+# follows the same path.
+# Verification still holds a row's certificates to 10 x its tag, like its
+# solutions (README, "The tolerance"), so the request is never looser than
+# that check; it is not the same test, since each solver measures
+# certificates in its own units. The knobs are set in every family, the
+# feasible ones included.
+# Defaults are those of the versions named; directions:
+# - scs: eps_infeas 1e-7 (SCS 3.x documentation).
+# - clarabel 0.11.1, qtqp 0.0.7 and cpo3 0.0.1 (cpo3's Settings, also at
+#   its main branch of 2026-12-07): tol_infeas_rel (1e-8) is the residual
+#   test; tol_infeas_abs (1e-8) is the margin a certificate's objective term
+#   must clear (b'y < -tol_infeas_abs), where larger is tighter, so it stays
+#   at the tag at every tag from 1e-8 up.
+# - osqp 1.1.3: eps_prim_inf, eps_dual_inf 1e-4, residual bounds.
+# - proxqp (proxsuite 0.8.4) and piqp 0.8.1: eps_primal_inf, eps_dual_inf
+#   1e-4. Each is both a residual bound and an objective margin, so neither
+#   direction is tighter in both parts; they take the smaller value, which
+#   keeps the residual part (the one verification checks) never looser than
+#   the default, and is the tag at every tag up to 1e-4. PIQP has had them
+#   since 0.7.0 (piqp 0.6 declared infeasibility from eps_abs / eps_rel and
+#   infeasibility_threshold, a threshold on its proximal-point residuals).
+# - pdlp (OR-Tools 9.15): TerminationCriteria eps_primal_infeasible,
+#   eps_dual_infeasible 1e-8, set through parameters_text.
+# - cuopt 26.08 and 26.10 (source): its PDLP's primal_infeasible_tolerance,
+#   dual_infeasible_tolerance 1e-10; they act only with PDLP's infeasibility
+#   detection, which solver_variants turns on.
+# - highs: none of its own; its infeasibility verdicts use its primal and
+#   dual feasibility tolerances (default 1e-7), which are its solution
+#   tolerances too. Under the rule they are 1e-7 at every tag from 1e-7 up,
+#   and HiGHS runs at its defaults there (see solver_variants).
+# - cvxopt 1.3.3: none of its own; feastol (default 1e-7) is its
+#   certificate test, and its solution feasibility tolerance too. abstol
+#   and reltol stay at the tag.
+# - sdpa: none.
+# A solver missing here is a KeyError in certificate_settings, so a new
+# campaign solver needs a decision.
+CERTIFICATE_RULE: dict[str, dict[str, CertificateKnob]] = {
+    "scs": {"eps_infeas": CertificateKnob(SCS_EPS_INFEAS_DEFAULT)},
+    "clarabel": {"tol_infeas_abs": CertificateKnob(1e-8, larger_is_tighter=True),
+                 "tol_infeas_rel": CertificateKnob(1e-8)},
+    "osqp": {"eps_prim_inf": CertificateKnob(1e-4), "eps_dual_inf": CertificateKnob(1e-4)},
+    "cpo3": {"tol_infeas_abs": CertificateKnob(1e-8, larger_is_tighter=True),
+             "tol_infeas_rel": CertificateKnob(1e-8)},
+    "qtqp": {"tol_infeas_abs": CertificateKnob(1e-8, larger_is_tighter=True),
+             "tol_infeas_rel": CertificateKnob(1e-8)},
+    "cuopt": {"primal_infeasible_tolerance": CertificateKnob(1e-10),
+              "dual_infeasible_tolerance": CertificateKnob(1e-10)},
+    "pdlp": {"eps_primal_infeasible": CertificateKnob(1e-8), "eps_dual_infeasible": CertificateKnob(1e-8)},
+    "proxqp": {"eps_primal_inf": CertificateKnob(1e-4), "eps_dual_inf": CertificateKnob(1e-4)},
+    "piqp": {"eps_primal_inf": CertificateKnob(1e-4), "eps_dual_inf": CertificateKnob(1e-4)},
+    "highs": {"primal_feasibility_tolerance": CertificateKnob(HIGHS_DEFAULT_TOLERANCE),
+              "dual_feasibility_tolerance": CertificateKnob(HIGHS_DEFAULT_TOLERANCE)},
+    "cvxopt": {"feastol": CertificateKnob(1e-7)},
+    "sdpa": {},
+}
 
 
 def certificate_settings(solver: str, tol: float) -> dict:
-    """The settings that ask ``solver`` for certificates at ``tol``
-    (``CERTIFICATE_KNOBS``; a solver missing there is a KeyError, so a new
-    campaign solver needs a decision), SCS at the tighter of ``tol`` and its
-    default (``SCS_EPS_INFEAS_DEFAULT``)."""
-    knobs = CERTIFICATE_KNOBS[solver]
-    value = float(tol)
-    if solver == "scs":
-        value = min(value, SCS_EPS_INFEAS_DEFAULT)
+    """The settings that ask ``solver`` for certificates at the tighter of
+    ``tol`` and its own default, per knob (``CERTIFICATE_RULE``; a solver
+    missing there is a KeyError, so a new campaign solver needs a
+    decision)."""
+    values = {knob: spec.at(tol) for knob, spec in CERTIFICATE_RULE[solver].items()}
     if solver == "pdlp":
-        fields = " ".join(f"{knob}: {value!r}" for knob in knobs)
+        fields = " ".join(f"{knob}: {value!r}" for knob, value in values.items())
         return {"parameters_text": f"termination_criteria {{ {fields} }}"}
-    return dict.fromkeys(knobs, value)
+    return values
 
 
 def with_certificate_settings(variant: dict, tol: float) -> dict:
@@ -178,17 +222,30 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
     as proof of accuracy: every analysis of the results (``bench report``,
     tools/make_figures.py) verifies each solve against the harness's
     independent KKT residuals at 10 x the tolerance its settings request,
-    which for every variant here except HiGHS below 1e-7 (its residual
-    tolerances stay at their 1e-7 default) is ``tol``, for its solutions
-    and its infeasibility certificates alike. Every variant also asks its
-    solver for certificates at ``tol`` (``certificate_settings``, in every
-    family; see ``CERTIFICATE_KNOBS`` for what that costs on feasible
-    problems), so the certificates it asks for and the ones verification
-    accepts are at the same nominal tolerance; SCS's are asked for at the
-    tighter of ``tol`` and its 1e-7 default (``SCS_EPS_INFEAS_DEFAULT``).
+    for its solutions and its infeasibility certificates alike, which is
+    ``tol`` for every variant but HiGHS's (below). Every variant also asks
+    its solver for certificates at the tighter of ``tol`` and the solver's
+    own default, knob by knob (``certificate_settings``,
+    ``CERTIFICATE_RULE``, in every family), so it never asks for them looser
+    than verification accepts them, nor looser than the solver's users get
+    them.
+
+    HiGHS has no certificate knob of its own: its infeasibility verdicts use
+    its primal and dual feasibility tolerances, which are also its solution
+    tolerances, and its other tolerances stay at their 1e-7 default. Under
+    the rule it runs at its defaults at every tag from 1e-7 up, so there its
+    variant is ``highs_1e-7`` whatever ``tol``: one run, which
+    ``make_figures --use-run highs=1e-7`` shows in the other tolerances'
+    figures, verified at 10 x each figure's tolerance. Below 1e-7 it is
+    ``highs_<tag>``, with its feasibility tolerances at the tag; it then
+    requests 1e-7, its residual tolerances' default. Each variant's ``tol``
+    is the tolerance its id ends in.
     """
     t = float(tol)
     tag = tolerance_tag(t)
+    # HiGHS's feasibility tolerances under the certificate rule (both alike),
+    # the tolerance its id ends in (see above).
+    highs_tol = CERTIFICATE_RULE["highs"]["primal_feasibility_tolerance"].at(t)
     # The infeasible LPs are run with the LP family's solvers.
     if family == "infeas":
         family = "lp"
@@ -208,9 +265,10 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
         variants += [
             {"id": f"piqp_{tag}", "solver": "piqp",
              "settings": {"eps_abs": t, "eps_rel": t, "max_iter": 1_000_000, "time_limit": timeout}, "gpu": False},
-            {"id": f"highs_{tag}", "solver": "highs",
-             "settings": {"primal_feasibility_tolerance": t, "dual_feasibility_tolerance": t,
-                          "time_limit": timeout}, "gpu": False},
+            # Its feasibility tolerances come from the certificate rule
+            # (CERTIFICATE_RULE), its id from the tolerance it requests.
+            {"id": f"highs_{tolerance_tag(highs_tol)}", "tol": highs_tol, "solver": "highs",
+             "settings": {"time_limit": timeout}, "gpu": False},
         ]
     if family == "qp":
         # ProxQP is a QP method; on pure LPs it declares feasible problems
@@ -262,12 +320,12 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
         )
     if family == "sdp":
         variants += [
-            {"id": f"cvxopt_{tag}", "solver": "cvxopt",
-             "settings": {"abstol": t, "reltol": t, "feastol": t}, "gpu": False},
+            # feastol, its certificate test, comes from the certificate rule.
+            {"id": f"cvxopt_{tag}", "solver": "cvxopt", "settings": {"abstol": t, "reltol": t}, "gpu": False},
             {"id": f"sdpa_{tag}", "solver": "sdpa",
              "settings": {"eps_abs": t, "eps_rel": t, "time_limit": timeout}, "gpu": False},
         ]
-    return [with_certificate_settings(variant, t) for variant in variants]
+    return [with_certificate_settings({"tol": t, **variant}, t) for variant in variants]
 
 
 # Instances a solver cannot attempt at all, counted as failures for it. Clarabel
@@ -286,7 +344,7 @@ SOLVER_DATASET_EXCLUDE = {
 
 
 def shard_config(family: str, dataset: dict, variant: dict, timeout: float) -> dict:
-    solver = {k: v for k, v in variant.items() if k not in ("gpu", "runner")}
+    solver = {k: v for k, v in variant.items() if k not in ("gpu", "runner", "tol")}
     excluded = SOLVER_DATASET_EXCLUDE.get((variant["solver"], dataset["id"]))
     if excluded:
         dataset = {**dataset, "exclude": list(excluded)}
@@ -313,6 +371,7 @@ def main() -> None:
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     shards = []
+    written: dict[str, dict] = {}
     for family in args.families.split(","):
         timeout = {"sdp": SDP_TIMEOUT, "lpbig": LPBIG_TIMEOUT}.get(family, QP_LP_TIMEOUT)
         for dataset in FAMILIES[family]:
@@ -324,10 +383,17 @@ def main() -> None:
                         continue
                     cfg = shard_config(family, dataset, variant, timeout)
                     name = cfg["run"]["name"]
+                    if name in written:
+                        # The same variant at another tag (HiGHS's highs_1e-7 at
+                        # every tag from 1e-7 up): one shard.
+                        if written[name] != cfg:
+                            raise ValueError(f"two different configs named {name}")
+                        continue
+                    written[name] = cfg
                     path = args.out_dir / f"{name}.yaml"
                     path.write_text(yaml.safe_dump(cfg, sort_keys=False))
                     shards.append({"name": name, "family": family, "dataset": dataset["id"],
-                                   "solver_id": variant["id"], "tol": tol, "gpu": variant["gpu"],
+                                   "solver_id": variant["id"], "tol": variant["tol"], "gpu": variant["gpu"],
                                    "runner": variant.get("runner", "gpu" if variant["gpu"] else "cpu"),
                                    "config": str(path)})
     spec = args.out_dir / "campaign.json"
