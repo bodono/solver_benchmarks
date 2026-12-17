@@ -395,6 +395,7 @@ def _run_benchmark(
         skipped_during_planning=skipped_during_planning,
         queued=len(tasks),
         parallelism=parallelism,
+        memory_limit_mb=config.worker_memory_limit_mb,
     )
     progress.emit_plan()
     if not tasks:
@@ -1137,6 +1138,7 @@ class _ProgressReporter:
         skipped_during_planning: int,
         queued: int,
         parallelism: int,
+        memory_limit_mb: int | None = None,
     ) -> None:
         self.store = store
         self.stream_output = stream_output
@@ -1151,6 +1153,12 @@ class _ProgressReporter:
         self._final_emitted = False
         # Timed rows of this run per warm-up category (warmup.timing_category).
         self.warmup_counts: Counter[str] = Counter()
+        # Rows of this run with a metadata.memory_limit, and those of them
+        # without "applied": true. Only rows this run wrote reach
+        # record_result: rows a resume kept are not counted.
+        self.memory_limit_mb = memory_limit_mb
+        self.memory_limit_solves = 0
+        self.memory_limit_not_applied = 0
 
     def emit_plan(self) -> None:
         fields = {
@@ -1176,6 +1184,11 @@ class _ProgressReporter:
         self.last_result = result
         if _is_timed(result):
             self.warmup_counts[warmup.timing_category((result.metadata or {}).get("warmup"))] += 1
+        record = (result.metadata or {}).get("memory_limit")
+        if isinstance(record, dict):
+            self.memory_limit_solves += 1
+            if record.get("applied") is not True:
+                self.memory_limit_not_applied += 1
         self._emit_progress_snapshot("benchmark_progress")
 
     def emit_final(self) -> None:
@@ -1188,6 +1201,20 @@ class _ProgressReporter:
         if message is not None:
             message = f"In this run, {message}"
             self.store.append_event("warning", message, warmup_counts=dict(self.warmup_counts))
+            _emit_progress(self.stream_output, f"warning: {message}")
+        message = memory_limit.not_applied_warning(
+            self.memory_limit_mb, self.memory_limit_solves, self.memory_limit_not_applied
+        )
+        if message is not None:
+            self.store.append_event(
+                "warning",
+                message,
+                memory_limit_mb=self.memory_limit_mb,
+                memory_limit_counts={
+                    "solves": self.memory_limit_solves,
+                    "not_applied": self.memory_limit_not_applied,
+                },
+            )
             _emit_progress(self.stream_output, f"warning: {message}")
         self._emit_progress_snapshot(
             "benchmark_complete",
