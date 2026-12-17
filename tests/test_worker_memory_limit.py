@@ -6,14 +6,18 @@ needs more memory than the cap fails, and its row is a ``worker_error``.
 Where the cap cannot be set (``setrlimit`` raises, as on macOS 26; there is
 no ``resource`` module, as on Windows) the worker says so in one line on
 stderr and solves without it. Every row a worker ran records in
-``metadata.memory_limit`` whether the cap was applied (core/memory_limit.py).
+``metadata.memory_limit`` whether the cap was applied (core/memory_limit.py),
+and the run ends with one warning counting its solves that did not apply it.
+
+The module imports without ``resource`` (Windows): the tests that patch
+``resource.setrlimit`` skip there, and the simulation of a platform without
+it runs everywhere.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
-import resource
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,14 +31,26 @@ from solver_benchmarks.core.config import parse_run_config
 from solver_benchmarks.core.runner import run_benchmark
 from solver_benchmarks.solvers import get_solver
 
+try:
+    import resource
+except ImportError:  # Windows
+    HAVE_RESOURCE = False
+else:
+    HAVE_RESOURCE = True
+
+needs_resource = pytest.mark.skipif(
+    not HAVE_RESOURCE, reason="no resource module on this platform: setrlimit cannot be patched"
+)
+
 REFUSAL = "current limit exceeds maximum limit"  # macOS 26's ValueError
+LEFT_NO_RECORD = "the worker left no record of whether the limit was applied"
 
 
-def _config(tmp_path: Path, limit_mb):
+def _config(tmp_path: Path, limit_mb, problems=("one_variable_lp",)):
     return parse_run_config({
         "run": {
             "dataset": "synthetic_qp",
-            "include": ["one_variable_lp"],
+            "include": list(problems),
             "output_dir": str(tmp_path / "runs"),
             "timeout_seconds": 60,
             "worker_memory_limit_mb": limit_mb,
@@ -69,15 +85,30 @@ _CANNOT_APPLY = {
     "setrlimit refused": (_refuse_setrlimit, f"setrlimit(RLIMIT_DATA) raised ValueError: {REFUSAL}"),
     "no resource module": (_remove_resource_module, "this platform has no resource module"),
 }
+# The cases as test parameters: refusing setrlimit needs the resource module.
+CANNOT_APPLY_CASES = [
+    pytest.param("setrlimit refused", marks=needs_resource),
+    "no resource module",
+]
 
 
 def _warnings(text: str) -> list[str]:
     return [line for line in text.splitlines() if "worker_memory_limit_mb" in line]
 
 
+def _run_warnings(store) -> list[dict]:
+    """The run's warning events about the memory limit."""
+    events = [json.loads(line) for line in store.events_path.read_text().splitlines() if line.strip()]
+    return [
+        event for event in events
+        if event["level"] == "warning" and "worker_memory_limit_mb" in event["message"]
+    ]
+
+
 # --- the worker ------------------------------------------------------------------
 
 
+@needs_resource
 def test_apply_sets_rlimit_data(monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: calls.append((kind, limits)))
@@ -98,6 +129,7 @@ def test_apply_sets_rlimit_data(monkeypatch, capsys):
     ],
     ids=["ValueError", "OSError", "OverflowError"],
 )
+@needs_resource
 def test_a_refused_limit_is_not_applied_and_one_line_says_why(monkeypatch, capsys, error):
     def refuse(kind, limits):
         raise error
@@ -148,7 +180,7 @@ def test_worker_applies_the_payload_limit_before_solving(tmp_path, monkeypatch):
     assert order == [("limit", 256, tmp_path), ("solve", "p")]
 
 
-@pytest.mark.parametrize("cannot_apply", list(_CANNOT_APPLY))
+@pytest.mark.parametrize("cannot_apply", CANNOT_APPLY_CASES)
 def test_the_worker_records_a_limit_it_cannot_apply_for_the_runner(tmp_path, monkeypatch, capsys, cannot_apply):
     simulate, reason = _CANNOT_APPLY[cannot_apply]
     simulate(monkeypatch)
@@ -180,7 +212,7 @@ class _InProcessWorker:
         return SimpleNamespace(returncode=code, stderr=stderr_path.read_text(), timed_out=False)
 
 
-@pytest.mark.parametrize("cannot_apply", list(_CANNOT_APPLY))
+@pytest.mark.parametrize("cannot_apply", CANNOT_APPLY_CASES)
 def test_a_limit_that_cannot_be_applied_still_solves_and_the_row_says_why(
     tmp_path, repo_root, monkeypatch, cannot_apply
 ):
@@ -199,6 +231,7 @@ def test_a_limit_that_cannot_be_applied_still_solves_and_the_row_says_why(
 
 
 @pytest.mark.parametrize("ending", ["killed", "timed out"])
+@needs_resource
 def test_a_row_the_runner_writes_itself_records_the_workers_outcome(
     tmp_path, repo_root, monkeypatch, ending
 ):
@@ -227,23 +260,45 @@ def test_a_row_the_runner_writes_itself_records_the_workers_outcome(
     }
 
 
-def test_a_worker_that_left_no_record_gives_an_unknown_outcome(tmp_path, repo_root, monkeypatch):
+def test_row_record_without_a_readable_record_is_unknown(tmp_path):
+    path = tmp_path / memory_limit.STATE_FILE
+    unknown = {"requested_mb": 8192, "applied": None, "reason": LEFT_NO_RECORD}
+
+    assert memory_limit.row_record(8192, path) == unknown
+    path.write_text("{not json")
+    assert memory_limit.row_record(8192, path) == unknown
+    path.write_text(json.dumps({"requested_mb": 4096, "applied": True}))  # another limit's
+    assert memory_limit.row_record(8192, path) == unknown
+    assert memory_limit.row_record(None, path) is None
+
+
+@pytest.mark.parametrize("ending", ["killed", "solved"])
+def test_a_worker_that_left_no_record_gives_an_unknown_outcome(tmp_path, repo_root, monkeypatch, ending):
+    """Killed before it wrote the record, or solved after the write failed
+    (``warmup.write_state`` ignores a failed write): the outcome is unknown."""
     _require_clarabel()
-    monkeypatch.setattr(
-        runner,
-        "_run_subprocess",
-        lambda cmd, *, stdout_path, stderr_path, **_: SimpleNamespace(returncode=-9, stderr="", timed_out=False),
-    )
+    if ending == "killed":
+        monkeypatch.setattr(
+            runner,
+            "_run_subprocess",
+            lambda cmd, *, stdout_path, stderr_path, **_: SimpleNamespace(returncode=-9, stderr="", timed_out=False),
+        )
+    else:
+        _remove_resource_module(monkeypatch)  # the in-process worker must not cap pytest
+        write_state = warmup.write_state
+
+        def write_fails_for_the_record(path, state):
+            if path is None or path.name != memory_limit.STATE_FILE:
+                write_state(path, state)
+
+        monkeypatch.setattr(warmup, "write_state", write_fails_for_the_record)
+        monkeypatch.setattr(runner, "_run_subprocess", _InProcessWorker())
 
     store = run_benchmark(_config(tmp_path, 8192), repo_root=repo_root)
 
     (row,) = _rows(store)
-    assert row["status"] == status.WORKER_ERROR
-    assert row["metadata"]["memory_limit"] == {
-        "requested_mb": 8192,
-        "applied": None,
-        "reason": "the worker ended before it recorded whether the limit was applied",
-    }
+    assert row["status"] == (status.WORKER_ERROR if ending == "killed" else status.OPTIMAL), row
+    assert row["metadata"]["memory_limit"] == {"requested_mb": 8192, "applied": None, "reason": LEFT_NO_RECORD}
 
 
 def test_rows_of_a_run_without_the_limit_have_no_record(tmp_path, repo_root, fake_worker):
@@ -287,6 +342,113 @@ def test_a_resume_keeps_rows_with_and_without_the_record(tmp_path, repo_root, mo
     assert len(fake_worker.calls) == 1
     assert _rows(store) == [row]
     assert not (Path(store.run_dir) / "results.superseded.jsonl").exists()
+
+
+# --- the run's warning -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cannot_apply", CANNOT_APPLY_CASES)
+def test_the_run_warns_once_when_its_solves_did_not_apply_the_limit(
+    tmp_path, repo_root, monkeypatch, capsys, cannot_apply
+):
+    _require_clarabel()
+    simulate, _reason = _CANNOT_APPLY[cannot_apply]
+    simulate(monkeypatch)
+    monkeypatch.setattr(runner, "_run_subprocess", _InProcessWorker())
+    config = _config(tmp_path, 8192, problems=("one_variable_lp", "one_variable_eq"))
+
+    store = run_benchmark(config, repo_root=repo_root, stream_output=True)
+
+    message = (
+        "run.worker_memory_limit_mb=8192 was not applied in 2 of 2 solves of this run; "
+        "metadata.memory_limit says why."
+    )
+    (warning,) = _run_warnings(store)
+    assert warning["message"] == message
+    assert warning["memory_limit_mb"] == 8192
+    assert warning["memory_limit_counts"] == {"solves": 2, "not_applied": 2}
+    assert _warnings(capsys.readouterr().err) == [f"[bench] warning: {message}"]
+
+
+def _worker_recording(fake_worker, applied_by_problem: dict):
+    """``fake_worker`` writing the memory limit's record as the worker would:
+    ``applied`` per problem, or no record for a problem mapped to None."""
+
+    def run(cmd, **kwargs):
+        payload = json.loads(Path(cmd[-1]).read_text())
+        applied = applied_by_problem[payload["problem"]]
+        if payload.get("memory_limit_mb") and applied is not None:
+            record = {"requested_mb": payload["memory_limit_mb"], "applied": applied}
+            if not applied:
+                record["reason"] = "refused"
+            warmup.write_state(Path(payload["artifacts_dir"]) / memory_limit.STATE_FILE, record)
+        return fake_worker(cmd, **kwargs)
+
+    return run
+
+
+def test_the_run_warning_counts_unknown_outcomes_and_not_applied_solves(
+    tmp_path, repo_root, monkeypatch, fake_worker, capsys
+):
+    """K of M: a solve that applied the cap is not counted; one whose worker
+    left no record (applied null) is."""
+    _require_clarabel()
+    monkeypatch.setattr(
+        runner, "_run_subprocess",
+        _worker_recording(fake_worker, {"one_variable_lp": True, "one_variable_eq": None}),
+    )
+    config = _config(tmp_path, 8192, problems=("one_variable_lp", "one_variable_eq"))
+
+    store = run_benchmark(config, repo_root=repo_root, stream_output=True)
+
+    (warning,) = _run_warnings(store)
+    assert warning["message"].startswith("run.worker_memory_limit_mb=8192 was not applied in 1 of 2 solves")
+    assert warning["memory_limit_counts"] == {"solves": 2, "not_applied": 1}
+    assert len(_warnings(capsys.readouterr().err)) == 1
+
+
+@pytest.mark.parametrize("limit_mb", [8192, None], ids=["applied", "unset"])
+def test_no_run_warning_when_every_solve_applied_the_limit_or_it_is_unset(
+    tmp_path, repo_root, monkeypatch, fake_worker, capsys, limit_mb
+):
+    _require_clarabel()
+    monkeypatch.setattr(
+        runner, "_run_subprocess",
+        _worker_recording(fake_worker, {"one_variable_lp": True, "one_variable_eq": True}),
+    )
+    config = _config(tmp_path, limit_mb, problems=("one_variable_lp", "one_variable_eq"))
+
+    store = run_benchmark(config, repo_root=repo_root, stream_output=True)
+
+    assert len(fake_worker.calls) == 2
+    assert _run_warnings(store) == []
+    assert _warnings(capsys.readouterr().err) == []
+
+
+def test_the_run_warning_does_not_count_rows_a_resume_kept(tmp_path, repo_root, monkeypatch, fake_worker):
+    _require_clarabel()
+    monkeypatch.setattr(
+        runner, "_run_subprocess",
+        _worker_recording(fake_worker, {"one_variable_lp": False, "one_variable_eq": False}),
+    )
+    config = _config(tmp_path, 8192, problems=("one_variable_lp", "one_variable_eq"))
+    store = run_benchmark(config, repo_root=repo_root)
+    (first,) = _run_warnings(store)
+    assert first["memory_limit_counts"] == {"solves": 2, "not_applied": 2}
+
+    # Nothing left to solve: no warning about the kept rows.
+    run_benchmark(config, run_dir=store.run_dir, repo_root=repo_root)
+    assert len(fake_worker.calls) == 2
+    assert _run_warnings(store) == [first]
+
+    # One row dropped: the resume solves that problem again and counts it alone.
+    kept, dropped = _rows(store)
+    store.results_jsonl_path.write_text(json.dumps(kept) + "\n")
+    run_benchmark(config, run_dir=store.run_dir, repo_root=repo_root)
+    assert fake_worker.problems[2:] == [dropped["problem"]]
+    _, last = _run_warnings(store)
+    assert last["message"].startswith("run.worker_memory_limit_mb=8192 was not applied in 1 of 1 solves")
+    assert last["memory_limit_counts"] == {"solves": 1, "not_applied": 1}
 
 
 # --- real workers ----------------------------------------------------------------

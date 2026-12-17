@@ -13,7 +13,9 @@ artifacts directory, and the runner puts it in the row as
 timeout, a worker that died) too: ``{"requested_mb": N, "applied": true}``, or
 ``"applied": false`` and the ``reason``. Rows of a run without the cap have no
 ``metadata.memory_limit``. The record is not part of the resume signature, so
-rows recorded before it existed resume as before.
+rows recorded before it existed resume as before. At the end of a run the
+runner warns once how many of the run's solves did not apply the cap
+(``not_applied_warning``).
 """
 
 from __future__ import annotations
@@ -56,8 +58,9 @@ def apply(limit_mb: int) -> dict[str, Any]:
 
 def row_record(limit_mb: int | None, path: Path) -> dict[str, Any] | None:
     """The row's ``metadata.memory_limit``: what the worker wrote to ``path``;
-    None when the run sets no cap. A worker that ended before writing it (or
-    wrote something else) gives ``"applied": null`` with the reason."""
+    None when the run sets no cap. No readable record there (the worker ended
+    before writing it, the write failed, or it wrote something else) gives
+    ``"applied": null`` with the reason."""
     if not limit_mb:
         return None
     state = read_state(path)
@@ -70,5 +73,18 @@ def row_record(limit_mb: int | None, path: Path) -> dict[str, Any] | None:
     return {
         "requested_mb": int(limit_mb),
         "applied": None,
-        "reason": "the worker ended before it recorded whether the limit was applied",
+        "reason": "the worker left no record of whether the limit was applied",
     }
+
+
+def not_applied_warning(limit_mb: int | None, solves: int, not_applied: int) -> str | None:
+    """The run's warning about its solves that did not apply the cap: of
+    ``solves`` rows with a ``metadata.memory_limit``, ``not_applied`` without
+    ``"applied": true`` (false or null). None when the run sets no cap or
+    every solve applied it."""
+    if not limit_mb or not not_applied:
+        return None
+    return (
+        f"run.worker_memory_limit_mb={int(limit_mb)} was not applied in {not_applied} of "
+        f"{solves} solves of this run; metadata.memory_limit says why."
+    )
