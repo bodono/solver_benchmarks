@@ -570,10 +570,11 @@ def not_warmed_warning(counts: Mapping[str, int]) -> str | None:
 
 
 def write_state(path: Path | None, state: dict[str, Any]) -> None:
-    """Write the warm-up's progress (or the solve's start, core/solve_start.py)
-    for the runner; a failure is ignored (the runner then reads no state, as
-    for a worker that died before the warm-up, or that never reached its
-    solve: its deadline counts from its launch).
+    """Write the warm-up's progress (or the solve's start, core/solve_start.py,
+    or the memory limit's outcome, core/memory_limit.py) for the runner; a
+    failure is ignored (the runner then reads no state, as for a worker that
+    died before the warm-up, or that never reached its solve: its deadline
+    counts from its launch).
 
     Atomic (a temporary file renamed over ``path``) but not synced to disk:
     only the runner, which outlives the worker, reads it, so a power loss
