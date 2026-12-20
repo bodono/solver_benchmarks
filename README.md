@@ -2314,7 +2314,8 @@ generated settings.
 Figures are drawn by `tools/make_figures.py OUT_DIR FAMILY=RUN_DIR ...`, for the families `qp`, `lp`,
 `sdp`, `lpbig` (the Mittelmann LP set), `infeas` (the infeasible Netlib LPs) and `infsdp` (SDPLIB's
 infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit). Its
-defaults reproduce the published campaigns' figures; four options change what a figure shows:
+defaults reproduce the figures of the campaigns before `scs340_2026-12`; four options change what a
+figure shows:
 
 - `--bar-order rank` orders each bar chart by verified solves, most first, then by shifted geometric
   mean (the default, `sgm`, orders by shifted geometric mean alone). A solver that solves more is then
@@ -2333,12 +2334,14 @@ defaults reproduce the published campaigns' figures; four options change what a 
 - `--lp-all` keeps, in the `lp` family, the five MIPLIB instances on the first published MIPLIB 2017
   benchmark list (v1) that the current list (v2) does not have: `n9-3`, `neos-3754224-navua`,
   `neos-5075914-elvire`, `rococoC11-011100` and `toll-like`. By default they are left out, so the family
-  is exactly the current list's instances and the published campaigns' LP figures (349 problems)
-  reproduce.
+  is exactly the current list's instances and the LP figures of the campaigns before `scs340_2026-12`
+  (349 problems) reproduce. The SCS 3.4.0 benchmarks page counts all 354.
 
 | Campaign | Content |
 |---|---|
-| [`scs33_2026-09`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs33_2026-09) | SCS 3.3.1 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and QTQP on QP, LP, the Mittelmann LP set, SDP and infeasible problems (the [SCS benchmarks page](https://www.cvxgrp.org/scs/benchmarks/)) |
+| [`scs340_2026-12`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs340_2026-12) | SCS 3.4.0 and 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and cpo3 on QP, LP, the Mittelmann LP set, SDP and infeasible problems, cpo3 on all but the SDPs (the [SCS benchmarks page](https://www.cvxgrp.org/scs/benchmarks/)) |
+| [`scs332_2026-11`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs332_2026-11) | SCS 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT and SDPA on the same families; replaced by `scs340_2026-12` |
+| [`scs33_2026-09`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs33_2026-09) | SCS 3.3.1 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and QTQP on QP, LP, the Mittelmann LP set, SDP and infeasible problems; replaced by `scs332_2026-11` |
 
 The SDPLIB rows of `scs33_2026-09` were measured on the merged form: every problem posed as one
 semidefinite block, before the loader gave the 39 block-diagonal problems (`arch*`, `control*`,
