@@ -548,7 +548,10 @@ excluded); for an infeasibility
 claim that includes the calls that produce the certificate it is checked on,
 which for HiGHS and CPLEX can be a second solve (an attempt that gives no
 certificate is not counted; both record the attempt as
-`info.certificate_seconds`, see [Supported Solvers](#supported-solvers)). `solve_time_seconds` is
+`info.certificate_seconds`, see [Supported Solvers](#supported-solvers)). For
+SDPA it is sdpa-python's own total, which leaves out the eigenvalue check of
+the finished solution its `solve` ends with (`info.solve_call_seconds` is the
+whole call). `solve_time_seconds` is
 the solve time the solver itself reports; where a solver reports its setup
 (scaling, factorization set-up) separately, that part is in
 `setup_time_seconds` and not in `solve_time_seconds`, and where it reports one

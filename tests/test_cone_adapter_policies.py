@@ -17,6 +17,7 @@ rather than adapters:
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1473,6 +1474,34 @@ def test_solver_type_error_about_a_setting_is_a_config_error(solver_name, settin
 
     with pytest.raises(SolverConfigError):
         _solve(solver_name, CONE, _feasible_cone_lp(n=5, m=10), settings, tmp_path)
+
+
+@pytest.mark.parametrize("total, expected", [
+    (2.0, 2.0),
+    # Missing, not a time, or longer than the call it is a part of: the call.
+    (None, 7.0), (float("nan"), 7.0), (-3.0, 7.0), (9.0, 7.0),
+])
+def test_sdpa_run_time_leaves_out_sdpa_pythons_error_check(monkeypatch, tmp_path, total, expected):
+    """sdpa-python stops its total when it has the solution; its solve() then
+    recomputes the errors, up to 139 s after an 11 s solve (SDPLIB equalG51)."""
+    sdpap = pytest.importorskip("sdpap")
+    from solver_benchmarks.solvers import sdpa_adapter
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(sdpa_adapter, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    real = sdpap.solve
+
+    def solve(*args):
+        x, y, sdpap_info, time_info, sdpa_info = real(*args)
+        clock.now += 7.0
+        time_info = {key: value for key, value in time_info.items() if key != "total"}
+        return x, y, sdpap_info, time_info if total is None else {**time_info, "total": total}, sdpa_info
+
+    monkeypatch.setattr(sdpap, "solve", solve)
+    result = _solve("sdpa", CONE, _feasible_cone_lp(), {}, tmp_path)
+    assert result.status == status.OPTIMAL
+    assert result.run_time_seconds == expected
+    assert result.info["solve_call_seconds"] == 7.0
 
 
 def test_sdpa_problem_without_rows_is_a_solver_error(tmp_path):
