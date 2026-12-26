@@ -2188,8 +2188,8 @@ outside the manifest (of a solver or dataset the config no longer names) are
 therefore compared like the others, and every solver is charged a failure on a
 problem it has no row for, planned or not; the report, `bench summary` and
 `bench missing` name such rows, and the report says how many of the charged
-solves nobody planned. When the solvers were not given one problem list, read
-the report's By Dataset tables.
+solves the manifest does not plan. When the solvers were not given one problem
+list, read the report's By Dataset tables.
 No-manifest analyses use the union of observed problems crossed with observed solvers. Python callers can
 pass `expected=` as a DataFrame of `dataset`, `problem`, and `solver_id` identities
 to include completely absent solvers or problems. Duplicate attempts contribute

@@ -1208,7 +1208,7 @@ def test_software_table_tells_builds_of_one_version_apart(tmp_path, repo_root):
 # --- what a comparison covers, and what it leaves out ---
 
 
-def test_report_says_when_not_attempted_solves_were_never_planned(tmp_path, repo_root):
+def test_report_says_when_not_attempted_solves_were_not_planned(tmp_path, repo_root):
     from solver_benchmarks.analysis.derive import merge_runs
 
     problems = ["one_variable_eq", "one_variable_lp"]
@@ -1219,14 +1219,39 @@ def test_report_says_when_not_attempted_solves_were_never_planned(tmp_path, repo
     headline = pd.read_csv(tmp_path / "report" / "headline_solver_metrics.csv").set_index("solver_id")
     assert "not_attempted=1" in headline.loc["a", "statuses"] and "not_attempted=2" in headline.loc["b", "statuses"]
     section = _sections(tmp_path / "report")["Headline Solver Metrics"]
-    assert "3 of the `not_attempted` solves, of 2 solvers, were never planned" in section
+    assert "3 of the `not_attempted` solves, of 2 solvers, are not in the manifest's plan" in section
     assert "By Dataset" in section
     # A planned solve that was lost is not one of them.
     write_run_report(first, output_dir=tmp_path / "plain", repo_root=repo_root)
     (first / "results.jsonl").write_text((first / "results.jsonl").read_text().splitlines()[0] + "\n")
     write_run_report(first, output_dir=tmp_path / "lost", repo_root=repo_root)
     for name in ("plain", "lost"):
-        assert "were never planned" not in (tmp_path / name / "index.md").read_text()
+        assert "not in the manifest's plan" not in (tmp_path / name / "index.md").read_text()
+
+
+def test_report_does_not_call_a_lost_solve_of_an_unknown_problem_list_unplanned(tmp_path):
+    # Both solvers were given netlib, whose files are not where the report is
+    # made: whether a problem the second solver lacks was planned is unknown.
+    solvers = [{"id": s, "solver": "scs", "settings": {}} for s in ("a", "b")]
+    synthetic = {"id": "d", "name": "synthetic_qp", "include": ["one_variable_eq"]}
+    netlib = {"id": "netlib", "name": "netlib", "data_root": str(tmp_path / "elsewhere")}
+    run = tmp_path / "run"
+    run.mkdir()
+    rows = [_row("one_variable_eq", "a"), _row("one_variable_eq", "b"), {**_row("adlittle", "a"), "dataset": "netlib"}]
+    (run / "results.jsonl").write_text("".join(json.dumps(with_passing_kkt(row)) + "\n" for row in rows))
+    for third in (False, True):
+        config = {"timeout_seconds": 60, "datasets": [synthetic, netlib], "solvers": solvers}
+        if third:
+            # A solver the config does not name is still outside the plan.
+            with (run / "results.jsonl").open("a") as handle:
+                handle.write(json.dumps(with_passing_kkt(_row("one_variable_eq", "c"))) + "\n")
+        (run / "manifest.json").write_text(json.dumps({"run_id": "run", "config": config}))
+        write_run_report(run, output_dir=tmp_path / f"report{third}", repo_root=tmp_path)
+        sections = _sections(tmp_path / f"report{third}")
+        assert "Expected problems are unknown for `netlib`" in sections["Run Completion"]
+        said = "1 of the `not_attempted` solves, of 1 solver, is not in the manifest's plan"
+        assert (said in sections["Headline Solver Metrics"]) == third
+        assert ("not in the manifest's plan" in sections["Headline Solver Metrics"]) == third
 
 
 def test_completion_table_shows_the_incomplete_pairs_first(tmp_path, repo_root):

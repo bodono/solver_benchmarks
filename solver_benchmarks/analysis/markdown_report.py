@@ -227,7 +227,7 @@ def write_run_report(
         geomean_options=geomean_options,
         artifact_labels=artifact_labels,
         left_out=comparable_solves(solves, metric, expected=expected)[2],
-        unplanned=_unplanned_solves(solves, expected),
+        unplanned=_unplanned_solves(solves, expected, tables["completion.csv"]),
     )
     # Write the rendered markdown once as both index.md (default
     # GitHub directory landing page) and README.md (rendered on web
@@ -346,7 +346,7 @@ def _render_markdown_report(
 
     ``left_out`` says what the comparisons on ``metric`` leave out (see
     ``comparable_solves``) and ``unplanned`` holds the pairs they charge
-    although nobody planned them (see :func:`_unplanned_solves`).
+    although the manifest does not plan them (see :func:`_unplanned_solves`).
 
     Each helper returns a list[str] of markdown lines for that section
     so the orchestration here stays linear and readable. Helpers accept
@@ -520,8 +520,9 @@ def _render_scope_block(
         solver_count = unplanned["solver_id"].nunique()
         intro += (
             f" {len(unplanned)} of the `not_attempted` solves, of {solver_count} "
-            f"solver{'' if solver_count == 1 else 's'}, were never planned: the solvers do not share one "
-            "problem list, and each of these solves counts as a failure."
+            f"solver{'' if solver_count == 1 else 's'}, {'is' if len(unplanned) == 1 else 'are'} not in the "
+            "manifest's plan: the solvers do not share one problem list, and each of these solves counts as "
+            "a failure."
         )
         if len(manifest_dataset_entries(config)) > 1:
             intro += " The tables under By Dataset compare the solvers of each dataset only."
@@ -565,18 +566,25 @@ def _sentences(notes: list[str] | None) -> str:
     return "".join(f" {note}." for note in notes or [])
 
 
-def _unplanned_solves(solves: pd.DataFrame, expected: pd.DataFrame | None) -> pd.DataFrame:
-    """The ``not_attempted`` pairs of the comparison that no run planned.
+def _unplanned_solves(
+    solves: pd.DataFrame, expected: pd.DataFrame | None, completion: pd.DataFrame
+) -> pd.DataFrame:
+    """The ``not_attempted`` pairs of the comparison that the manifest does not plan.
 
     Every solver is compared on every problem (``complete_results``), so a
     merge of runs that covered different problems charges solves nobody
-    planned. Empty when the plan is unknown (``expected`` None).
+    planned. Empty when the plan is unknown (``expected`` None); a solver's
+    pairs on a dataset it was planned on, but whose expected problems are
+    unknown (see ``completion_summary``), are left out.
     """
     if expected is None or expected.empty:
         return pd.DataFrame(columns=["solver_id"])
     compared = complete_results(solves, expected=expected)
     keys = [key for key in ("dataset", "problem", "solver_id") if key in compared and key in expected]
     absent = compared.loc[compared["status"] == NOT_ATTEMPTED, keys]
+    if "dataset" in keys and not completion.empty:
+        unknown = pd.MultiIndex.from_frame(completion.loc[completion["expected"].isna(), ["dataset", "solver_id"]])
+        absent = absent[~pd.MultiIndex.from_frame(absent[["dataset", "solver_id"]]).isin(unknown)]
     planned = absent.merge(expected[keys].drop_duplicates(), how="left", on=keys, indicator="planned")
     return planned.loc[planned["planned"] == "left_only", keys].reset_index(drop=True)
 
