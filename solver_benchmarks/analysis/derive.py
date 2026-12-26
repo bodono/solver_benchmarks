@@ -42,6 +42,7 @@ from solver_benchmarks.analysis.verify import (  # noqa: F401
     classify,
     residual_summary,
     row_info_from_record,
+    unmatched_overrides,
     worst_relative_residual,
 )
 from solver_benchmarks.core.config import manifest_dataset_entries
@@ -414,7 +415,8 @@ def kkt_verify(
     Every checked row gets ``metadata.kkt_verify``: its ``verdict``, the
     ``rule``, tolerance and policy (``slack``, ``promote``,
     ``missing_is_failure``), the fields checked and the worst one, the reason,
-    and the ``original_status`` it was reported with (kept from an earlier
+    whether a recorded certificate was accepted (``certificate``), and the
+    ``original_status`` it was reported with (kept from an earlier
     verification, so verifying a verified run starts again from the reported
     status and, under the same policy, writes the same rows; a copy of a copy
     written before this version records the status of the step before, which
@@ -445,6 +447,7 @@ def kkt_verify(
     manifest = _read_manifest(src)
     resolver = ToleranceResolver(manifest, policy)
     records, skipped = _read_jsonl(src / "results.jsonl")
+    unmatched = unmatched_overrides(policy, {row.get("solver_id") for row in records}) if records else None
     tallies: dict[str, dict[str, int]] = {
         key: {}
         for key in ("kept", "demoted", "promoted", "over_time_limit", "missing_residuals",
@@ -519,6 +522,8 @@ def kkt_verify(
             reason=verdict.reason,
             original_status=reported,
         )
+        if verdict.certificate is not None:
+            annotation["certificate"] = verdict.certificate
         if verdict.objective_from:
             annotation["objective_from"] = verdict.objective_from
         if not isinstance(metadata, dict):
@@ -552,6 +557,8 @@ def kkt_verify(
         },
         "skipped_lines": skipped,
     }
+    if unmatched:
+        summary["warnings"] = [unmatched]
     if prior:
         summary["source_derived"] = prior
         for key in ("selections", "source_manifests"):

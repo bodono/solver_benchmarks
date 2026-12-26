@@ -11,6 +11,7 @@ import pandas as pd
 from solver_benchmarks.analysis.verify import (
     VerifyInputError,
     VerifyPolicy,
+    unmatched_overrides,
     unverified_frame,
     verify_frame,
 )
@@ -49,6 +50,7 @@ def load_results(
     """
     run_dir = Path(run_dir)
     df = _read_rows(run_dir)
+    solver_ids = df["solver_id"].dropna().unique() if "solver_id" in df else []
     if select is not None and not df.empty:
         df = select(df)
     if verify is False:
@@ -56,7 +58,14 @@ def load_results(
     policy = VerifyPolicy() if verify is True else verify
     if not isinstance(policy, VerifyPolicy):
         raise TypeError(f"verify must be True, False or a VerifyPolicy (got {verify!r})")
-    return verify_frame(df, _read_manifest(run_dir), policy)
+    out = verify_frame(df, _read_manifest(run_dir), policy)
+    if len(solver_ids) and out.attrs["verification"]["mode"] == "computed":
+        # Against every row read, not only the selected ones: an override for
+        # a solver left out is not a mistake.
+        warning = unmatched_overrides(policy, solver_ids)
+        if warning:
+            out.attrs["verification"]["warnings"].append(warning)
+    return out
 
 
 def _read_rows(run_dir: Path) -> pd.DataFrame:

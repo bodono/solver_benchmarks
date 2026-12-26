@@ -1085,3 +1085,24 @@ def test_report_plots_use_the_expected_problems_and_the_report_resolution(tmp_pa
     assert kkt.loc["a", "primal_res_rel_max"] == 5e-4
     # the boxplot draws the attempt the tables describe (fewest iterations)
     assert sorted(boxes[0]["a"].tolist()) == sorted(np.log10([5e-4, 1e-9]).tolist())
+
+
+# --- the diagnostic tables read a row as verification does ---
+
+
+def test_threshold_buckets_count_what_verification_at_the_threshold_keeps():
+    from solver_benchmarks.analysis.verify import VerifyPolicy, verify_frame
+
+    good = {"kkt.primal_res_rel": 1e-9, "kkt.dual_res_rel": 1e-9, "kkt.duality_gap_rel": 1e-9}
+    frame = pd.DataFrame([
+        _row("ok", "a", **good),
+        # Recorded before the relative cone distances: verification uses the absolute one.
+        _row("old_cone", "a", **good, **{"kkt.form": "cone", "kkt.primal_cone_res": 3e-3, "kkt.dual_cone_res": 0.0}),
+        _row("hole", "a", **{**good, "kkt.primal_res_rel": None}),
+    ])
+    table = claimed_optimal_kkt_thresholds(frame).set_index("solver_id").loc["a"]
+    assert (table["claimed_optimal"], table["with_residuals"], table["missing_residuals"]) == (3, 2, 1)
+    assert table["worst_max"] == 3e-3
+    for threshold in (1e-8, 1e-6, 1e-4, 1e-2):
+        verified = verify_frame(frame, {}, VerifyPolicy(rule="fixed", tol=threshold))
+        assert table[f"count_le_{threshold:.0e}"] == (verified["status"] == "optimal").sum(), threshold

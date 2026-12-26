@@ -20,6 +20,7 @@ from solver_benchmarks.analysis.profiles import (
     deduplicate_for_pivot,
     profile_floor,
 )
+from solver_benchmarks.analysis.verify import KKT_FIELDS, worst_solution_residuals
 from solver_benchmarks.core import status
 from solver_benchmarks.core.config import manifest_dataset_entries, slugify
 from solver_benchmarks.datasets import get_dataset
@@ -197,27 +198,20 @@ def claimed_optimal_kkt_thresholds(
     results: pd.DataFrame,
     *,
     success_statuses: set[str] | None = None,
-    residual_fields: tuple[str, ...] = (
-        "kkt.primal_res_rel",
-        "kkt.dual_res_rel",
-        "kkt.duality_gap_rel",
-        "kkt.dual_bound_res_rel",
-        "kkt.primal_cone_res_rel",
-        "kkt.dual_cone_res_rel",
-    ),
     thresholds: tuple[float, ...] = (1.0e-10, 1.0e-8, 1.0e-6, 1.0e-4, 1.0e-2),
     metric: str = "run_time_seconds",
 ) -> pd.DataFrame:
     """Bucket claimed-optimal solves by their worst relative KKT residual.
 
-    For each solver, computes the per-row maximum of the listed relative
-    residual columns on rows whose status indicates a solution is present
-    (one row per solve, a duplicated solve resolved by ``metric``), then counts how many of those fall at or below
-    each threshold. The default fields are the ones verification checks,
-    so the buckets show what a verification at each threshold would keep. A
-    claim is what the solver reported: in a KKT-verified frame the rows are
-    selected by ``status_reported``, so claims verification demoted are
-    counted too. The
+    For each solver, takes the worst residual of the rows whose status
+    indicates a solution is present (one row per solve, a duplicated solve
+    resolved by ``metric``), then counts how many of those fall at or below
+    each threshold. The residuals are read as verification reads them
+    (``verify.worst_solution_residuals``), so the buckets show what a
+    verification at each threshold would keep; a claim it would find
+    incomplete is counted under ``missing_residuals`` only. A claim is what
+    the solver reported: in a KKT-verified frame the rows are selected by
+    ``status_reported``, so claims verification demoted are counted too. The
     ``count_above_max`` column flags claims of optimality whose worst
     relative residual exceeds the loosest threshold — a quick way to spot
     solvers labelling dubious solutions as ``optimal``.
@@ -237,15 +231,13 @@ def claimed_optimal_kkt_thresholds(
     ]
     if results.empty:
         return pd.DataFrame(columns=columns)
-    available_fields = [field for field in residual_fields if field in results]
-    if not available_fields:
+    if not any(f"kkt.{field}" in results for field in KKT_FIELDS):
         return pd.DataFrame(columns=columns)
     results = one_row_per_solve(results, success_statuses=success_statuses, metric=metric)
     claimed = results[_claimed_statuses(results).isin(success_statuses)].copy()
     if claimed.empty:
         return pd.DataFrame(columns=columns)
-    numeric = claimed[available_fields].apply(pd.to_numeric, errors="coerce")
-    claimed["__worst_kkt__"] = numeric.max(axis=1, skipna=True)
+    claimed["__worst_kkt__"] = worst_solution_residuals(claimed)
 
     rows = []
     for solver_id, group in claimed.groupby("solver_id", observed=True):
@@ -461,9 +453,9 @@ def kkt_certificate_summary(
     harness could not check, such as one on a complex PSD cone). Claims from
     adapters that record no certificate are in ``infeasible_count`` only.
     Claims are the statuses the solvers reported (``status_reported`` in a
-    KKT-verified frame), and there validity is the verification's verdict at
-    each row's own certificate tolerance; elsewhere it is the check recorded
-    at solve time (``kkt.valid``).
+    KKT-verified frame), and there validity is what the verification decided
+    (``verify.certificate``); elsewhere it is the check recorded at solve time
+    (``kkt.valid``).
     """
     if infeasible_statuses is None:
         infeasible_statuses = {
@@ -525,21 +517,28 @@ def _claimed_statuses(results: pd.DataFrame) -> pd.Series:
 
 
 def _verified_certificate_validity(group: pd.DataFrame, recorded: pd.Series) -> pd.Series:
-    """Whether each certificate claim passed verification: True when kept or
-    promoted, False when demoted or when its residual exceeds the row's
-    tolerance, None when it could not be fully checked (or none was
-    recorded); rows the verification did not judge keep ``recorded``
-    (``kkt.valid``)."""
+    """Whether each certificate claim passed verification, as it recorded in
+    ``verify.certificate``: None when the certificate could not be fully
+    checked (or none was recorded). Copies written before that was recorded
+    are read from the verdict: True when kept or promoted, False when demoted
+    or when the residual exceeds the row's tolerance. Rows the verification
+    did not judge keep ``recorded`` (``kkt.valid``)."""
     accurate = status.CERTIFICATE_SUCCESS[status.EXPECT_INFEASIBLE]
     worst, cert_tol = (
         pd.to_numeric(group[name], errors="coerce") if name in group else pd.Series(np.nan, index=group.index)
         for name in ("verify.worst", "verify.tol")
     )
+    decided = (
+        group["verify.certificate"] if "verify.certificate" in group
+        else pd.Series(None, index=group.index, dtype=object)
+    )
     out: list[bool | None] = []
-    for row_verdict, row_status, row_worst, row_tol, fallback in zip(
-        group["verify.verdict"], group["status"], worst, cert_tol, recorded, strict=True
+    for row_decided, row_verdict, row_status, row_worst, row_tol, fallback in zip(
+        decided, group["verify.verdict"], group["status"], worst, cert_tol, recorded, strict=True
     ):
-        if row_verdict == "promoted":
+        if pd.notna(row_decided):
+            out.append(bool(row_decided))
+        elif row_verdict == "promoted":
             out.append(True)
         elif row_verdict == "demoted":
             out.append(False)

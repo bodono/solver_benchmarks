@@ -1893,7 +1893,8 @@ tolerance is otherwise unknown).
 | `sdpa` | `epsilonStar`, `epsilonDash` (`eps_abs` / `eps_rel`; the adapter's `optimality_tolerance` is a status rule the verification supersedes) | `1e-7` | checked on sdpa-python 0.2.3 | none |
 
 The requested tolerance of a row comes from, first match wins:
-`--requested-tol SOLVER_ID=TOL` (Python: `VerifyPolicy(requested_tol=...)`);
+`--requested-tol SOLVER_ID=TOL` (Python: `VerifyPolicy(requested_tol=...)`; an
+id no row of the run has gets a warning);
 the row's `metadata.requested_tolerance`, which the worker records with every
 solve; the settings the run's manifest gives the solver id (in a merge, the
 manifest of the input whose `run_id` the row carries, else every input's,
@@ -1909,7 +1910,9 @@ solver reported. `verify.verdict` is one of `kept`, `demoted`, `promoted`,
 `over_time_limit`, `missing_residuals`, `unverified_cones`,
 `unverified_certificate` and `not_checked`; `verify.rule`, `verify.tol`,
 `verify.requested_tol`, `verify.requested_tol_source`, `verify.worst`,
-`verify.worst_field`, `verify.reason` and `verify.objective_from` say why.
+`verify.worst_field`, `verify.reason` and `verify.objective_from` say why, and
+`verify.certificate` whether a recorded infeasibility certificate was accepted
+(empty where there was none to judge or it could not be fully checked).
 Scoring a certificate follows its verdict (made at the row's tolerance), not
 the solve-time `kkt.valid`.
 

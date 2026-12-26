@@ -833,6 +833,8 @@ def kkt_verify_cmd(
             + ", ".join(f"{solver_id}={count}" for solver_id, count in sorted(summary["missing_residuals"].items())),
             err=True,
         )
+    for warning in summary.get("warnings") or []:
+        click.echo(f"warning: {warning}", err=True)
     if summary.get("skipped_lines"):
         click.echo(f"warning: skipped {summary['skipped_lines']} unparseable result lines", err=True)
     click.echo(str(out))
