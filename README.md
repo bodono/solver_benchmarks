@@ -184,16 +184,22 @@ are prepared explicitly. The convention is:
   them are on disk and others are not, the run stops naming the missing ones
   instead of solving only the rest. For a dataset that cannot download its data
   (`cutest_qp`), the problems present are solved and the missing ones get a
-  warning naming the dataset's prepare command. Subset problems that
+  warning naming the dataset's prepare command. A problem whose file is on disk
+  but which the dataset does not list (CBLIB leaves out mixed-integer and
+  semidefinite instances and files it cannot read) is reported as that, with
+  the file's path: an error for a name in `include`, a warning for one in
+  `subset` (the run solves the others). Subset problems that
   `include` / `exclude` leave out are neither checked nor prepared. A name the
   dataset cannot have (a bundled dataset lists all it has, and a dataset with a
   name subset lists only those) fails the run with a suggestion, and says how
   to add it to the subset when it is outside it.
 - `bench run CONFIG --prepare-data` or `run.auto_prepare_data: true` prepares
   data implied by the config before solving. If `include` is set, those problem
-  names are prepared. If `dataset_options.subset: all` is set, the dataset's
-  full remote index is prepared. If the subset names problems, those are
-  prepared: a single name (a number such as `subset: 8790` included), a list
+  names are prepared; when a run-level `include` applies to several datasets,
+  each name that none of them has yet is asked of them in turn until one
+  provides it. If `dataset_options.subset: all` is set, the dataset's full
+  remote index is prepared. If the subset names problems, those are prepared: a
+  single name (a number such as `subset: 8790` included), a list
   or a comma-separated string, for the datasets whose `subset` takes problem
   names (`qplib`, where a category such as `ccb`
   also works, `mpc_qpbenchmark`, `cutest_qp`, `cblib`, `mittelmann_sdp`,
@@ -254,8 +260,10 @@ the official Challenge index and therefore depends on that external host.
 
 Mittelmann preparation accepts both bzip2-compressed MPS and NETLIB EMPS
 files. EMPS files are decoded in Python, with checksum validation, and the
-resulting MPS is checked with HiGHS before it is cached. Running preparation
-again also repairs EMPS files saved with an `.mps` suffix by older versions.
+resulting MPS is checked with HiGHS before it is cached. An EMPS file that an
+older version saved with an `.mps` suffix, on which every solve fails, is
+repaired by `bench data prepare mittelmann --problem NAME`; `--prepare-data`
+does not do it, as it leaves problems that are already there alone.
 Already cached standard MPS files are reused without a full validation parse.
 An empty remote index is an error for `mittelmann --all`; the default
 preparation command intentionally downloads only `qap15`.
@@ -996,7 +1004,8 @@ Behavior:
   `subset`, whole. An option that no listed dataset reads is an error.
 - Run-level `include` is used as a fallback only for datasets whose own
   `include` is unset, so per-dataset selections do not bleed across datasets.
-  Each of its names must match a problem in at least one of those datasets;
+  Each of its names must match a problem in at least one of those datasets (a
+  dataset without local data that none of them needs gets a warning);
   an entry's own `include` names must match in that dataset.
 - Run-level `exclude` is unioned with each entry's `exclude`.
 - Resume keys are `(dataset, problem, solver_id)` where `dataset` is the

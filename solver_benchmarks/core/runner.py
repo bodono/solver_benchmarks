@@ -40,6 +40,9 @@ from solver_benchmarks.core.config import (
 from solver_benchmarks.core.data_prepare import (
     data_prepare_command,
     data_prepare_selection,
+    subset_selection,
+    unlisted_files,
+    unlisted_files_message,
 )
 from solver_benchmarks.core.environment import THREAD_LIMIT_ENV_VARS, runtime_metadata
 from solver_benchmarks.core.problem import ProblemSpec
@@ -306,6 +309,19 @@ def _run_benchmark(
                 problem_names, all_problems = data_prepare_selection(
                     config, dataset_config
                 )
+                if _shares_run_include(config, dataset_config):
+                    problem_names = _shared_names_missing(config, listings, dataset_config)
+                    if not problem_names:
+                        message = (
+                            f"Dataset {dataset_config.id!r} has no local data; no problem in "
+                            "run.include is missing because of it."
+                        )
+                        store.append_event("warning", message, dataset=dataset_config.id)
+                        continue
+                files = unlisted_files(dataset, problem_names or (), listed)
+                if files and len(files) == len(problem_names or ()):
+                    raise RuntimeError(unlisted_files_message(f"Dataset {dataset_config.id!r}", files))
+                problem_names = problem_names and [n for n in problem_names if n not in files]
                 message = _missing_data_run_message(
                     dataset_config,
                     data_status.message,
@@ -317,6 +333,8 @@ def _run_benchmark(
                     ),
                     prepare_data_command=prepare_data_command,
                 )
+                if files:
+                    message += "\n" + unlisted_files_message(f"Dataset {dataset_config.id!r}", files)
                 raise RuntimeError(message)
             store.append_event(
                 "warning", message, dataset=dataset_config.id
@@ -538,10 +556,68 @@ def _list_datasets(
     for dataset_config in config.datasets:
         dataset_cls = get_dataset(dataset_config.name)
         dataset = dataset_cls(repo_root=repo_root, **dataset_config.dataset_options)
-        if config.auto_prepare_data and hasattr(dataset, "prepare_data"):
+        if (
+            config.auto_prepare_data
+            and hasattr(dataset, "prepare_data")
+            and not _shares_run_include(config, dataset_config)
+        ):
             _prepare_data(dataset, config, dataset_config)
         listings.append((dataset_config, dataset, list(dataset.list_problems())))
+    if config.auto_prepare_data:
+        _prepare_shared_include(config, listings)
     return listings
+
+
+def _shares_run_include(config: RunConfig, dataset_config: DatasetConfig) -> bool:
+    """Whether the run-level ``include`` applies to this dataset and another.
+
+    Each of its names then has to be in one of them, not in each."""
+    takers = [entry for entry in config.datasets if config.include and not entry.include]
+    return dataset_config in takers and len(takers) > 1
+
+
+def _shared_names_missing(
+    config: RunConfig,
+    listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]],
+    dataset_config: DatasetConfig,
+) -> list[str]:
+    """The shared run-level ``include`` names that no dataset lists yet and this one may have."""
+    sharing = [entry for entry in listings if _shares_run_include(config, entry[0])]
+    listed_anywhere = {problem.name for _, _, listed in sharing for problem in listed}
+    ((_, dataset, listed),) = [entry for entry in sharing if entry[0] is dataset_config]
+    _, exclude = config.effective_filters(dataset_config)
+    return [
+        name
+        for name in config.include
+        if name not in listed_anywhere
+        and name not in exclude
+        and _may_have_problem(dataset, listed, name)
+    ]
+
+
+def _prepare_shared_include(
+    config: RunConfig, listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]]
+) -> None:
+    """Prepare the names of a run-level ``include`` that several datasets share.
+
+    A dataset that downloads its problems cannot tell which names are its
+    own, so each name is asked of the datasets that may have it in turn, until
+    one lists it (``listings`` is updated). A failure is an error only for a
+    name none of them provides."""
+    failures: dict[str, list[str]] = {}
+    for position, (dataset_config, dataset, _) in enumerate(listings):
+        if not _shares_run_include(config, dataset_config) or not hasattr(dataset, "prepare_data"):
+            continue
+        for name in _shared_names_missing(config, listings, dataset_config):
+            try:
+                _call_prepare_data(dataset, dataset_config, [name])
+            except RuntimeError as exc:
+                failures.setdefault(name, []).append(str(exc))
+        listings[position] = (dataset_config, dataset, list(dataset.list_problems()))
+    listed = {problem.name for _, _, problems in listings for problem in problems}
+    errors = [error for name, found in failures.items() if name not in listed for error in found]
+    if errors:
+        raise RuntimeError("\n".join(errors))
 
 
 def _may_have_problem(dataset: Any, listed: list[ProblemSpec], name: str) -> bool:
@@ -629,6 +705,26 @@ def _check_filter_names(
             )
         if unmatched_subset and listed:
             add_missing(dataset_config, dataset, unmatched_subset, set())
+        # Names of the subset that are neither listed nor missing: the
+        # dataset leaves their files out.
+        left_out = unlisted_files(
+            dataset,
+            [
+                name
+                for name in subset_selection(dataset_config)[0] or ()
+                if name not in (requested or ())
+                and (not include or name in include)
+                and name not in exclude
+            ],
+            listed,
+        )
+        if left_out and listed:
+            warnings.append(
+                (
+                    unlisted_files_message(f"Dataset {dataset_config.id!r}", left_out),
+                    {"dataset": dataset_config.id, "problems": list(left_out)},
+                )
+            )
         if dataset_config.include:
             unmatched = [name for name in dataset_config.include if name not in known]
             typos = [name for name in unmatched if not _may_have_problem(dataset, listed, name)]
@@ -703,8 +799,20 @@ def _check_filter_names(
                     )
                 )
     errors = []
+    listed_by_id = {str(dataset_config.id): listed for dataset_config, _, listed in listings}
     for dataset_config, dataset, names, suggested in missing.values():
-        if getattr(dataset, "automatic_download", False):
+        downloads = getattr(dataset, "automatic_download", False)
+        files = unlisted_files(dataset, names, listed_by_id[str(dataset_config.id)])
+        if files:
+            message = unlisted_files_message(f"Dataset {dataset_config.id!r}", files)
+            if downloads:
+                errors.append(message)
+            else:
+                warnings.append((message, {"dataset": dataset_config.id, "problems": list(files)}))
+            names = [name for name in names if name not in files]
+            if not names:
+                continue
+        if downloads:
             errors.append(
                 _missing_problems_message(
                     dataset_config,
@@ -1012,6 +1120,16 @@ def _prepare_data(dataset: Any, config: RunConfig, dataset_config: DatasetConfig
         problem_names = [name for name in problem_names if name not in listed and name not in exclude]
         if not problem_names:
             return
+    _call_prepare_data(dataset, dataset_config, problem_names, all_problems=all_problems)
+
+
+def _call_prepare_data(
+    dataset: Any,
+    dataset_config: DatasetConfig,
+    problem_names: list[str] | None,
+    *,
+    all_problems: bool = False,
+) -> None:
     try:
         dataset.prepare_data(problem_names=problem_names, all_problems=all_problems)
     except Exception as exc:

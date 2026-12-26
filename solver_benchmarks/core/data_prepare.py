@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import shlex
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from solver_benchmarks.core.config import DatasetConfig, RunConfig
+from solver_benchmarks.core.problem import ProblemSpec
 
 
 def data_prepare_selection(
@@ -17,7 +19,11 @@ def data_prepare_selection(
     include, _ = config.effective_filters(dataset_config)
     if include:
         return list(include), False
+    return subset_selection(dataset_config)
 
+
+def subset_selection(dataset_config: DatasetConfig) -> tuple[list[str] | None, bool]:
+    """``(problem_names, all_problems)`` as the dataset's ``subset`` option gives them."""
     subset = dataset_config.dataset_options.get("subset")
     if isinstance(subset, str):
         normalized = subset.strip()
@@ -41,6 +47,43 @@ def _subset_lists_problems(dataset_name: str) -> bool:
     if dataset_name not in DATASETS:
         return False
     return bool(getattr(get_dataset(dataset_name), "subset_lists_problems", False))
+
+
+def unlisted_files(
+    dataset: Any, names: Iterable[str], listed: list[ProblemSpec]
+) -> dict[str, Path]:
+    """The file of each of ``names`` that the data directory holds although
+    ``listed``, the dataset's problems, has no such problem.
+
+    Preparing the data again does not change that. A dataset leaves out a file
+    it cannot read, one whose problem it does not take (CBLIB's mixed-integer
+    and semidefinite instances) and one that its options exclude.
+    """
+    # libsvm_qp's subset names a data set, a1a, whose problem is svm_dual_a1a.
+    subset_name = getattr(dataset, "subset_name", str)
+    present = {name for problem in listed for name in (problem.name, subset_name(problem.name))}
+    names = [name for name in names if name not in present]
+    folder = getattr(dataset, "data_dir", None)
+    if not names or folder is None or not Path(folder).is_dir():
+        return {}
+    used = {problem.path for problem in listed}
+    files = [path for path in sorted(Path(folder).iterdir()) if path not in used and path.is_file()]
+    found = {}
+    for name in names:
+        path = next((path for path in files if path.name.startswith(f"{name}.")), None)
+        if path is not None:
+            found[name] = path
+    return found
+
+
+def unlisted_files_message(dataset_name: str, files: dict[str, Path]) -> str:
+    several = len(files) > 1
+    return (
+        f"{dataset_name} does not list {', '.join(repr(name) for name in files)}, although "
+        f"{', '.join(str(path) for path in files.values())} {'are' if several else 'is'} there: "
+        "the dataset does not take that kind of problem, its options leave it out, or the file "
+        "is damaged. Preparing it again changes nothing; delete a damaged file first."
+    )
 
 
 def data_prepare_command(
