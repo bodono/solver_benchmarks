@@ -1532,8 +1532,8 @@ Run and analysis commands:
 
 Every command that reads a run refuses a directory with none of
 `results.jsonl`, `results.parquet` and `manifest.json`. A run left with only its
-`results.parquet` can still be analysed, but `bench merge` and `bench kkt-verify`
-refuse it: they copy `results.jsonl`. `bench merge` also warns when its inputs
+`results.parquet` can still be analysed, but `bench merge`, `bench kkt-verify`
+and `bench run --run-dir` refuse it: they need its `results.jsonl`. `bench merge` also warns when its inputs
 gave one solver id different settings or time limits, whose rows it pools.
 
 Common metrics for `profile` and `geomean` are `run_time_seconds`,

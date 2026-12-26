@@ -303,6 +303,13 @@ class ResultStore:
                     suffix += 1
         else:
             root = Path(run_dir).resolve()
+            if (root / "results.parquet").exists() and not (root / "results.jsonl").exists():
+                # A run starts by deleting results.parquet: here the only copy
+                # of the results.
+                raise RuntimeError(
+                    f"Run directory {root} has results.parquet but no results.jsonl, which a run "
+                    "continues from: it would replace those results. Use a new --run-dir."
+                )
             # A run directory keeps the run id it was created with, also after
             # it is renamed or copied: the rows a resume writes must carry the
             # run id of the rows they replace (see ReplacedRows.reader_key).

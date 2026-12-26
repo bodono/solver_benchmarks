@@ -832,6 +832,7 @@ def test_run_benchmark_unlinks_stale_parquet_at_start_and_writes_at_end(
 
     run_dir = tmp_path / "runs" / "fixed_run_id"
     run_dir.mkdir(parents=True)
+    (run_dir / "results.jsonl").touch()  # without it the parquet is the only copy, and the run is refused
     stale_parquet = run_dir / "results.parquet"
     stale_parquet.write_bytes(b"definitely-not-a-parquet-file")
     stale_mtime_ns = stale_parquet.stat().st_mtime_ns
