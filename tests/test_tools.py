@@ -2084,6 +2084,8 @@ def test_make_figures_use_run_falls_back_to_the_tightest_run_there_is(make_figur
 ])
 def test_make_figures_refuses_a_use_run_solver_nobody_knows(make_figures, tmp_path, monkeypatch, use_run, message):
     runs = _two_family_runs(tmp_path)
+    for plot in ("plot_profile", "plot_pair", "plot_geomean"):
+        monkeypatch.setattr(make_figures, plot, lambda *args, **kwargs: None)
     monkeypatch.setattr(sys, "argv", ["make_figures.py", str(tmp_path / "figs"), *runs, "--no-size-lookup",
                                       "--use-run", use_run])
     with pytest.raises(SystemExit, match=f"^{message}$"):

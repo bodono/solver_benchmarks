@@ -86,8 +86,10 @@ jobs:
         run: python -m mypy solver_benchmarks
 
   tests:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    # The Linux cells keep the names ("Python 3.12") that branch protection
+    # rules may require.
+    name: Python ${{ matrix.python-version }}${{ matrix.suffix }}
+    runs-on: ${{ matrix.os }}
     env:
       # Every open-source extra is installed here, so a solver that is not
       # available is a packaging or import regression: fail its integration
@@ -96,11 +98,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version:
           - "3.11"
           - "3.12"
           - "3.13"
           - "3.14"
+        # One cell on macOS, whose solver wheels, BLAS (Accelerate) and
+        # process handling differ from Linux's.
+        include:
+          - os: macos-latest
+            python-version: "3.13"
+            suffix: " - macOS"
 
     steps:
       - name: Check out repository
