@@ -926,14 +926,16 @@ Every adapter refuses a setting it does not know, or a value it or its solver
 rejects, with a `SolverConfigError` (a `ValueError`) naming it, so a misspelled
 option cannot silently leave a solver on its defaults and a bad value is not
 scored as a solver failure. A rejected setting stops that solver id at the
-first solve that hits it: its remaining solves are not run and none of its
-solves is recorded (a `[bench] error:` line and an `error` event in
-`events.jsonl` say so), while the other solvers' solves run to completion.
+first solve that hits it: its remaining solves are not run, and neither that
+solve nor those running beside it are recorded (a `[bench] error:` line and an
+`error` event in `events.jsonl` say so), while the other solvers' solves run to
+completion.
 The run then exits with an error naming every rejected solver and writes no
 `results.parquet`; the error names the run directory to resume with
-`--run-dir`. `bench missing` lists the rejected solver's solves (rows it
-already had from other settings or an earlier release stay until a corrected
-config replaces them), a re-run with the same settings fails the same way
+`--run-dir`. `bench missing` lists the solves the rejected solver has no row for
+(rows already there, from earlier in the run when only some problems hit the
+setting or from an earlier run, stay until a corrected config replaces them), a
+re-run with the same settings fails the same way
 after one solve per rejected solver in a serial run (a few, up to about
 `run.parallelism`, in a parallel run), and a corrected config runs them. PIQP and PDLP report a rejected value as a status
 (`PIQP_INVALID_SETTINGS`, `TERMINATION_REASON_INVALID_PARAMETER`), which the
