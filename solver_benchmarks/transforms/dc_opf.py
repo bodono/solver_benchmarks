@@ -81,6 +81,11 @@ def dc_opf_lp(case: dict) -> tuple[dict, dict]:
     a = sp.vstack([balance, reference, line_bounds, angle_bounds, gen_bounds], format="csc")
     l = np.concatenate([demand, reference_angles, shift[limited] - limits, angle_lower, gen_min])
     u = np.concatenate([demand, reference_angles, shift[limited] + limits, angle_upper, gen_max])
+    # The reference angles' and the generators' limits bound single variables.
+    variable_bounds = {
+        "rows": np.concatenate([n_bus + np.arange(len(refs)), np.arange(a.shape[0] - n_gen, a.shape[0])]),
+        "columns": np.concatenate([n_gen + refs, np.arange(n_gen)]),
+    }
 
     pwl_a, pwl_b = _piecewise_linear_costs(gencost, n_primary, base_mva, gen_on)
     n_vars = pwl_a.shape[1]
@@ -108,6 +113,7 @@ def dc_opf_lp(case: dict) -> tuple[dict, dict]:
         "n": n_vars,
         "m": a.shape[0],
         "obj_type": "min",
+        "variable_bounds": variable_bounds,
     }
     metadata = {
         "num_buses": n_bus,

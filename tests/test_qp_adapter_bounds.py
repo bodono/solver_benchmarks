@@ -145,8 +145,8 @@ def test_split_adapters_do_not_receive_free_rows(solver_name, tmp_path, monkeypa
     real_split = module.split_qp_for_range_constraints
     shapes = []
 
-    def recording_split(qp):
-        out = real_split(qp)
+    def recording_split(*args):
+        out = real_split(*args)
         shapes.append(None if out[4] is None else out[4].shape)
         return out
 

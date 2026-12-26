@@ -151,6 +151,7 @@ class QPLIB:
         self.A = spa.vstack([A, spa.eye(n)]).tocsc()
         self.l = np.hstack([lc, lx])
         self.u = np.hstack([uc, ux])
+        self.variable_bounds = {"rows": np.arange(m, m + n), "columns": np.arange(n)}
         self.P = P
         self.q = q
         self.r = r
@@ -175,6 +176,7 @@ class QPLIB:
             "u": self.u,
             "n": self.n,
             "m": self.m,
+            "variable_bounds": self.variable_bounds,
         }
 
 

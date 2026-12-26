@@ -117,27 +117,28 @@ class MPSLPDataset(Dataset):
         # The minimisation the harness solves: for a file that states a
         # maximisation, the costs, the constant and a quadratic term are
         # minus the file's.
-        a, c, l, u, offset, maximise, hessian = qpsreader.readMpsProblem(str(spec.path))
-        a = sp.csc_matrix(a)
+        problem = qpsreader.readMpsProblem(str(spec.path))
+        a = sp.csc_matrix(problem.mat)
         n = a.shape[1]
         qp = {
             # A QPS quadratic objective section, as HiGHS reads it; zero for an LP.
-            "P": sp.csc_matrix(hessian) if hessian is not None else sp.csc_matrix((n, n)),
-            "q": np.asarray(c, dtype=float),
-            "r": float(offset),
+            "P": sp.csc_matrix(problem.hessian) if problem.hessian is not None else sp.csc_matrix((n, n)),
+            "q": np.asarray(problem.c, dtype=float),
+            "r": float(problem.offset),
             "A": a,
-            "l": np.asarray(l, dtype=float),
-            "u": np.asarray(u, dtype=float),
+            "l": np.asarray(problem.l, dtype=float),
+            "u": np.asarray(problem.u, dtype=float),
             "n": int(n),
             "m": int(a.shape[0]),
             "obj_type": "min",
+            "variable_bounds": problem.variable_bounds,
         }
         if self.options.get("add_quadratic", False):
             qp["P"] = sp.csc_matrix(qp["P"] + sp.eye(n, format="csc"))
         # As for QPLIB: the problem is always posed as a minimisation, and
         # the sense the file states is recorded beside it. For "max" the
         # recorded objective is minus the file's optimum.
-        metadata = {**spec.metadata, "original_obj_type": "max" if maximise else "min"}
+        metadata = {**spec.metadata, "original_obj_type": "max" if problem.maximise else "min"}
         return ProblemData(self.dataset_id, name, QP, qp, metadata=metadata)
 
 

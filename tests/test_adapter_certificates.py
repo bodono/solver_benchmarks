@@ -217,8 +217,7 @@ def _no_ray(self):
     # and 1.16.0).
     (_unbounded_qp, status.DUAL_INFEASIBLE, "HiGHS returned no primal ray"),
     # Which LP claims get no dual ray depends on the HiGHS release (1.15.1:
-    # none after interior point or PDLP; NETLIB cplex2, klein1 and qual in
-    # 1.15.1 and 1.16.0), so this one is made to have none.
+    # none after interior point or PDLP), so this one is made to have none.
     (_infeasible_lp, status.PRIMAL_INFEASIBLE, "HiGHS returned no dual ray"),
 ])
 def test_highs_claim_without_a_ray_is_not_verified(make, claim, reason, monkeypatch, tmp_path):
@@ -236,8 +235,7 @@ def test_highs_claim_without_a_ray_is_not_verified(make, claim, reason, monkeypa
 
 def test_highs_attempt_without_a_ray_does_not_count_in_the_run_time(monkeypatch, tmp_path):
     # The claim is unverified whatever the attempt cost; counting it turned a
-    # claim made in time into a time_limit row (NETLIB gosh with a 1 s limit:
-    # the claim in 0.01 s, the ray's re-solve cut at the limit).
+    # claim made in time into a time_limit row.
     import highspy
 
     def slow_no_ray(self):
@@ -325,18 +323,20 @@ def test_piqp_certificate_is_verified(make, claim, corrupt, monkeypatch, tmp_pat
             @property
             def result(self):
                 result = self._solver.result
-                # The adapter's dual is z_u - z_l on inequality rows, y on
-                # equality rows: corrupt that combination.
-                m_eq, m_in = len(result.y), len(result.z_u)
-                dual = corrupt(np.concatenate([result.y, result.z_u - result.z_l]))
+                if claim == status.DUAL_INFEASIBLE:
+                    vectors = {name: getattr(result, name) for name in ("y", "z_u", "z_l", "z_bu", "z_bl")}
+                    return types.SimpleNamespace(x=corrupt(result.x), info=result.info, **vectors)
+                # The adapter's dual is y on equality rows, z_u - z_l on
+                # inequality rows and z_bu - z_bl on the variables' bounds:
+                # corrupt that combination.
+                parts = [result.y, result.z_u - result.z_l, result.z_bu - result.z_bl]
+                y, z, z_b = np.split(
+                    corrupt(np.concatenate(parts)), np.cumsum([len(part) for part in parts])[:-1]
+                )
                 return types.SimpleNamespace(
-                    x=corrupt(result.x) if claim == status.DUAL_INFEASIBLE else result.x,
-                    y=dual[:m_eq] if claim == status.PRIMAL_INFEASIBLE else result.y,
-                    z_u=(np.maximum(dual[m_eq:m_eq + m_in], 0.0)
-                         if claim == status.PRIMAL_INFEASIBLE else result.z_u),
-                    z_l=(np.maximum(-dual[m_eq:m_eq + m_in], 0.0)
-                         if claim == status.PRIMAL_INFEASIBLE else result.z_l),
-                    info=result.info,
+                    x=result.x, y=y, info=result.info,
+                    z_u=np.maximum(z, 0.0), z_l=np.maximum(-z, 0.0),
+                    z_bu=np.maximum(z_b, 0.0), z_bl=np.maximum(-z_b, 0.0),
                 )
 
         monkeypatch.setattr(piqp, "SparseSolver", Corrupted)

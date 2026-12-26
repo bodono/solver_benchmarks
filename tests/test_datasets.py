@@ -440,6 +440,8 @@ def _assert_same_problem(loaded, reference) -> None:
             assert other.shape == value.shape and (other != value).nnz == 0, key
         elif isinstance(value, np.ndarray):
             np.testing.assert_array_equal(other, value, err_msg=key)
+        elif key == "variable_bounds":
+            np.testing.assert_equal(other, value, err_msg=key)
         else:
             assert other == value, key
 
@@ -1076,6 +1078,8 @@ def test_qplib_loader_with_constraints_assembles_a_and_bounds(tmp_path: Path):
     # Bounds: [user_l=0, var_l=0] / [user_u=10, var_u=5].
     assert list(qp["l"]) == [0.0, 0.0]
     assert list(qp["u"]) == [10.0, 5.0]
+    assert list(qp["variable_bounds"]["rows"]) == [1]
+    assert list(qp["variable_bounds"]["columns"]) == [0]
 
 
 def test_qplib_loader_tolerates_blank_lines(tmp_path: Path):

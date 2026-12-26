@@ -164,6 +164,8 @@ def test_svm_dual_qp_shape_and_constraint_layout():
     # Box rows: 0 ≤ α_i ≤ 1.
     assert (qp["l"][1:] == 0.0).all()
     assert (qp["u"][1:] == 1.0).all()
+    assert qp["variable_bounds"]["rows"].tolist() == [1, 2, 3, 4]
+    assert qp["variable_bounds"]["columns"].tolist() == [0, 1, 2, 3]
 
 
 def _balanced_labels(n: int) -> np.ndarray:
@@ -305,6 +307,8 @@ def test_markowitz_qp_shape_and_constraint_layout():
     assert qp["l"][0] == 1.0 and qp["u"][0] == 1.0
     assert (qp["l"][1:] == 0.0).all()
     assert (qp["u"][1:] == np.inf).all()
+    assert qp["variable_bounds"]["rows"].tolist() == [1, 2, 3, 4]
+    assert qp["variable_bounds"]["columns"].tolist() == [0, 1, 2, 3]
 
 
 def test_markowitz_qp_p_is_sample_covariance():

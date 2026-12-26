@@ -45,7 +45,14 @@ from .base import (
     settings_with_defaults,
     translate_eps_alias,
 )
-from .qp_split import free_row_mask, normalize_qp_bounds, scatter_rows
+from .qp_split import (
+    VariableBounds,
+    free_row_mask,
+    normalize_qp_bounds,
+    scatter_rows,
+    split_variable_bounds,
+    with_bound_duals,
+)
 
 # Protobuf messages must be smaller than 2 GiB, including the request envelope.
 MAX_PROTOBUF_BYTES = (1 << 31) - 1
@@ -120,15 +127,17 @@ class PDLPSolverAdapter(SolverAdapter):
                 info={"reason": "PDLP supports LPs only; this problem has nonzero P"},
             )
         # Count exactly the entries the builder will retain: COO duplicates may
-        # merge on conversion, and fully unbounded QP rows are omitted entirely.
+        # merge on conversion, fully unbounded QP rows are omitted entirely, and
+        # so are the rows (of one entry each) that become variable bounds.
         a = qp["A"]
-        retained_rows = ~free_row_mask(qp["l"], qp["u"])
+        bounds = split_variable_bounds(qp)
+        retained_rows = bounds.general & ~free_row_mask(qp["l"], qp["u"])
         if (
             sp.issparse(a) and a.format in {"csr", "csc"}
-            and a.has_canonical_format and np.all(retained_rows)
+            and a.has_canonical_format and np.all(retained_rows | ~bounds.general)
         ):
             # Reject common large inputs without even allocating a CSR copy.
-            nnz = a.nnz
+            nnz = a.nnz - bounds.rows.size
         else:
             a = sp.csr_matrix(a)
             nnz = int(np.sum(np.diff(a.indptr)[retained_rows]))
@@ -139,11 +148,15 @@ class PDLPSolverAdapter(SolverAdapter):
         row_count = a.shape[0]
         retained = np.flatnonzero(retained_rows)
 
-        def compute_kkt(mapped_status, x, y):
+        def compute_kkt(mapped_status, x, y, bound_dual, parameters):
+            bound_dual = _drop_far_bound_duals(x, bound_dual, bounds, parameters)
             # PDLP's dual has one entry per retained row; free rows get zero.
-            return _qp_kkt(mapped_status, qp, x, scatter_rows(row_count, retained, y))
+            y = with_bound_duals(scatter_rows(row_count, retained, y), bounds, bound_dual)
+            return _qp_kkt(mapped_status, qp, x, y)
 
-        return _solve_model(model, self.settings, artifacts_dir, compute_kkt)
+        result = _solve_model(model, self.settings, artifacts_dir, compute_kkt)
+        result.info["variable_bounds"] = int(bounds.rows.size)
+        return result
 
     def _solve_linear_cone(self, problem: ProblemData, artifacts_dir: Path) -> SolverResult:
         cone_problem = problem.cone
@@ -179,7 +192,7 @@ class PDLPSolverAdapter(SolverAdapter):
         linear_problem = dict(cone_problem, A=a, cone=cone)
         model = _build_lp_model_from_linear_cone(linear_problem)
 
-        def compute_kkt(mapped_status, x, y):
+        def compute_kkt(mapped_status, x, y, _bound_dual, _parameters):
             return _cone_kkt(mapped_status, linear_problem, x, y)
 
         return _solve_model(model, self.settings, artifacts_dir, compute_kkt)
@@ -232,15 +245,16 @@ def _build_lp_model_from_qp(qp: dict):
     a = sp.csr_matrix(qp["A"], dtype=float)
     q = np.asarray(qp["q"], dtype=float)
     l, u = normalize_qp_bounds(qp["l"], qp["u"])
+    bounds = split_variable_bounds(qp)
 
     model = linear_solver_pb2.MPModelProto()
     model.name = "solver_benchmarks_pdlp"
     model.objective_offset = 0.0
-    _add_free_variables(model, q)
+    _add_variables(model, q, bounds.lower, bounds.upper)
 
     lowers = l.tolist()
     uppers = u.tolist()
-    for row_index in range(a.shape[0]):
+    for row_index in np.flatnonzero(bounds.general).tolist():
         lower = lowers[row_index]
         upper = uppers[row_index]
         if lower == -np.inf and upper == np.inf:
@@ -261,11 +275,9 @@ def _build_lp_model_from_qp(qp: dict):
 # on large LPs (and names add about a fifth to the request PDLP is sent).
 
 
-def _add_free_variables(model, objective: np.ndarray) -> None:
-    for coefficient in objective.tolist():
-        model.variable.add(
-            objective_coefficient=coefficient, lower_bound=-np.inf, upper_bound=np.inf
-        )
+def _add_variables(model, objective: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> None:
+    for coefficient, low, high in zip(objective.tolist(), lower.tolist(), upper.tolist(), strict=True):
+        model.variable.add(objective_coefficient=coefficient, lower_bound=low, upper_bound=high)
 
 
 def _set_row(constraint, a: sp.csr_matrix, row_index: int) -> None:
@@ -290,7 +302,7 @@ def _build_lp_model_from_linear_cone(cone_problem: dict):
     model = linear_solver_pb2.MPModelProto()
     model.name = "solver_benchmarks_pdlp_cone"
     model.objective_offset = 0.0
-    _add_free_variables(model, c)
+    _add_variables(model, c, np.full(c.size, -np.inf), np.full(c.size, np.inf))
 
     rhs = b.tolist()
     for row_index in range(a.shape[0]):
@@ -391,7 +403,10 @@ def _solve_model(model, settings: dict[str, Any], artifacts_dir: Path, compute_k
     x = np.asarray(response.variable_value, dtype=float) if len(response.variable_value) else None
     # OR-Tools returns the dual negated relative to our QP sign convention
     # (y_qp = λ_u − λ_l). Flip here so downstream KKT helpers see the right sign.
+    # Its reduced costs are the multipliers of the variables' bounds, in the
+    # same sign as the row duals.
     y = -np.asarray(response.dual_value, dtype=float) if len(response.dual_value) else None
+    bound_dual = -np.asarray(response.reduced_cost, dtype=float) if len(response.reduced_cost) else None
     primal_size = len(response.variable_value)
     dual_size = len(response.dual_value)
     (artifacts_dir / "pdlp_solve_log.textproto").write_text(
@@ -422,7 +437,7 @@ def _solve_model(model, settings: dict[str, Any], artifacts_dir: Path, compute_k
     # that comes with that reason is only where it would have started.
     invalid = termination_reason == "TERMINATION_REASON_INVALID_PROBLEM"
     if compute_kkt is not None and x is not None and not invalid:
-        kkt_dict = compute_kkt(mapped_status, x, y)
+        kkt_dict = compute_kkt(mapped_status, x, y, bound_dual, parameters)
 
     info = {
         "raw_status": termination_reason,
@@ -526,6 +541,25 @@ def _apply_pure_pdlp_defaults(parameters) -> None:
     ):
         if hasattr(parameters, attr):
             setattr(parameters, attr, False)
+
+
+def _drop_far_bound_duals(x, bound_dual, bounds: VariableBounds, parameters):
+    """``bound_dual`` without the multipliers PDLP does not count as such.
+
+    By default (``handle_some_primal_gradients_on_finite_bounds_as_residuals``)
+    PDLP's optimality and infeasibility tests take a bound further from ``x``
+    than ``x`` is from zero as infinite: a multiplier on it is part of the dual
+    residual, not of the dual objective, where a far bound would multiply it.
+    Read otherwise, a point PDLP rightly stopped at has a gap it never saw
+    (NETLIB sierra at 1e-4: 3e-2 instead of 9e-5), and its certificate for the
+    infeasible mondou2 proves nothing.
+    """
+    if bound_dual is None or not getattr(
+        parameters, "handle_some_primal_gradients_on_finite_bounds_as_residuals", True
+    ):
+        return bound_dual
+    distance = np.where(bound_dual > 0, bounds.upper - x, x - bounds.lower)
+    return np.where(np.abs(distance) > np.abs(x), 0.0, bound_dual)
 
 
 def _qp_kkt(mapped_status, qp, x, y):

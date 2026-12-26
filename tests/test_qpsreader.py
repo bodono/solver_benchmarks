@@ -253,6 +253,17 @@ def test_readMpsProblem_of_an_lp_has_no_hessian(tmp_path: Path):
     assert qpsreader.readMpsProblem(str(path)).hessian is None
 
 
+def test_readMpsProblem_declares_the_rows_that_are_bounds(tmp_path: Path):
+    tiny = qpsreader.readMpsProblem(str(_write(tmp_path / "tiny.mps", _TINY_MPS)))
+    assert tiny.variable_bounds["rows"].tolist() == [3, 4]
+    assert tiny.variable_bounds["columns"].tolist() == [0, 1]
+    # Column 0 is free, so it has no row and the one bound is on column 1.
+    free = _TINY_MPS.replace(" LO BND   X1   0.0\n UP BND   X1   8.0\n", " FR BND   X1\n")
+    free = qpsreader.readMpsProblem(str(_write(tmp_path / "free.mps", free)))
+    assert free.variable_bounds["rows"].tolist() == [3]
+    assert free.variable_bounds["columns"].tolist() == [1]
+
+
 # min x + y s.t. x + y >= -10 with only "UP BND X -2": CPLEX, Gurobi and
 # lp_solve take a negative upper bound without a lower bound as x <= -2
 # with x free below, and the optimum is -10. HiGHS keeps the default lower

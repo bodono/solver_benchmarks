@@ -142,6 +142,10 @@ def test_dc_opf_lp_includes_reference_bus_constraint():
     assert ref_row[expected_col] == 1.0
     # The bound is exactly zero.
     assert problem["l"][3] == 0.0 and problem["u"][3] == 0.0
+    # It and the generators' limits, the last rows, are declared bounds.
+    m = problem["m"]
+    assert problem["variable_bounds"]["rows"].tolist() == [3, m - 2, m - 1]
+    assert problem["variable_bounds"]["columns"].tolist() == [expected_col, 0, 1]
 
 
 def test_dc_opf_lp_generator_bounds_use_per_unit():
@@ -276,6 +280,9 @@ def test_dc_opf_lp_preserves_pwl_cost_rows():
     problem, metadata = dc_opf_lp(case)
     assert metadata["num_piecewise_linear_costs"] == 1
     assert problem["n"] == 4
+    # The epigraph's rows follow the bounds: reference angle and generator.
+    assert problem["variable_bounds"]["rows"].tolist() == [2, problem["m"] - 3]
+    assert problem["variable_bounds"]["columns"].tolist() == [1, 0]
     for pg, cost in [(0.25, 255.0), (0.5, 505.0), (0.75, 1005.0)]:
         x = np.array([pg, 0.0, 0.0, cost])
         slack = problem["u"][-2:] - problem["A"][-2:] @ x

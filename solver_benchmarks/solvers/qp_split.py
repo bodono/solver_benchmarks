@@ -3,17 +3,21 @@
 Every QP adapter takes its infinite bounds from :func:`normalize_qp_bounds`,
 so all solvers see the same problem whatever spelling a loader used for an
 absent bound, and leaves out the rows that constrain nothing
-(:func:`free_row_mask`), mapping their duals back as zero.
+(:func:`free_row_mask`), mapping their duals back as zero. The adapters of
+solvers with bounds on variables pass the rows a loader declares to be such
+bounds that way (:func:`split_variable_bounds`).
 """
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import numpy as np
 import scipy.sparse as sp
 
 from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
-from solver_benchmarks.transforms.cones import _INF_CUT, split_qp_bounds
+from solver_benchmarks.transforms.cones import _INF_CUT, equal_bounds, split_qp_bounds
 
 from .base import SolverConfigError, finite_point
 
@@ -59,8 +63,70 @@ def scatter_rows(row_count: int, kept, values) -> np.ndarray | None:
     return out
 
 
-def split_qp_for_range_constraints(qp: dict):
-    """Return ``P, q, Aeq, b, G, h_l, h_u, eq_indices, ineq_indices``.
+class VariableBounds(NamedTuple):
+    """The rows of a QP that its loader declares to be bounds on variables, as such bounds."""
+
+    # One entry per variable, -inf / +inf where it has no such bound.
+    lower: np.ndarray
+    upper: np.ndarray
+    # The rows of A they come from, and the variable each one bounds.
+    rows: np.ndarray
+    columns: np.ndarray
+    # Mask of the rows of A that stay constraints.
+    general: np.ndarray
+
+
+def split_variable_bounds(qp: dict, *, fixed: bool = True) -> VariableBounds:
+    """The ``variable_bounds`` rows of ``qp`` (see ``core.problem.check_qp_layout``)
+    as bounds on its variables, for a solver that takes them.
+
+    Nothing in ``A`` is searched for bounds: a row its loader does not
+    declare stays a constraint. So does a second row for the same variable,
+    and with ``fixed=False`` one that fixes its variable (both sides equal,
+    as ``split_qp_bounds`` tests it), for a solver whose bounds need room
+    between them. :func:`with_bound_duals` puts the bounds' multipliers back
+    on the rows.
+    """
+    lower, upper = normalize_qp_bounds(qp["l"], qp["u"])
+    n = int(np.size(qp["q"]))
+    declared = qp.get("variable_bounds") or {"rows": [], "columns": []}
+    rows = np.asarray(declared["rows"], dtype=int)
+    columns = np.asarray(declared["columns"], dtype=int)
+    if not fixed:
+        free_to_move = ~equal_bounds(lower[rows], upper[rows])
+        rows, columns = rows[free_to_move], columns[free_to_move]
+    first = np.sort(np.unique(columns, return_index=True)[1])
+    rows, columns = rows[first], columns[first]
+    x_lower, x_upper = np.full(n, -np.inf), np.full(n, np.inf)
+    x_lower[columns], x_upper[columns] = lower[rows], upper[rows]
+    general = np.ones(lower.size, dtype=bool)
+    general[rows] = False
+    return VariableBounds(x_lower, x_upper, rows, columns, general)
+
+
+def with_bound_duals(y, bounds: VariableBounds, bound_dual) -> np.ndarray | None:
+    """``y`` (one entry per row of ``A``) with the multipliers of the variables'
+    bounds, ``bound_dual`` (one entry per variable, positive on an upper
+    bound), on the rows the bounds came from.
+
+    A multiplier on a side with no bound is left out: a solver counts that
+    part of a reduced cost as dual infeasibility, and without it the harness's
+    stationarity residual shows it as such. None when either part is missing.
+    """
+    if y is None or bound_dual is None:
+        return None
+    y = np.array(y, dtype=float)
+    values = np.asarray(bound_dual, dtype=float).reshape(-1)[bounds.columns]
+    absent = ((values > 0) & np.isposinf(bounds.upper[bounds.columns])) | (
+        (values < 0) & np.isneginf(bounds.lower[bounds.columns])
+    )
+    y[bounds.rows] = np.where(absent, 0.0, values)
+    return y
+
+
+def split_qp_for_range_constraints(qp: dict, rows: np.ndarray | None = None):
+    """Return ``P, q, Aeq, b, G, h_l, h_u, eq_indices, ineq_indices``, of the
+    rows in the mask ``rows`` alone if one is given.
 
     Rows whose bounds are both infinite are left out of ``G`` (and so of
     ``ineq_indices``): they constrain nothing, PIQP warns about each one and
@@ -70,6 +136,8 @@ def split_qp_for_range_constraints(qp: dict):
     p = sp.csc_matrix(qp["P"])
     q = np.asarray(qp["q"], dtype=float)
     a, l, u, eq, finite_l, finite_u = split_qp_bounds(qp)
+    if rows is not None:
+        eq, finite_l, finite_u = eq & rows, finite_l & rows, finite_u & rows
     if np.any(eq):
         aeq = sp.csc_matrix(a[eq, :])
         b = np.asarray(u[eq], dtype=float)
@@ -77,7 +145,7 @@ def split_qp_for_range_constraints(qp: dict):
         aeq = None
         b = None
 
-    ineq = ~eq & (finite_l | finite_u)
+    ineq = finite_l | finite_u
     if np.any(ineq):
         g = sp.csc_matrix(a[ineq, :])
         # The masks from split_qp_bounds already apply the shared cutoff.

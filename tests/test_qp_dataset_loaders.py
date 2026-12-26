@@ -196,6 +196,17 @@ def test_npz_one_dimensional_rows_and_scalar_rhs_are_one_constraint(tmp_path: Pa
     qp, _ = read_mpc_qpbenchmark_npz(path)
     assert qp["A"].shape == (1, 2)
     assert qp["l"].tolist() == [1.0] and qp["u"].tolist() == [1.0]
+    assert qp["variable_bounds"]["rows"].tolist() == []
+
+
+@pytest.mark.parametrize("bounds", [{"lb": np.zeros(2)}, {"ub": np.ones(2)}, {"lb": np.zeros(2), "ub": np.ones(2)}])
+def test_npz_bounds_are_declared_as_such(tmp_path: Path, bounds):
+    path = tmp_path / "bounds.npz"
+    # The rows of G are single variables too, but constraints of the file.
+    np.savez(path, P=np.eye(2), q=np.ones(2), G=np.eye(2), h=np.ones(2), **bounds)
+    qp, _ = read_mpc_qpbenchmark_npz(path)
+    assert qp["variable_bounds"]["rows"].tolist() == [2, 3]
+    assert qp["variable_bounds"]["columns"].tolist() == [0, 1]
 
 
 def test_npz_none_placeholders_load_as_missing(tmp_path: Path):

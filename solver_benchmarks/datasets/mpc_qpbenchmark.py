@@ -181,6 +181,9 @@ def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
         l = np.array([], dtype=float)
         u = np.array([], dtype=float)
 
+    # lb and ub, whose rows come last. A row of G or A that bounds a single
+    # variable is a constraint of the file, not a bound.
+    bounded = n if lb is not None or ub is not None else 0
     qp = {
         "P": p,
         "q": q,
@@ -191,6 +194,9 @@ def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
         "n": n,
         "m": int(a.shape[0]),
         "obj_type": "min",
+        "variable_bounds": {
+            "rows": np.arange(a.shape[0] - bounded, a.shape[0]), "columns": np.arange(bounded),
+        },
     }
     metadata = {
         "num_variables": n,

@@ -418,6 +418,7 @@ def svm_dual_qp(
         "n": n,
         "m": int(a_full.shape[0]),
         "obj_type": "min",
+        "variable_bounds": {"rows": np.arange(1, n + 1), "columns": np.arange(n)},
     }
 
 
@@ -462,6 +463,7 @@ def markowitz_qp(
         "n": int(n_assets),
         "m": int(a_full.shape[0]),
         "obj_type": "min",
+        "variable_bounds": {"rows": np.arange(1, n_assets + 1), "columns": np.arange(n_assets)},
     }
 
 

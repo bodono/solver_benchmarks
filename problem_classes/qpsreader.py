@@ -58,6 +58,9 @@ class MpsProblem(NamedTuple):
     # The symmetric ``P`` of a quadratic objective ``0.5 x'Px`` (QUADOBJ,
     # QMATRIX or QSECTION, as HiGHS reads them), or None for an LP.
     hessian: sparse.csc_matrix | None = None
+    # The rows of ``mat`` that are bounds on single columns, in the form of a
+    # QP's ``variable_bounds`` (solver_benchmarks.core.problem.check_qp_layout).
+    variable_bounds: dict[str, np.ndarray] | None = None
 
 
 def readMpsProblem(filename) -> MpsProblem:
@@ -169,7 +172,7 @@ def _read_uncompressed_mps_problem(filename: str, source_name: str | None = None
     c_low = _sanitize_lower(np.asarray(lp.row_lower_, dtype=float))
     c_upper = _sanitize_upper(np.asarray(lp.row_upper_, dtype=float))
 
-    finite_var_bounds = np.isfinite(x_low) | np.isfinite(x_upper)
+    finite_var_bounds = np.flatnonzero(np.isfinite(x_low) | np.isfinite(x_upper))
     l = np.hstack((c_low, x_low[finite_var_bounds]))
     u = np.hstack((c_upper, x_upper[finite_var_bounds]))
     mat = sparse.vstack(
@@ -179,7 +182,11 @@ def _read_uncompressed_mps_problem(filename: str, source_name: str | None = None
     hessian = _symmetric_hessian(h.getModel().hessian_, n)
     if hessian is not None and maximise:
         hessian = -hessian
-    return MpsProblem(mat, c, l, u, offset, maximise, hessian)
+    variable_bounds = {
+        "rows": np.arange(a.shape[0], mat.shape[0]),
+        "columns": finite_var_bounds,
+    }
+    return MpsProblem(mat, c, l, u, offset, maximise, hessian, variable_bounds)
 
 
 def _symmetric_hessian(hessian, n: int) -> sparse.csc_matrix | None:
