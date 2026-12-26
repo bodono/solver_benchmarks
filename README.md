@@ -1929,7 +1929,11 @@ without solver ids that carry no tolerance tag), so a solver it leaves out
 never needs a requested tolerance. Its 1 % late rule applies after
 verification, and `verification_summary.csv` is counted after it: `late`
 counts the claims verification kept or promoted that the late rule then made
-failures, and `kept`, `promoted` and `unverified` leave them out. A figure
+failures, and `kept`, `promoted` and `unverified` leave them out. A problem a
+solver has no row for counts as a failure of that solver. When the manifest
+does not exclude it, most often because a shard stopped early, a warning names
+the solver and the problems and `missing` counts them: finish the shard before
+using the figure (`bench missing` lists what is left). A figure
 compares solvers at one accuracy, so a series `--use-run` takes from another
 tolerance's run (an interior-point solver at its `1e-6` run in the `1e-4`
 figures) is verified at ten times the figure's tolerance tag, as the
@@ -2316,9 +2320,17 @@ same count. `tests/test_tools.py` checks all of this on the generated settings.
 
 Figures are drawn by `tools/make_figures.py OUT_DIR FAMILY=RUN_DIR ...`, for the families `qp`, `lp`,
 `sdp`, `lpbig` (the Mittelmann LP set), `infeas` (the infeasible Netlib LPs) and `infsdp` (SDPLIB's
-infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit). Its
-defaults reproduce the figures of the campaigns before `scs340_2026-12`; four options change what a
-figure shows:
+infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit).
+**Score campaign runs with it.** `make_campaign` gives the solvers the family's limit but sets
+`run.timeout_seconds` 60 s higher, so `bench summary`, `report`, `geomean` and `profile` count a solve
+returned up to 60 s late, which a solver that keeps to its limit cannot use; `make_figures` counts
+none later than 1.01 times the limit.
+
+Its defaults keep the problem sets and the layout of the campaigns before `scs340_2026-12`, but not
+every number: those campaigns also counted solves up to 60 s late, so their figures drawn again have
+up to 3 solves fewer per series (the harness commit in a campaign's `MANIFEST.md` draws them exactly;
+`scs33_2026-09` needs `--verify-tol` or `--tol-from-solver-id`). Four options change what a figure
+shows:
 
 - `--bar-order rank` orders each bar chart by verified solves, most first, then by shifted geometric
   mean (the default, `sgm`, orders by shifted geometric mean alone). A solver that solves more is then
@@ -2337,8 +2349,8 @@ figure shows:
 - `--lp-all` keeps, in the `lp` family, the five MIPLIB instances on the first published MIPLIB 2017
   benchmark list (v1) that the current list (v2) does not have: `n9-3`, `neos-3754224-navua`,
   `neos-5075914-elvire`, `rococoC11-011100` and `toll-like`. By default they are left out, so the family
-  is exactly the current list's instances and the LP figures of the campaigns before `scs340_2026-12`
-  (349 problems) reproduce. The SCS 3.4.0 benchmarks page counts all 354.
+  has the current list's instances only (349 problems, as in the campaigns before `scs340_2026-12`).
+  The SCS 3.4.0 benchmarks page counts all 354.
 
 | Campaign | Content |
 |---|---|

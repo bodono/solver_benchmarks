@@ -1691,6 +1691,118 @@ def test_make_figures_use_run_marks_the_substituted_run(make_figures, tmp_path, 
     assert rows.loc["highs_1e-4", "source_run"] == "1e-4"
 
 
+def _run_figures(make_figures, monkeypatch, out: Path, *args) -> pd.DataFrame:
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out), *args, "--no-size-lookup"])
+    make_figures.main()
+    summary = pd.read_csv(out / "geomean_summary.csv", dtype={"tol": str, "source_run": str})
+    return summary[summary["subset"] == "all"].set_index(["family", "tol", "solver_id"])
+
+
+def test_make_figures_names_the_problems_a_shard_never_reached(make_figures, tmp_path, monkeypatch, capsys):
+    """Every problem without a row is a failure, for a deliberate exclusion
+    and for a shard that stopped early alike; only the second is an accident,
+    and it is reported with its count and names."""
+    from solver_benchmarks.analysis.derive import merge_runs
+
+    problems = ["a", "b", "c", "d"]
+
+    def shard(name, solver_id, solver, solved, **dataset):
+        run_dir = _write_run(tmp_path / name, [
+            _sized({"dataset": "sdplib", "problem": problem, "solver_id": solver_id, "status": status.OPTIMAL,
+                    "run_time_seconds": 1.0}) for problem in solved])
+        (run_dir / "manifest.json").write_text(json.dumps({"run_id": name, "config": {
+            "datasets": [{"name": "sdplib", "id": "sdplib", **dataset}],
+            "solvers": [{"id": solver_id, "solver": solver, "settings": {}}]}}))
+        return run_dir
+
+    merged = tmp_path / "merged"
+    merge_runs([shard("cvxopt", "cvxopt_1e-4", "cvxopt", problems),
+                # c and d are excluded; d has a shard of its own, which wrote no row
+                shard("clarabel", "clarabel_1e-6", "clarabel", ["a", "b"], exclude=["c", "d"]),
+                shard("clarabel_d", "clarabel_1e-6", "clarabel", [], include=["d"]),
+                # stopped after its first problem
+                shard("scs", "scs_cpu_1e-4", "scs", ["a"])], merged)
+
+    out = tmp_path / "figs"
+    rows = _run_figures(make_figures, monkeypatch, out, f"sdp={merged}", "--verify-tol", "1e-3", "--tol-tag", "1e-4",
+                        "--use-run", "clarabel=1e-6")
+
+    err = capsys.readouterr().err
+    assert "scs_cpu_1e-4 has no row for 3 of the 4 problems" in err
+    assert "sdplib/b, sdplib/c, sdplib/d" in err
+    assert "clarabel_1e-6 has no row for 1 of the 4 problems" in err
+    assert "manifest does not exclude them: sdplib/d." in err
+    assert "cvxopt_1e-4 has no row" not in err
+    # The scoring is the same for both kinds: all four problems count for every solver.
+    assert rows["failure_count"].to_dict() == {("sdp", "1e-4", "cvxopt_1e-4"): 0, ("sdp", "1e-4", "clarabel_1e-4"): 2,
+                                               ("sdp", "1e-4", "scs_cpu_1e-4"): 3}
+    missing = pd.read_csv(out / "verification_summary.csv").set_index("solver_id")["missing"]
+    assert missing["scs_cpu_1e-4"] == 3 and missing["cvxopt_1e-4"] == 0
+
+
+def test_make_figures_counts_the_missing_rows_of_a_series_in_the_figure_it_is_shown_in(make_figures, tmp_path,
+                                                                                         monkeypatch, capsys):
+    rows = [_sized({"dataset": "lp", "problem": problem, "solver_id": solver_id, "status": status.OPTIMAL,
+                    "run_time_seconds": 1.0, **_residuals(1e-9)})
+            for solver_id, problems in (("piqp_1e-4", "abc"), ("clarabel_1e-6", "a")) for problem in problems]
+    run_dir = _verified_run(tmp_path / "run", rows)
+    _run_figures(make_figures, monkeypatch, tmp_path / "figs", f"lp={run_dir}", "--use-run", "clarabel=1e-6")
+
+    table = pd.read_csv(tmp_path / "figs" / "verification_summary.csv", dtype={"figure": str})
+    missing = {(row.solver_id, row.figure): row.missing for row in table.fillna({"figure": ""}).itertuples()}
+    # In its own 1e-6 figure clarabel is alone, so nothing is missing there.
+    assert missing == {("piqp_1e-4", ""): 0, ("clarabel_1e-6", ""): 0, ("clarabel_1e-6", "1e-4"): 2}
+    err = capsys.readouterr().err
+    assert "lp 1e-4: clarabel_1e-6 has no row for 2 of the 3 problems" in err and "lp 1e-6" not in err
+
+
+def _two_family_runs(tmp_path: Path) -> list[str]:
+    def run(family, solver_ids):
+        return f"{family}=" + str(_write_run(tmp_path / family, [
+            _sized({"dataset": family, "problem": "a", "solver_id": solver_id, "status": status.OPTIMAL,
+                    "run_time_seconds": 1.0}) for solver_id in solver_ids]))
+
+    return [run("lp", ["scs_cpu_1e-4", "highs_1e-7", "highs_1e-3"]), run("sdp", ["scs_cpu_1e-4", "sdpa_1e-6"])]
+
+
+def test_make_figures_use_run_falls_back_to_the_tightest_run_there_is(make_figures, tmp_path, monkeypatch, capsys):
+    rows = _run_figures(make_figures, monkeypatch, tmp_path / "figs", *_two_family_runs(tmp_path), "--tol-tag", "1e-4",
+                        "--use-run", "highs=1e-6", "--use-run", "sdpa=1e-6", "--use-run", "sdp:highs=1e-8",
+                        "--use-run", "cvxopt=1e-6")
+
+    # A solver of one family only is fine in a command that plots both.
+    assert rows["source_run"].to_dict() == {("lp", "1e-4", "scs_cpu_1e-4"): "1e-4", ("lp", "1e-4", "highs_1e-4"): "1e-7",
+                                            ("sdp", "1e-4", "scs_cpu_1e-4"): "1e-4", ("sdp", "1e-4", "sdpa_1e-4"): "1e-6"}
+    err = capsys.readouterr().err
+    assert "no highs_1e-6 run for --use-run highs=1e-6; using highs_1e-7" in err
+    assert "--use-run cvxopt=1e-6: no cvxopt run in lp, sdp" in err
+    assert "sdpa" not in err
+
+
+@pytest.mark.parametrize("use_run, message", [
+    ("higs=1e-7", "--use-run higs=1e-7: no higs run in lp, sdp"),
+    ("lp:higs=1e-7", "--use-run lp:higs=1e-7: no higs run in lp"),
+])
+def test_make_figures_refuses_a_use_run_solver_nobody_knows(make_figures, tmp_path, monkeypatch, use_run, message):
+    runs = _two_family_runs(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(tmp_path / "figs"), *runs, "--no-size-lookup",
+                                      "--use-run", use_run])
+    with pytest.raises(SystemExit, match=f"^{message}$"):
+        make_figures.main()
+    # Excluded on the same command line, it is not expected.
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--exclude-solver", "higs"])
+    make_figures.main()
+
+
+@pytest.mark.parametrize("args", [["lps=run"], ["lp=run", "--use-run", "lps:highs=1e-7"]])
+def test_make_figures_refuses_an_unknown_family(make_figures, tmp_path, monkeypatch, capsys, args):
+    # Its rows would have no time limit, so none would be late.
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(tmp_path / "figs"), *args])
+    with pytest.raises(SystemExit):
+        make_figures.main()
+    assert "unknown family lps" in capsys.readouterr().err
+
+
 def _bar_order_run(run_dir: Path, solver_ids=("clarabel_1e-4", "piqp_1e-4", "highs_1e-4")) -> Path:
     """clarabel (the first of ``solver_ids``) solves 3 of 4 problems in 0.01 s
     each and fails the fourth; piqp and highs (the others) solve all 4, in
