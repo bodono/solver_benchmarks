@@ -15,6 +15,8 @@ import importlib
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -478,6 +480,198 @@ def test_bench_modal_threads_are_the_flag_or_the_reserved_cores(bench_modal, tmp
     assert host[-1].startswith("=== container end ") and host[-1].endswith("exit=0 rows_after=0")
 
 
+def _shard_child(bench_modal, tmp_path, monkeypatch, run):
+    """Run _run against tmp_path; its `bench run` is ``run(run_dir)``, called when it is started."""
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    popen = bench_modal.subprocess.Popen
+
+    def start(cmd, **kwargs):
+        run(Path(cmd[cmd.index("--run-dir") + 1]))
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(bench_modal.subprocess, "Popen", start)
+
+
+class _FakeVolume:
+    """A Modal volume mounted at ``view`` in one container, which sees it as it was when the container
+    started until it reloads; a commit writes the container's files over the volume's."""
+
+    def __init__(self, path: Path, view: Path):
+        self.path, self.view = path, view
+        self.reload()
+
+    def reload(self):
+        shutil.copytree(self.path, self.view, dirs_exist_ok=True)
+
+    def commit(self):
+        shutil.copytree(self.view, self.path, dirs_exist_ok=True)
+
+
+def test_bench_modal_a_reused_container_resumes_what_a_lost_one_committed(bench_modal, tmp_path, monkeypatch):
+    solved = []
+
+    def bench_run(run_dir):
+        # Like `bench run`: solve the problems without a row, and append their rows.
+        results = run_dir / "results.jsonl"
+        rows = results.read_text().splitlines() if results.exists() else []
+        have = {json.loads(row)["problem"] for row in rows}
+        new = [json.dumps({"problem": p}) for p in ("a", "b", "c", "d") if p not in have]
+        solved.extend(new)
+        results.write_text("".join(f"{row}\n" for row in rows + new))
+
+    _shard_child(bench_modal, tmp_path, monkeypatch, bench_run)
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    monkeypatch.setattr(bench_modal, "results_vol", _FakeVolume(volume, tmp_path / "results"))
+    # While this container was busy with another shard, one that took this shard committed three rows and was lost.
+    shard = volume / "camp" / "shard"
+    shard.mkdir(parents=True)
+    (shard / "results.jsonl").write_text("".join(f'{{"problem": "{p}"}}\n' for p in "abc"))
+    (shard / "host.txt").write_text(_started("12:00:00"))
+
+    result = bench_modal._run("camp", "shard", "run: {}\n")
+
+    assert solved == ['{"problem": "d"}'] and result["rows"] == 4
+    assert len((shard / "results.jsonl").read_text().splitlines()) == 4
+    assert (shard / "host.txt").read_text().count("=== container start ") == 2
+
+
+def test_bench_modal_a_failed_reload_fails_the_shard_before_anything_runs(bench_modal, tmp_path, monkeypatch):
+    calls = _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+
+    def reload():
+        raise RuntimeError("volume busy")
+
+    monkeypatch.setattr(bench_modal.results_vol, "reload", reload)
+    with pytest.raises(RuntimeError, match="volume busy"):
+        bench_modal._run("camp", "shard", "run: {}\n")
+    assert calls == []
+
+
+def test_bench_modal_a_failed_periodic_commit_is_tried_again(bench_modal, tmp_path, monkeypatch, capsys):
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    waits = iter([None, None, 0])  # two commits are due before the shard ends
+
+    def wait(self, timeout=None):
+        if next(waits) is None:
+            raise bench_modal.subprocess.TimeoutExpired("bench", timeout)
+        return 0
+
+    monkeypatch.setattr(bench_modal.subprocess.Popen, "wait", wait)
+    commits = []
+
+    def commit():
+        commits.append(1)
+        if len(commits) in failing:
+            raise RuntimeError("commit refused")
+
+    monkeypatch.setattr(bench_modal.results_vol, "commit", commit)
+    failing = {1}
+    assert bench_modal._run("camp", "shard", "run: {}\n")["exit"] == 0
+    assert len(commits) == 3
+    assert "volume commit failed" in capsys.readouterr().out
+
+    # The last commit is what makes the results the volume's: without it the shard is not done.
+    waits, commits[:], failing = iter([0]), [], {1}
+    with pytest.raises(RuntimeError, match="commit refused"):
+        bench_modal._run("camp", "shard", "run: {}\n")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("ignores_sigterm", [False, True])
+def test_bench_modal_a_cancelled_shard_does_not_leave_its_run_solving(bench_modal, tmp_path, monkeypatch,
+                                                                      ignores_sigterm):
+    import signal
+
+    class InputCancellation(BaseException):
+        """What Modal raises in a container when its call is cancelled; the container takes other shards after."""
+
+    children = []
+
+    class Child(subprocess.Popen):
+        def __init__(self, cmd, **kwargs):
+            # An ignored signal stays ignored in the child, which is so from its first instruction.
+            previous = signal.signal(signal.SIGTERM, signal.SIG_IGN) if ignores_sigterm else None
+            try:
+                super().__init__([sys.executable, "-c", "import time; time.sleep(600)"], **{**kwargs, "cwd": tmp_path})
+            finally:
+                if ignores_sigterm:
+                    signal.signal(signal.SIGTERM, previous)
+            children.append(self)
+            self.cancelled = False
+
+        def wait(self, timeout=None):
+            if not self.cancelled:
+                self.cancelled = True
+                raise InputCancellation
+            return super().wait(timeout)
+
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    monkeypatch.setattr(bench_modal.subprocess, "Popen", Child)
+    if ignores_sigterm:
+        monkeypatch.setattr(bench_modal, "CHILD_SHUTDOWN_SECONDS", 0.2)
+    try:
+        with pytest.raises(InputCancellation):
+            bench_modal._run("camp", "shard", "run: {}\n")
+        (child,) = children
+        assert child.poll() == -(signal.SIGKILL if ignores_sigterm else signal.SIGTERM)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+
+
+@pytest.mark.parametrize("skip_reason, exit_status", [("solver_unavailable", 69), (None, 0)])
+def test_bench_modal_a_shard_whose_solver_cannot_be_loaded_fails(bench_modal, tmp_path, monkeypatch, skip_reason,
+                                                                 exit_status):
+    from solver_benchmarks.core.storage import SKIP_SOLVER_UNAVAILABLE
+
+    assert SKIP_SOLVER_UNAVAILABLE == "solver_unavailable"
+    # A problem the solver cannot take is skipped too, and is a result like any other.
+    metadata = {"skip_reason": skip_reason} if skip_reason else {}
+    row = {"problem": "a", "status": status.SKIPPED_UNSUPPORTED, "metadata": metadata,
+           "error": "Solver highs is unavailable; skipping dataset"}
+    _shard_child(bench_modal, tmp_path, monkeypatch,
+                 lambda run_dir: (run_dir / "results.jsonl").write_text(json.dumps(row) + "\n"))
+
+    result = bench_modal._run("camp", "shard", "run: {}\n")
+
+    assert result["exit"] == exit_status and result["rows"] == 1
+    if exit_status:
+        assert result["error"] == "1 of 1 solves skipped: Solver highs is unavailable; skipping dataset"
+
+
+def test_bench_modal_records_the_harness_commit(bench_modal, tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    monkeypatch.setattr(bench_modal, "REPO", repo)
+    monkeypatch.setattr(bench_modal, "_command_output",
+                        lambda args: subprocess.run(args, capture_output=True, text=True, check=False).stdout)
+    assert bench_modal._harness_commit() == ""  # not a checkout
+    git("init", "-q")
+    (repo / "code.py").write_text("1\n")
+    git("add", "code.py")
+    git("commit", "-q", "-m", "code")
+    (repo / "campaign.json").write_text("[]")  # an untracked file, such as a campaign's configs
+    commit = git("rev-parse", "HEAD")
+    assert bench_modal._harness_commit() == commit
+    (repo / "code.py").write_text("2\n")
+    assert bench_modal._harness_commit() == f"{commit} (modified)"
+
+    monkeypatch.setattr(bench_modal, "_command_output", lambda args: "")
+    (shard,) = bench_modal._prepare_shards([{"name": "s", "gpu": False}], harness=commit)
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    bench_modal._run_kind("cpu", "camp", "shard", "run: {}\n", json.dumps(shard["controls"]))
+    host = (tmp_path / "results" / "camp" / "shard" / "host.txt").read_text().splitlines()
+    assert f"harness {commit}" in host
+
+
 def test_bench_modal_wrong_host_does_nothing_and_stops_taking_inputs(bench_modal, monkeypatch):
     from unittest import mock
 
@@ -599,8 +793,11 @@ class _FakeRunner:
         return call
 
 
-def _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, **kwargs):
-    monkeypatch.setattr(bench_modal.time, "sleep", lambda seconds: None)
+def _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, *, clock=None, **kwargs):
+    if clock is None:
+        monkeypatch.setattr(bench_modal.time, "sleep", lambda seconds: None)
+    else:
+        monkeypatch.setattr(bench_modal, "time", clock)
     for shard in shards:
         shard.setdefault("config", str(tmp_path / f"{shard['name']}.yaml"))
         Path(shard["config"]).write_text("run: {}\n")
@@ -631,6 +828,21 @@ def test_bench_modal_wrong_host_shards_are_queued_again_per_distinct_container(b
     assert [n for _, n, _ in spawned].count("b") == 3  # gives up after three distinct containers
     assert {c for c, n, _ in spawned if n == "b"} == {"other"}  # a shard's own campaign
     assert all(controls["require_cpu"] == "25/1" for _, _, controls in spawned)
+
+
+def test_bench_modal_same_named_shards_of_two_campaigns_have_their_own_tries(bench_modal, tmp_path, monkeypatch,
+                                                                              capsys):
+    shards = bench_modal._prepare_shards([{"name": "lp_x", "gpu": False, "campaign": c} for c in ("c1", "c2")],
+                                         require_cpu="25/1")
+    # In turn: each shard is refused twice, then accepted.
+    wrong = [{"name": "lp_x", "exit": 75, "rows": 0, "wrong_host": "25/17", "task": f"t{i}"} for i in range(4)]
+    scripts = {"lp_x": [*wrong, {"name": "lp_x", "exit": 0, "rows": 3}]}
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, max_host_tries=3)
+
+    assert summary["done"] == 2 and summary["failed"] == 0
+    out = capsys.readouterr().out
+    assert "c1/lp_x: host 25/17" in out and "\nc2/lp_x " in out
 
 
 def test_bench_modal_a_container_that_keeps_taking_the_shard_cannot_loop(bench_modal, tmp_path, monkeypatch):
@@ -815,16 +1027,16 @@ def test_bench_modal_gpu_kinds_together_stay_within_the_gpu_limit(bench_modal, t
 
 
 class _FakeClock:
-    """bench_modal's ``time``: each poll interval (``sleep``) moves the clock an hour on."""
+    """bench_modal's ``time``: each poll interval (``sleep``) moves the clock an hour (or ``hours``) on."""
 
-    def __init__(self):
-        self.now = 0.0
+    def __init__(self, hours=1.0):
+        self.now, self.hours = 0.0, hours
 
     def time(self):
         return self.now
 
     def sleep(self, seconds):
-        self.now += 3600.0
+        self.now += 3600.0 * self.hours
 
     def strftime(self, fmt):
         return "00:00"
@@ -843,15 +1055,33 @@ def test_bench_modal_shards_cancelled_at_the_budget_are_counted_and_billed(bench
     runners = {kind: _FakeRunner({}, active, peak) for kind in bench_modal.CPUS}
     rate = bench_modal.RATES_PER_HOUR["cpu"]
 
-    # Both shards start (each fits an hour of the budget), neither has finished at the next poll
-    # an hour later, when the projected spend (two container-hours) is over the budget.
-    summary = bench_modal._orchestrate(shards, runners, campaign="camp", budget_usd=1.5 * rate,
+    def still_running(self, timeout=None):
+        raise TimeoutError
+
+    monkeypatch.setattr(_FakeCall, "get", still_running)
+
+    # Both shards start (the budget affords an hour of each), and neither has finished two hours
+    # later, when the projected spend (four container-hours) is over the budget.
+    summary = bench_modal._orchestrate(shards, runners, campaign="camp", budget_usd=2.5 * rate,
                                        caps=bench_modal.MAX_IN_FLIGHT)
 
-    assert summary == {"done": 0, "failed": 0, "pending": 0, "cancelled": 2, "spent": pytest.approx(2 * rate)}
+    assert summary == {"done": 0, "failed": 0, "pending": 0, "cancelled": 2, "spent": pytest.approx(4 * rate)}
     assert not active  # both calls were cancelled
-    assert f"finished: done=0 failed=0 pending=0 cancelled=2 spent~${2 * rate:.2f}" in capsys.readouterr().out
+    assert f"finished: done=0 failed=0 pending=0 cancelled=2 spent~${4 * rate:.2f}" in capsys.readouterr().out
     assert bench_modal._exit_status(summary) == 1
+
+
+def test_bench_modal_a_small_budget_starts_only_the_shards_it_can_finish(bench_modal, tmp_path, monkeypatch):
+    # 16 half-hour shards and money for four and a half shard-hours. Tested one by one against the
+    # money spent so far, all 16 would start at once and all be cancelled 17 minutes later.
+    rate = bench_modal.RATES_PER_HOUR["cpu"]
+    shards = bench_modal._prepare_shards([{"name": f"s{i}", "gpu": False} for i in range(16)])
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, {}, clock=_FakeClock(hours=0.5),
+                                 budget_usd=4.5 * rate)
+
+    # Four at a time at most: 4, 2, 1 and 1, each batch once the last one's unused half hours are free again.
+    assert summary == {"done": 8, "failed": 0, "pending": 8, "cancelled": 0, "spent": pytest.approx(4 * rate)}
 
 
 @pytest.mark.parametrize("scripts, budget, want", [
@@ -867,6 +1097,75 @@ def test_bench_modal_exit_status_is_zero_only_when_every_shard_finished(bench_mo
 
     assert {k: summary[k] for k in want} == want
     assert bench_modal._exit_status(summary) == (0 if want["done"] == 2 else 1)
+
+
+class ServiceError(Exception):
+    """As the Modal client's: the call may or may not have reached the server."""
+
+
+@pytest.mark.parametrize("errors, want", [
+    (2, {"done": 3, "pending": 0}),  # a short outage: every shard still runs
+    (100, {"done": 1, "pending": 2}),  # a long one: the running shard finishes and the rest are given up
+])
+def test_bench_modal_a_failure_to_start_a_shard_does_not_end_the_running_ones(bench_modal, tmp_path, monkeypatch,
+                                                                              errors, want):
+    real_spawn, attempts = _FakeRunner.spawn, []
+
+    def spawn(self, campaign, name, *args):
+        attempts.append(name)
+        if 1 < len(attempts) <= 1 + errors:
+            raise ServiceError("unavailable")
+        return real_spawn(self, campaign, name, *args)
+
+    monkeypatch.setattr(_FakeRunner, "spawn", spawn)
+    shards = bench_modal._prepare_shards([{"name": n, "gpu": False} for n in "abc"])
+    rate = bench_modal.RATES_PER_HOUR["cpu"]
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, {}, clock=_FakeClock(hours=0.5))
+
+    assert {k: summary[k] for k in want} == want and summary["failed"] == summary["cancelled"] == 0
+    # A call whose answer was lost may be running unseen: each costs an hour of the budget.
+    failed_calls = min(errors, bench_modal.MAX_SPAWN_ERRORS)
+    assert len(attempts) == want["done"] + failed_calls
+    assert summary["spent"] == pytest.approx((want["done"] * 0.5 + failed_calls) * rate)
+
+
+def test_bench_modal_an_error_that_is_not_transient_still_ends_the_launch(bench_modal, tmp_path, monkeypatch):
+    def spawn(self, *args):
+        raise ValueError("bad config")
+
+    monkeypatch.setattr(_FakeRunner, "spawn", spawn)
+    with pytest.raises(ValueError, match="bad config"):
+        _orchestrate(bench_modal, tmp_path, monkeypatch, bench_modal._prepare_shards([{"name": "a", "gpu": False}]), {})
+
+
+@pytest.mark.parametrize("flags, selected", [
+    ({}, ["lp_a", "lp_b", "qp_a"]),
+    ({"names": "lp_a, qp_a", "big": "lp_b"}, ["lp_a", "qp_a"]),
+    ({"only": "lp_", "exclude": "_b"}, ["lp_a"]),
+    ({"names": "lp_a,lp_c"}, "--names: the spec has no shard named lp_c"),
+    ({"big": "lp_c"}, "--big: the spec has no shard named lp_c"),
+    ({"only": "sdp"}, "no shard of the spec matches"),
+    ({"names": "lp_a", "only": "qp_"}, "no shard of the spec matches"),
+])
+def test_bench_modal_runs_the_named_shards_or_refuses(bench_modal, tmp_path, monkeypatch, flags, selected):
+    main = bench_modal.app.local_entrypoint.return_value.call_args.args[0]
+    spec = tmp_path / "campaign.json"
+    spec.write_text(json.dumps([{"name": n, "gpu": False} for n in ("lp_a", "lp_b", "qp_a")]))
+    ran = []
+
+    def orchestrate(shards, runners, **kwargs):
+        ran.extend(s["name"] for s in shards)
+        return {"done": len(shards), "failed": 0, "pending": 0, "cancelled": 0, "spent": 0.0}
+
+    monkeypatch.setattr(bench_modal, "_orchestrate", orchestrate)
+    if isinstance(selected, str):
+        with pytest.raises(SystemExit, match=selected):
+            main(campaign="camp", spec=str(spec), **flags)
+        assert ran == []
+    else:
+        main(campaign="camp", spec=str(spec), **flags)
+        assert ran == selected
 
 
 @pytest.mark.parametrize("counts, status", [

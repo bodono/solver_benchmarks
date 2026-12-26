@@ -9,17 +9,20 @@ are fetched with ``modal volume get scs-bench-results NAME results/NAME``.
 
 The run ends with ``finished: done=D failed=F pending=P cancelled=C spent~$S``
 and exits with status 0 only when every shard finished (``done``); otherwise
-with status 1. ``failed``: the shard's run exited non-zero, no host of the
-required kind took it within its tries, or too many of its containers were
-lost in a row (``--max-lost-containers``). ``pending``: never started, because
-the budget (``--budget-usd``) could not fund it. ``cancelled``: running when
-the projected spend reached the budget, and stopped then (``spent`` includes
-its time up to that point). Rows a shard committed before it stopped stay on
-the volume.
+with status 1. ``failed``: the shard's run exited non-zero, its solver could
+not be loaded (exit 69), no host of the required kind took it within its
+tries, or too many of its containers were lost in a row
+(``--max-lost-containers``). ``pending``: never started, because the budget
+(``--budget-usd``) could not fund an hour of it next to the running shards, or
+because starting shards kept failing. ``cancelled``: running when the
+projected spend reached the budget, and stopped then (``spent`` includes its
+time up to that point). Rows a shard committed before it stopped stay on the
+volume.
 
 Code and data are kept apart. Every image carries the checkout, harness and
 reader modules (``problem_classes/*.py``) included, and each shard runs from
-it (``--repo-root /root/repo``), so the results' commit is the code that ran.
+it (``--repo-root /root/repo``). Its commit is in each shard's host.txt
+(``harness COMMIT``, with ``(modified)`` when tracked files had local changes).
 The ``scs-bench-data`` volume holds data only: it is mounted at ``/data`` and
 passed as ``--data-root /data/problem_classes``, so it must hold each dataset
 folder the campaign reads under ``problem_classes/``, laid out as in the
@@ -34,7 +37,9 @@ below and any host will do):
 
 ``--threads N``
     OMP, MKL, OpenBLAS and Rayon thread counts of every shard. Default 0: the
-    container's reserved CPU count (4 for CPU kinds, 8 for GPU kinds).
+    container's reserved CPU count (4 for CPU kinds, 8 for GPU kinds). A solver
+    with a thread setting of its own uses the ``threads`` of its config
+    (``make_campaign.py --threads``) instead: give both the same count.
 ``--max-in-flight KIND=N,...``
     Containers of a runner kind at once (defaults in MAX_IN_FLIGHT). A kind
     cannot go above its ceiling in HARD_CAPS, and the GPU kinds together never
@@ -617,8 +622,10 @@ WRONG_HOST_RESULTS_PER_TRY = 3
 # most Modal allowed one out-of-memory input in a run with no requeue.
 MAX_LOST_CONTAINERS = 9
 MAX_POLL_ERRORS = 30  # consecutive transient errors polling one call (about 10 minutes)
+MAX_SPAWN_ERRORS = 5  # consecutive transient errors starting calls, one per poll, before no more shards start
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "RAYON_NUM_THREADS")
 SHARD_TIMEOUT = 20 * 3600
+CHILD_SHUTDOWN_SECONDS = 30.0  # for a shard's `bench run` to stop its worker after a SIGTERM
 
 
 # --- Inside the container ------------------------------------------------------------
@@ -744,9 +751,48 @@ def _lost_containers(host_txt: str, rows: int, since: str = "") -> int:
     return lost
 
 
+def _wait_and_commit(proc: subprocess.Popen, name: str) -> None:
+    """Wait for a shard's `bench run`, committing the volume every two minutes so
+    that a shard cancelled by the budget guard (or a container limit) resumes
+    from its last result."""
+    try:
+        while True:
+            try:
+                proc.wait(timeout=120)
+                return
+            except subprocess.TimeoutExpired:
+                try:
+                    results_vol.commit()
+                except Exception as exc:  # the rows stay on disk for the next commit
+                    print(f"{name}: volume commit failed, trying again in two minutes: {exc!r}", flush=True)
+    except BaseException:
+        # The call was cancelled, for one. Modal keeps the container for other
+        # shards, whose solves must not share its cores with this one's.
+        if proc.poll() is None:
+            proc.terminate()  # `bench run` stops its worker, then exits
+            try:
+                proc.wait(timeout=CHILD_SHUTDOWN_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()  # its worker stops itself when its parent is gone
+                proc.wait()
+        raise
+
+
+def _unavailable_solver(results: Path) -> str:
+    """An error text if `bench run` skipped solves because the solver could not be loaded in this image, else ''.
+
+    `bench run` exits 0 then: on a user's machine a missing solver is no
+    failure, but a shard has only the solver it was started for."""
+    if not results.exists():
+        return ""
+    rows = [json.loads(line) for line in results.read_text().splitlines() if line.strip()]
+    skips = [row for row in rows if (row.get("metadata") or {}).get("skip_reason") == "solver_unavailable"]
+    return f"{len(skips)} of {len(rows)} solves skipped: {str(skips[0].get('error'))[:200]}" if skips else ""
+
+
 def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, threads: int = 0,
          require_cpu: str = "", require_gpu: str = "", max_lost_containers: int = MAX_LOST_CONTAINERS,
-         since: float = 0.0) -> dict:
+         since: float = 0.0, harness: str = "") -> dict:
     # Modal places a container on whatever host type is free (AMD Zen 3 and Zen 4,
     # several Intel generations), and they differ in speed. When a host type is
     # required, a container on another host does nothing, stops taking inputs (so
@@ -765,6 +811,10 @@ def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, 
                 print(f"stop_fetching_inputs failed: {exc!r}", flush=True)
             return {"name": name, "exit": 75, "rows": 0, "seconds": 0.0, "wrong_host": host,
                     "task": os.environ.get("MODAL_TASK_ID", "")}
+    # A container Modal reuses still sees the volume as it was before: without
+    # the rows and host.txt blocks a lost container of this shard committed
+    # since, it would solve those rows again and then overwrite both files.
+    results_vol.reload()
     cfg = Path(f"/tmp/{name}.yaml")
     cfg.write_text(config_yaml)
     run_dir = Path("/results") / campaign / name
@@ -776,8 +826,7 @@ def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, 
 
     # Lost containers of this launch (``since``, the orchestrator's start, in
     # seconds since the epoch), counted across Modal inputs (see
-    # MAX_LOST_CONTAINERS). A container Modal reuses from another shard may see
-    # an older host.txt and count fewer, never more.
+    # MAX_LOST_CONTAINERS).
     host_file = run_dir / "host.txt"
     lost = _lost_containers(host_file.read_text() if host_file.exists() else "", rows_now(),
                             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)))
@@ -801,6 +850,7 @@ def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, 
         fh.write(f"=== container start {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
                  f"task={os.environ.get('MODAL_TASK_ID', '')} rows_before={rows_now()} host={_cpu_family_model()}\n")
         fh.write(f"threads {count}\n")
+        fh.write(f"harness {harness or 'unknown'}\n")
         fh.write(_host_report())
     with (run_dir / "modal_stdout.log").open("w") as out, (run_dir / "modal_stderr.log").open("w") as err:
         # The repository root is the image's checkout: `python -m` puts the
@@ -812,24 +862,20 @@ def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, 
              "--repo-root", "/root/repo", "--data-root", "/data/problem_classes", "--no-stream-output"],
             cwd="/root/repo", env=env, stdout=out, stderr=err, text=True,
         )
-        # Commit the volume every two minutes so that a shard cancelled by the
-        # budget guard (or a container limit) resumes from its last result.
-        while True:
-            try:
-                proc.wait(timeout=120)
-                break
-            except subprocess.TimeoutExpired:
-                results_vol.commit()
+        _wait_and_commit(proc, name)
     with (run_dir / "host.txt").open("a") as fh:
         fh.write(f"=== container end {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
                  f"exit={proc.returncode} rows_after={rows_now()}\n")
     results_vol.commit()
-    return {"name": name, "exit": proc.returncode, "rows": rows_now(), "seconds": round(time.time() - t0, 1)}
+    result = {"name": name, "exit": proc.returncode, "rows": rows_now(), "seconds": round(time.time() - t0, 1)}
+    if proc.returncode == 0 and (error := _unavailable_solver(results)):
+        result.update(exit=69, error=error)
+    return result
 
 
 def _run_kind(kind: str, campaign: str, name: str, config_yaml: str, controls: str) -> dict:
     """``controls``: the JSON of the shard's run controls (threads, require_cpu, require_gpu,
-    max_lost_containers, since)."""
+    harness, max_lost_containers, since)."""
     return _run(campaign, name, config_yaml, CPUS[kind], **json.loads(controls or "{}"))
 
 
@@ -1043,9 +1089,32 @@ def _check_host_requirement(name: str, req_cpu: str, req_gpu: str) -> None:
             raise SystemExit(f"{name}: require_gpu {req_gpu!r} is not 'GPU NAME' or 'GPU NAME|FAMILY/MODEL'")
 
 
+def _harness_commit() -> str:
+    """The commit of this checkout, which the images carry, or '' outside a git checkout."""
+    commit = _command_output(["git", "-C", str(REPO), "rev-parse", "HEAD"]).strip()
+    changed = _command_output(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"]).strip()
+    return f"{commit} (modified)" if commit and changed else commit
+
+
+def _select_shards(shards: list[dict], *, only: str = "", exclude: str = "", names: str = "",
+                   big: str = "") -> list[dict]:
+    """The shards of the spec that the flags select. A name that is in no shard, or a
+    selection of none, is refused: the run would do less than asked and exit with status 0."""
+    known = {s["name"] for s in shards}
+    wanted = {n.strip() for n in names.split(",") if n.strip()}
+    for flag, given in (("--names", wanted), ("--big", {n.strip() for n in big.split(",") if n.strip()})):
+        if given - known:
+            raise SystemExit(f"{flag}: the spec has no shard named {', '.join(sorted(given - known))}")
+    selected = [s for s in shards if only in s["name"] and not (exclude and exclude in s["name"])
+                and (not wanted or s["name"] in wanted)]
+    if not selected:
+        raise SystemExit("no shard of the spec matches --only, --exclude and --names")
+    return selected
+
+
 def _prepare_shards(shards: list[dict], *, cpu_kind: str = "cpu", big: str = "", threads: int = 0,
                     require_cpu: str = "", require_gpu: str = "", scs_python_ref: str = "",
-                    scs_build_threads: str = "", cpo3_ref: str = "") -> list[dict]:
+                    scs_build_threads: str = "", cpo3_ref: str = "", harness: str = "") -> list[dict]:
     """Give each shard its runner kind and its run controls; refuse a spec this run cannot honour."""
     if threads < 0:
         raise SystemExit(f"--threads must be 0 (the reserved cores) or more, got {threads}")
@@ -1078,8 +1147,13 @@ def _prepare_shards(shards: list[dict], *, cpu_kind: str = "cpu", big: str = "",
             if want != scs_build_threads:
                 raise SystemExit(f"{s['name']} needs scs_build_threads {want or '0'}; the images build "
                                  f"SCS_BUILD_THREADS={scs_build_threads or '0'}")
-        s["controls"] = {"threads": threads, "require_cpu": req_cpu, "require_gpu": req_gpu}
+        s["controls"] = {"threads": threads, "require_cpu": req_cpu, "require_gpu": req_gpu, "harness": harness}
     return shards
+
+
+def _is_transient(exc: Exception) -> bool:
+    """A Modal client or API error (deadline exceeded, connection reset) that a retry may not meet again."""
+    return "Deadline" in str(exc) or "Connection" in type(exc).__name__ or "ServiceError" in type(exc).__name__
 
 
 def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_usd: float,
@@ -1092,13 +1166,19 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
     ran, when the projected spend reached the budget), and ``spent`` includes
     the cancelled shards' time.
     """
+    def label(sh: dict) -> str:
+        return f"{sh['campaign']}/{sh['name']}" if sh.get("campaign") else sh["name"]
+
     # Containers count only the lost containers of this launch, so a relaunch
     # (on a larger runner kind, say) tries the shard again.
     lost_limit = {"max_lost_containers": max_lost_containers, "since": time.time()}
     pending = deque(shards)
+    # A shard is known by its campaign and its name: two campaigns of one launch
+    # may use the same names.
     tries: Counter = Counter()  # distinct wrong-host containers per shard
     wrong_results: Counter = Counter()  # every wrong-host result per shard
     seen_tasks: set = set()
+    spawn_errors = 0  # consecutive transient errors starting calls
     poll_errors: Counter = Counter()  # consecutive transient poll errors per call
     running: dict = {}  # call -> (shard, start)
     spent = 0.0
@@ -1123,21 +1203,41 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
                 cancelled += 1
             break
         launched = 0
+        if pending and not running and spawn_errors >= MAX_SPAWN_ERRORS:
+            print(f"NO MORE CALLS: {spawn_errors} errors in a row starting shards; dropping {len(pending)} pending", flush=True)
+            break
         if pending and not running and all(projected + RATES_PER_HOUR[sh["kind"]] > budget_usd for sh in pending):
             print(f"BUDGET: ${budget_usd - projected:.2f} left cannot fund any pending shard for an hour; dropping {len(pending)} pending", flush=True)
             break
-        for _ in range(len(pending)):
+        # Leave headroom: do not start a shard unless the budget affords an hour of
+        # it and of every shard running, or all would start and none would finish.
+        committed = projected + sum(max(0.0, 1 - (time.time() - t0) / 3600) * RATES_PER_HOUR[sh["kind"]]
+                                    for sh, t0 in running.values())
+        for _ in range(len(pending) if spawn_errors < MAX_SPAWN_ERRORS else 0):
             sh = pending[0]
             k = sh["kind"]
-            # leave headroom: do not start a shard the budget could not afford for an hour
             if (in_flight[k] >= caps[k] or (k in GPU_KINDS and gpus >= GPU_LIMIT)
-                    or projected + RATES_PER_HOUR[k] > budget_usd):
+                    or committed + RATES_PER_HOUR[k] > budget_usd):
                 pending.rotate(-1)
                 continue
+            config_yaml = Path(sh["config"]).read_text()
+            try:
+                call = runners[k].spawn(sh.get("campaign") or campaign, sh["name"], config_yaml,
+                                        json.dumps({**sh["controls"], **lost_limit}))
+            except Exception as exc:
+                if not _is_transient(exc):
+                    raise
+                # Raising would end the app and every running shard with it. Modal may
+                # have taken the call although its answer was lost, so an hour is charged.
+                spawn_errors += 1
+                spent += RATES_PER_HOUR[k]
+                print(f"  transient error starting {label(sh)}: {str(exc)[:80]}; will retry "
+                      f"(${RATES_PER_HOUR[k]:.2f} charged in case it started)", flush=True)
+                break
+            spawn_errors = 0
             pending.popleft()
-            call = runners[k].spawn(sh.get("campaign") or campaign, sh["name"], Path(sh["config"]).read_text(),
-                                    json.dumps({**sh["controls"], **lost_limit}))
             running[call] = (sh, time.time())
+            committed += RATES_PER_HOUR[k]
             in_flight[k] += 1
             gpus += k in GPU_KINDS
             launched += 1
@@ -1150,12 +1250,11 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
                 poll_errors.pop(call, None)
                 continue
             except Exception as exc:
-                # Transient Modal client/API errors (deadline exceeded, connection
-                # reset) are not shard failures: the container keeps running.
-                if "Deadline" in str(exc) or "Connection" in type(exc).__name__ or "ServiceError" in type(exc).__name__:
+                # Transient errors are not shard failures: the container keeps running.
+                if _is_transient(exc):
                     poll_errors[call] += 1
                     if poll_errors[call] < MAX_POLL_ERRORS:
-                        print(f"  transient error polling {sh['name']}: {str(exc)[:80]}; will retry", flush=True)
+                        print(f"  transient error polling {label(sh)}: {str(exc)[:80]}; will retry", flush=True)
                         continue
                     # Cancel before giving up, so the container cannot keep running
                     # unseen by the budget guard.
@@ -1172,29 +1271,30 @@ def _orchestrate(shards: list[dict], runners: Mapping, *, campaign: str, budget_
             if r.get("wrong_host"):
                 # A wrong-host container can reject several queued inputs before
                 # its stop takes effect: a try counts once per distinct container.
-                key = (sh["name"], r.get("task") or f"anon{len(seen_tasks)}")
-                if key not in seen_tasks:
-                    seen_tasks.add(key)
-                    tries[sh["name"]] += 1
-                wrong_results[sh["name"]] += 1
+                shard = (sh.get("campaign") or campaign, sh["name"])
+                container = (shard, r.get("task") or f"anon{len(seen_tasks)}")
+                if container not in seen_tasks:
+                    seen_tasks.add(container)
+                    tries[shard] += 1
+                wrong_results[shard] += 1
                 want = sh["controls"]["require_gpu"] or sh["controls"]["require_cpu"]
                 # Also bound the results themselves: a wrong-host container whose
                 # stop did not take effect would keep taking the requeued shard,
                 # adding no new container and so no try, until the budget ran out.
-                if tries[sh["name"]] < max_host_tries and wrong_results[sh["name"]] < WRONG_HOST_RESULTS_PER_TRY * max_host_tries:
+                if tries[shard] < max_host_tries and wrong_results[shard] < WRONG_HOST_RESULTS_PER_TRY * max_host_tries:
                     pending.append(sh)
-                    print(f"  {sh['name']}: host {r['wrong_host']} (task {r.get('task', '')}), not {want}; "
-                          f"queued again (try {tries[sh['name']]})", flush=True)
+                    print(f"  {label(sh)}: host {r['wrong_host']} (task {r.get('task', '')}), not {want}; "
+                          f"queued again (try {tries[shard]})", flush=True)
                     continue
-                r["error"] = (f"no {want} host in {max_host_tries} tries" if tries[sh["name"]] >= max_host_tries
-                              else f"{wrong_results[sh['name']]} wrong-host results from {tries[sh['name']]} "
+                r["error"] = (f"no {want} host in {max_host_tries} tries" if tries[shard] >= max_host_tries
+                              else f"{wrong_results[shard]} wrong-host results from {tries[shard]} "
                                    "containers (a container kept taking the shard)")
             if r.get("exit") == 0:
                 done += 1
             else:
                 failed += 1
             flag = "" if r.get("exit") == 0 else f"  EXIT {r.get('exit')} {r.get('error', '')}"
-            print(f"{r['name']:58s} rows={r.get('rows', 0):4d} {hours * 60:7.1f} min  spent~${spent:7.2f}{flag}", flush=True)
+            print(f"{label(sh):58s} rows={r.get('rows', 0):4d} {hours * 60:7.1f} min  spent~${spent:7.2f}{flag}", flush=True)
         if launched or not running:
             print(f"  [{time.strftime('%H:%M')}] running={len(running)} pending={len(pending)} done={done} failed={failed} "
                   f"spent~${spent:.2f} projected~${projected:.2f}", flush=True)
@@ -1241,18 +1341,12 @@ def main(
         raise SystemExit(f"--max-host-tries must be at least 1, got {max_host_tries}")
     if max_lost_containers < 1:
         raise SystemExit(f"--max-lost-containers must be at least 1, got {max_lost_containers}")
-    shards = json.loads(Path(spec).read_text())
-    if only:
-        shards = [s for s in shards if only in s["name"]]
-    if exclude:
-        shards = [s for s in shards if exclude not in s["name"]]
-    if names:
-        wanted = [n.strip() for n in names.split(",") if n.strip()]
-        shards = [s for s in shards if s["name"] in wanted]
+    shards = _select_shards(json.loads(Path(spec).read_text()), only=only, exclude=exclude, names=names, big=big)
+    harness = _harness_commit()
     shards = _prepare_shards(shards, cpu_kind=cpu_kind, big=big, threads=threads, require_cpu=require_cpu,
                              require_gpu=require_gpu, scs_python_ref=SCS_PYTHON_REF,
-                             scs_build_threads=SCS_BUILD_THREADS, cpo3_ref=CPO3_REF)
-    print(f"scs-python {SCS_PYTHON_REF or '(PyPI scs; GPU image: default branch)'}; "
+                             scs_build_threads=SCS_BUILD_THREADS, cpo3_ref=CPO3_REF, harness=harness)
+    print(f"harness {harness or 'unknown'}; scs-python {SCS_PYTHON_REF or '(PyPI scs; GPU image: default branch)'}; "
           f"cpo3 {CPO3_REF or '(PyPI or CPO3_REPO)'}; "
           f"SCS_BUILD_THREADS={SCS_BUILD_THREADS or '0'}; "
           f"pins {json.dumps(PINS, sort_keys=True) if PINS else '(none)'}; "
