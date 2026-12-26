@@ -65,7 +65,7 @@ from .base import (
     threads_or_default,
     translate_tolerance_aliases,
 )
-from .cone_layout import socp_data
+from .cone_layout import qp_kkt_from_cone, socp_data
 
 _STATUS = {
     "solved": status.OPTIMAL,
@@ -229,7 +229,7 @@ class Cpo3SolverAdapter(SolverAdapter):
             # OSQP's or PIQP's; presolve_time stays on info.
             solve_time_seconds=_maybe_float(getattr(info, "solve_time", None)),
             info=result_info,
-            kkt=_compute_kkt(mapped, solution, p, c, a, b, cone_dict),
+            kkt=_compute_kkt(mapped, solution, problem, p, c, a, b, cone_dict),
         )
 
 
@@ -329,10 +329,12 @@ def _cone_data(cone_problem: dict):
     return socp_data(cone_problem, "cpo3")
 
 
-def _compute_kkt(mapped_status, solution, p, c, a, b, cone_dict):
+def _compute_kkt(mapped_status, solution, problem, p, c, a, b, cone_dict):
     x = getattr(solution, "x", None)
     y = getattr(solution, "y", None)
     s_slack = getattr(solution, "s", None)
+    if problem.kind == QP:
+        return qp_kkt_from_cone(mapped_status, problem.qp, x, y, cone_dict.get("z", 0))
     if mapped_status in status.ANY_FEASIBLE:
         if not finite_point(x, y, s_slack):
             return None

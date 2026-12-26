@@ -165,10 +165,11 @@ def qp_certificate_kkt(mapped: str, P, q, A, l, u, *, farkas=None, ray=None):
 
 
 def split_qp_kkt(mapped: str, qp: dict, x, y):
-    """KKT record for a split-QP adapter (PIQP, ProxQP) from ``x`` and the
-    combined dual ``y``: solution residuals for a status that may carry a
-    point, the certificate checks for infeasibility claims (``y`` a Farkas
-    certificate, ``x`` an unbounded ray: both solvers return their
+    """KKT record for an adapter that splits a QP's rows (PIQP, ProxQP and,
+    through ``cone_layout.qp_kkt_from_cone``, Clarabel, QTQP and cpo3) from
+    ``x`` and the combined dual ``y``: solution residuals for a status that
+    may carry a point, the certificate checks for infeasibility claims (``y``
+    a Farkas certificate, ``x`` an unbounded ray: these solvers return their
     certificate in these vectors), None if the vector is not finite."""
     if mapped in status.ANY_FEASIBLE:
         if not finite_point(x, y):

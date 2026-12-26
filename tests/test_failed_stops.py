@@ -174,6 +174,7 @@ def test_cpo3_numerical_error_is_judged_on_its_point(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "cpo3", module)
     result = _solve("cpo3", _qp(), tmp_path)
     assert result.info["raw_status"] == "numerical_error"
+    assert result.kkt["form"] == "qp"
     _assert_promoted(result, -0.75)
     # A point that is not a solution is not one whatever the stop is called.
     solution.x = np.zeros(2)

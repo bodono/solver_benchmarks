@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import scipy.sparse as sp
 
-from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
 from solver_benchmarks.core.atomic import atomic_write_text
 from solver_benchmarks.core.problem import QP, ProblemData
@@ -40,6 +39,7 @@ from .base import (
     translate_tolerance_aliases,
     version_tuple,
 )
+from .cone_layout import qp_kkt_from_cone
 
 # QTQP 0.0.7+ takes Clarabel-style tolerances; these are the defaults of its
 # solve() signature (checked on qtqp 0.0.7).
@@ -195,15 +195,10 @@ class QTQPSolverAdapter(SolverAdapter):
             raw_status,
             hit_iteration_limit=_hit_iteration_limit(solver, iterations, solve_kwargs, sig),
         )
-        cone_dict: dict = {}
-        if z:
-            cone_dict["z"] = int(z)
-        if a.shape[0] - z:
-            cone_dict["l"] = int(a.shape[0] - z)
         # An "unfinished" solution holds only where qtqp would have started.
-        kkt_dict = (
-            None if str(raw_status) == "unfinished"
-            else _compute_kkt(mapped, solution, p, c, a, b, cone_dict)
+        returned = None if str(raw_status) == "unfinished" else mapped
+        kkt_dict = qp_kkt_from_cone(
+            returned, qp, getattr(solution, "x", None), getattr(solution, "y", None), int(z)
         )
         result_info = {"raw_status": raw_status, **info, "threads": None}
         mark_time_limit_ignored(result_info, time_limit)
@@ -323,25 +318,6 @@ def _hit_iteration_limit(solver, iterations, solve_kwargs, signature) -> bool:
     if isinstance(last_attempt, int):
         return last_attempt + 1 >= int(max_iter)
     return iterations is not None and iterations >= int(max_iter)
-
-
-def _compute_kkt(mapped_status, solution, p, c, a, b, cone_dict):
-    x = getattr(solution, "x", None)
-    y = getattr(solution, "y", None)
-    s_slack = getattr(solution, "s", None)
-    if x is None:
-        return None
-    if mapped_status in status.ANY_FEASIBLE:
-        if not finite_point(x, y, s_slack):
-            return None
-        return kkt.cone_residuals(p, c, a, b, cone_dict, x, y, s_slack)
-    if mapped_status in {status.PRIMAL_INFEASIBLE, status.PRIMAL_INFEASIBLE_INACCURATE}:
-        if y is None:
-            return None
-        return kkt.cone_primal_infeasibility_cert(a, b, cone_dict, y)
-    if mapped_status in {status.DUAL_INFEASIBLE, status.DUAL_INFEASIBLE_INACCURATE}:
-        return kkt.cone_dual_infeasibility_cert(p, c, a, cone_dict, x)
-    return None
 
 
 # qtqp 0.0.7 replaced ``atol``/``rtol`` with Clarabel-style termination

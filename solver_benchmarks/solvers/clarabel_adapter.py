@@ -63,6 +63,7 @@ from .base import (
     threads_or_default,
     translate_tolerance_aliases,
 )
+from .cone_layout import qp_kkt_from_cone
 
 # Clarabel's defaults (DefaultSettings, checked on clarabel 0.11.1): feasibility
 # and absolute and relative gap tolerances.
@@ -276,13 +277,15 @@ def _compute_kkt(mapped_status, solution, problem, p, q, a, b, cone_dict):
     s_slack = getattr(solution, "s", None)
     if x is None:
         return None
+    if problem.kind == QP:
+        return qp_kkt_from_cone(mapped_status, problem.qp, x, y, cone_dict.get("z", 0))
 
     # Clarabel returns y, s in row-major lower PSD ordering and the matrices
     # ``a``/``b`` passed in were already permuted to that ordering. The KKT
-    # helpers expect canonical (col-major lower) layout, so for cone problems
-    # with PSD blocks we rebuild the canonical ``a``/``b`` from the original
+    # helpers expect canonical (col-major lower) layout, so for problems with
+    # PSD blocks we rebuild the canonical ``a``/``b`` from the original
     # problem and permute Clarabel's ``y``/``s`` back.
-    if problem.kind == CONE and "s" in cone_dict:
+    if "s" in cone_dict:
         a_canonical = sp.csc_matrix(problem.cone["A"])
         b_canonical = np.asarray(problem.cone["b"], dtype=float)
         a_for_kkt = a_canonical

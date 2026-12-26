@@ -10,6 +10,8 @@ from solver_benchmarks.core.problem import as_list, cone_items_in_row_order, con
 from solver_benchmarks.core.result import SolverResult
 from solver_benchmarks.transforms.cones import split_qp_bounds
 
+from .qp_split import split_qp_kkt
+
 
 def socp_data(cone_problem: dict, solver: str):
     """Normalize zero, nonnegative and SOC blocks without reordering their rows."""
@@ -93,6 +95,23 @@ def qp_dual_in_native_order(qp, y_eq, z_ineq, n_eq):
     if fl_rows.size:
         y[fl_rows] += -z_arr[cursor : cursor + fl_rows.size]
     return y
+
+
+def qp_kkt_from_cone(mapped, qp, x, y, n_eq):
+    """KKT record of a QP solved through ``qp_to_nonnegative_cone``, from the
+    solver's ``x`` and its stacked multipliers ``y`` (``n_eq`` equality rows,
+    then the inequalities).
+
+    The multipliers go back to the QP's own rows, so that the point is held to
+    the test of every other QP solver. Judged as a cone problem it would not
+    be: a two-sided row then has a multiplier per side, and where both are
+    large the part they share adds ``(u - l) min(z_u, z_l)`` to the duality
+    gap, which can cancel a large negative one.
+    """
+    if y is not None:
+        y = np.asarray(y, dtype=float)
+        y = qp_dual_in_native_order(qp, y[:n_eq], y[n_eq:], n_eq)
+    return split_qp_kkt(mapped, qp, x, y)
 
 
 def psd_triangle_to_full(dim: int) -> sp.csc_matrix:
