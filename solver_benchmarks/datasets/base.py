@@ -286,7 +286,8 @@ class Dataset(ABC):
                 f"{path} does not exist, and this install of solver_benchmarks has no bundled "
                 "data: the data ships with the repository. Install with `pip install -e .` from "
                 "a clone, or pass --repo-root naming a checkout or --data-root naming a data "
-                "directory (repo_root= / data_root= in Python)."
+                "directory (--option data_root=PATH for bench list and bench data; repo_root= / "
+                "data_root= in Python)."
             )
         return path
 

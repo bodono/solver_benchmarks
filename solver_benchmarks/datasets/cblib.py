@@ -43,7 +43,7 @@ class UnsupportedCBFError(ValueError):
 
 class CBLIBDataset(Dataset):
     dataset_id = "cblib"
-    description = "CBLIB continuous linear/SOC subset in CBF format."
+    description = "CBLIB continuous linear, second-order and exponential cone subset in CBF format."
     data_source = "external download from https://cblib.zib.de/download/all/"
     prepare_command = "python scripts/prepare_cblib.py"
     automatic_download = True

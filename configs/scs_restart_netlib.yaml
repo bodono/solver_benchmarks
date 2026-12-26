@@ -2,7 +2,8 @@
 # the released solvers from the package extras, those arms are not run: their
 # settings are rejected, so the run finishes the other arms and exits with an
 # error naming them (remove those arms for a clean exit). See
-# configs/README.md.
+# configs/README.md. scs_restart_pr is rejected with such a build too: it sets
+# alpha to 2, and the SCS adapter accepts alpha only in (0, 2).
 run:
   dataset: netlib
   output_dir: results

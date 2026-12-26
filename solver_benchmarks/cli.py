@@ -190,7 +190,7 @@ def data_status_cmd(
             else status.prepare_command or ""
         )
         click.echo(
-            f"{status.dataset}\t{marker}\t{status.problem_count}\t"
+            f"{name}\t{marker}\t{status.problem_count}\t"
             f"{path}\t{status.source}\t{command}\t{status.message}"
         )
 
