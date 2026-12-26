@@ -477,6 +477,7 @@ def test_the_certificate_summary_is_the_same_for_a_run_and_its_verified_copy(tmp
         _row("good", inaccurate, _cert(1e-9), **infeasible),
         _row("unknown_proof", inaccurate, _cert(1e-9)),
         _row("none", inaccurate, None, **infeasible),
+        _row("other_kind", inaccurate, {**_cert(1e-9), "certificate": "dual_infeasible"}, **infeasible),
     ]
     run = _write_run(tmp_path / "run", rows)
     kkt_verify(run, tmp_path / "copy")
@@ -484,12 +485,12 @@ def test_the_certificate_summary_is_the_same_for_a_run_and_its_verified_copy(tmp
         df = load_results(path)
         certificate = _by_problem(df)["verify.certificate"].to_dict()
         assert [name for name, value in certificate.items() if value is False] == [
-            "infinite", "fails", "ruled_out", "no_proof", "ruled_out_accurate"], path
+            "infinite", "fails", "ruled_out", "no_proof", "ruled_out_accurate", "other_kind"], path
         assert certificate["good"] is True
         assert pd.isna(certificate["unknown_proof"]) and pd.isna(certificate["none"])
         summary = kkt_certificate_summary(df).iloc[0]
         assert (summary["cert_count"], summary["cert_valid"], summary["cert_invalid"], summary["cert_unknown"]) == (
-            7, 1, 5, 1), path
+            8, 1, 6, 1), path
 
 
 def test_the_certificate_summary_of_a_copy_without_the_decision_reads_its_verdicts(tmp_path):
