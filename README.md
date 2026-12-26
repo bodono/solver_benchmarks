@@ -1931,9 +1931,9 @@ verification, and `verification_summary.csv` is counted after it: `late`
 counts the claims verification kept or promoted that the late rule then made
 failures, and `kept`, `promoted` and `unverified` leave them out. A problem a
 solver has no row for counts as a failure of that solver. When the manifest
-does not exclude it, most often because a shard stopped early, a warning names
-the solver and the problems and `missing` counts them: finish the shard before
-using the figure (`bench missing` lists what is left). A figure
+does not exclude it, because a shard stopped early or none had it, a warning
+names the solver and the problems and `missing` counts them: solve them before
+using the figure (`bench missing` lists those a shard planned). A figure
 compares solvers at one accuracy, so a series `--use-run` takes from another
 tolerance's run (an interior-point solver at its `1e-6` run in the `1e-4`
 figures) is verified at ten times the figure's tolerance tag, as the

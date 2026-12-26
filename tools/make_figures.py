@@ -44,9 +44,9 @@ series shown in another tolerance's figure.
 
 A problem a solver has no row for is charged to it as a failure, never
 dropped for that solver alone. Unless the run's manifest excludes the problem
-for that solver, its shard most likely stopped early: stderr names the solver
-and the problems, ``verification_summary.csv`` counts them (``missing``), and
-the shard should be finished before the figures are used.
+for that solver, its shard stopped early or never had it: stderr names the
+solver and the problems, ``verification_summary.csv`` counts them
+(``missing``), and they should be solved before the figures are used.
 
 Usage:
   python tools/make_figures.py OUT_DIR qp=results/qp_merged lp=... [--tol-tag 1e-4]
@@ -323,8 +323,8 @@ def missing_problems(df: pd.DataFrame, excluded: Callable[[str, str, str], bool]
                      source_ids: Mapping[str, str] = MappingProxyType({})) -> dict[str, list[str]]:
     """By solver id, the problems of ``df`` (the rows of one figure) that it
     has no row for and that ``excluded`` does not say were left out for it:
-    solves its shard never reached. ``source_ids`` gives the id in the run of
-    a series shown under another."""
+    solves its shard never reached or never had. ``source_ids`` gives the id in
+    the run of a series shown under another."""
     problems = set(zip(df["dataset"], df["problem"], strict=True))
     return {
         str(solver_id): sorted(f"{dataset}/{problem}"
@@ -1151,9 +1151,9 @@ def main() -> None:
                     more = f" and {len(names) - MISSING_NAMED} more" if len(names) > MISSING_NAMED else ""
                     print(f"warning: {family} {tag}: {source_ids.get(solver_id, solver_id)} has no row for "
                           f"{len(names)} of the {n_all} problems, each charged to it as a failure, and the run's "
-                          f"manifest does not exclude them: {', '.join(names[:MISSING_NAMED])}{more}. `bench "
-                          f"missing {run_dir}` lists the solves its shards did not finish; resume them before using "
-                          "the figure",
+                          f"manifest does not exclude them: {', '.join(names[:MISSING_NAMED])}{more}. Its "
+                          "shards stopped early or never had them: solve them before using the figure (`bench "
+                          f"missing {run_dir}` lists those a shard planned)",
                           file=sys.stderr)
             title = f"{sets_title(family, sub)}, tolerance {tag}, {n_all} problems"
             plot_profile(sub, title, args.out_dir / f"{family}_{tag}_profile.png")

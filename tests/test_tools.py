@@ -2000,8 +2000,8 @@ def _run_figures(make_figures, monkeypatch, out: Path, *args) -> pd.DataFrame:
 
 def test_make_figures_names_the_problems_a_shard_never_reached(make_figures, tmp_path, monkeypatch, capsys):
     """Every problem without a row is a failure, for a deliberate exclusion
-    and for a shard that stopped early alike; only the second is an accident,
-    and it is reported with its count and names."""
+    and for a shard that stopped early or never had it alike; only an
+    exclusion is not reported with its count and names."""
     from solver_benchmarks.analysis.derive import merge_runs
 
     problems = ["a", "b", "c", "d"]
@@ -2021,7 +2021,9 @@ def test_make_figures_names_the_problems_a_shard_never_reached(make_figures, tmp
                 shard("clarabel", "clarabel_1e-6", "clarabel", ["a", "b"], exclude=["c", "d"]),
                 shard("clarabel_d", "clarabel_1e-6", "clarabel", [], include=["d"]),
                 # stopped after its first problem
-                shard("scs", "scs_cpu_1e-4", "scs", ["a"])], merged)
+                shard("scs", "scs_cpu_1e-4", "scs", ["a"]),
+                # never given d, so `bench missing` does not list it
+                shard("sdpa", "sdpa_1e-4", "sdpa", ["a", "b", "c"], include=["a", "b", "c"])], merged)
 
     out = tmp_path / "figs"
     rows = _run_figures(make_figures, monkeypatch, out, f"sdp={merged}", "--verify-tol", "1e-3", "--tol-tag", "1e-4",
@@ -2032,10 +2034,12 @@ def test_make_figures_names_the_problems_a_shard_never_reached(make_figures, tmp
     assert "sdplib/b, sdplib/c, sdplib/d" in err
     assert "clarabel_1e-6 has no row for 1 of the 4 problems" in err
     assert "manifest does not exclude them: sdplib/d." in err
+    assert "sdpa_1e-4 has no row for 1 of the 4 problems" in err
+    assert f"`bench missing {merged}` lists those a shard planned" in err
     assert "cvxopt_1e-4 has no row" not in err
     # The scoring is the same for both kinds: all four problems count for every solver.
     assert rows["failure_count"].to_dict() == {("sdp", "1e-4", "cvxopt_1e-4"): 0, ("sdp", "1e-4", "clarabel_1e-4"): 2,
-                                               ("sdp", "1e-4", "scs_cpu_1e-4"): 3}
+                                               ("sdp", "1e-4", "scs_cpu_1e-4"): 3, ("sdp", "1e-4", "sdpa_1e-4"): 1}
     missing = pd.read_csv(out / "verification_summary.csv").set_index("solver_id")["missing"]
     assert missing["scs_cpu_1e-4"] == 3 and missing["cvxopt_1e-4"] == 0
 
