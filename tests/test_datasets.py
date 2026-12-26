@@ -254,7 +254,7 @@ def test_validate_gzip_payload_rejects_truncated_archive():
 
     import pytest
 
-    from solver_benchmarks.datasets.base import validate_gzip_payload
+    from solver_benchmarks.datasets.download import validate_gzip_payload
 
     full = _gzip.compress(b"hello world" * 100)
     # Drop the trailing CRC32+ISIZE (8 bytes) so the EOF marker is missing.
@@ -266,7 +266,7 @@ def test_validate_gzip_payload_rejects_truncated_archive():
 def test_validate_gzip_payload_accepts_well_formed_archive():
     import gzip as _gzip
 
-    from solver_benchmarks.datasets.base import validate_gzip_payload
+    from solver_benchmarks.datasets.download import validate_gzip_payload
 
     # No exception expected.
     validate_gzip_payload(_gzip.compress(b"hello"))
@@ -286,24 +286,7 @@ def test_cblib_download_does_not_atomically_commit_truncated_gzip(
     full = _gzip.compress(b"\n".join([b"VER", b"1", b"OBJSENSE", b"MIN"]))
     truncated = full[:-4]
 
-    class _FakeResponse:
-        def __init__(self, payload: bytes) -> None:
-            self._payload = payload
-
-        def read(self):
-            return self._payload
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda *args, **kwargs: _FakeResponse(truncated),
-    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(truncated))
     with pytest.raises((EOFError, OSError)):
         cblib_module.download_cblib_problem("never_committed", folder)
     # No file was written at the cache target.
@@ -1538,19 +1521,10 @@ def test_miplib_prepare_without_network_uses_the_local_instances(monkeypatch, tm
         empty.prepare_data()
 
 
-class _FakeResponse:
+class _FakeResponse(io.BytesIO):
     def __init__(self, body=b"", headers=None):
-        self._body = body
+        super().__init__(body)
         self.headers = headers or {}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def read(self):
-        return self._body
 
 
 def test_miplib_download_keeps_only_a_complete_gzip_payload(monkeypatch, tmp_path: Path):

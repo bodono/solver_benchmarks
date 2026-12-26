@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import gzip
-import re
-import urllib.request
+import urllib.error
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -20,8 +19,8 @@ from .base import (
     atomic_write_bytes,
     group_problem_files,
     loadmat,
-    validate_gzip_payload,
 )
+from .download import linked_files, prepare_each, read_url, validate_gzip_payload
 
 DIMACS_BASE_URL = "https://archive.dimacs.rutgers.edu/Challenges/Seventh/Instances"
 DIMACS_DEFAULT_SUBSET = ("nb", "filter48_socp", "qssp30")
@@ -109,8 +108,7 @@ class DIMACSDataset(Dataset):
     ) -> None:
         names = dimacs_remote_problem_names() if all_problems else list(problem_names or DIMACS_DEFAULT_SUBSET)
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            _download_dimacs_problem(name, self.folder)
+        prepare_each(names, lambda name: _download_dimacs_problem(name, self.folder))
 
 
 def _read_dimacs(path: Path) -> dict:
@@ -256,10 +254,8 @@ def _psd_triangle_rows(
 
 
 def dimacs_remote_problem_names() -> list[str]:
-    with urllib.request.urlopen(f"{DIMACS_BASE_URL}/", timeout=30) as response:
-        html = response.read().decode("utf-8", "replace")
-    filenames = re.findall(r'href="([^"]+\.mat\.gz)"', html)
-    return sorted({filename[: -len(".mat.gz")] for filename in filenames})
+    page = read_url(f"{DIMACS_BASE_URL}/", timeout=30)
+    return [name.removesuffix(".mat.gz") for name in linked_files(page, "DIMACS", ".mat.gz")]
 
 
 def _download_dimacs_problem(name: str, folder: Path) -> Path:
@@ -278,19 +274,13 @@ def _download_dimacs_problem(name: str, folder: Path) -> Path:
         # leave a corrupt file at `target`.
         atomic_write_bytes(target, bundled.read_bytes())
         return target
-    last_error = None
-    url = f"{DIMACS_BASE_URL}/{stem}.mat.gz"
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            content = response.read()
-        # Validate the full gzip stream (CRC + EOF marker), not just
-        # the header — see datasets/base.py for the rationale.
+        content = read_url(f"{DIMACS_BASE_URL}/{stem}.mat.gz", timeout=60)
         validate_gzip_payload(content)
-        atomic_write_bytes(target, content)
-        return target
-    except OSError as exc:
-        last_error = exc
-    raise RuntimeError(f"Could not download DIMACS problem {name!r}: {last_error}")
+    except (urllib.error.URLError, gzip.BadGzipFile) as exc:
+        raise RuntimeError(f"Could not download DIMACS problem {name!r}: {exc}") from exc
+    atomic_write_bytes(target, content)
+    return target
 
 
 def _bundled_dimacs_problem(stem: str) -> Path | None:

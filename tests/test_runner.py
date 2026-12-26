@@ -1,7 +1,9 @@
+import io
 import json
 import math
 import re
 import sys
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2714,21 +2716,11 @@ def test_a_libsvm_include_outside_the_default_six_says_how_to_select_it(
     urls: list[str] = []
     monkeypatch.setattr(runner, "_run_subprocess", _fake_worker(calls=calls))
 
-    class _Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return b"+1 1:0.5\n-1 1:1.5\n"
-
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _Response()
+        return io.BytesIO(b"+1 1:0.5\n-1 1:1.5\n")
 
-    monkeypatch.setattr(libsvm_module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     folder = tmp_path / "data" / "libsvm_data"
     folder.mkdir(parents=True)
     (folder / "heart.libsvm").write_text("+1 1:0.5\n-1 1:1.5\n")

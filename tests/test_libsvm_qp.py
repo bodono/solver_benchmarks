@@ -8,6 +8,8 @@ download, and the registry registration.
 
 from __future__ import annotations
 
+import io
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -541,24 +543,11 @@ def test_preparing_an_included_problem_downloads_its_data_set(monkeypatch, tmp_p
 
     urls = []
 
-    class _Response:
-        def __init__(self, body):
-            self.body = body
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return self.body
-
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _Response(b"+1 1:0.5 2:1.0\n-1 1:1.5\n")
+        return io.BytesIO(b"+1 1:0.5 2:1.0\n-1 1:1.5\n")
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     config = parse_run_config(
         {
             "run": {
@@ -578,20 +567,6 @@ def test_preparing_an_included_problem_downloads_its_data_set(monkeypatch, tmp_p
     assert [spec.name for spec in dataset.list_problems()] == ["svm_dual_a1a"]
 
 
-class _FakeResponse:
-    def __init__(self, body: bytes):
-        self.body = body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def read(self):
-        return self.body
-
-
 def test_download_keeps_a_name_with_parent_components_inside_the_folder(monkeypatch, tmp_path: Path):
     from solver_benchmarks.datasets import libsvm_qp as module
 
@@ -599,9 +574,9 @@ def test_download_keeps_a_name_with_parent_components_inside_the_folder(monkeypa
 
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _FakeResponse(b"+1 1:0.5 2:1\n-1 1:0.1\n")
+        return io.BytesIO(b"+1 1:0.5 2:1\n-1 1:0.1\n")
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     folder = tmp_path / "data" / "problem_classes" / "libsvm_data"
     folder.mkdir(parents=True)
 
@@ -620,9 +595,9 @@ def test_download_does_not_follow_a_url_given_as_the_name(monkeypatch, tmp_path:
 
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _FakeResponse(b"+1 1:0.5 2:1\n-1 1:0.1\n")
+        return io.BytesIO(b"+1 1:0.5 2:1\n-1 1:0.1\n")
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     folder = tmp_path / "libsvm_data"
     folder.mkdir()
 

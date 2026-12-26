@@ -50,7 +50,7 @@ def _adapters_and_loaders(modules: set[str]) -> set[str]:
         name for name in modules
         if (name.startswith("solver_benchmarks.solvers.") and name.endswith("_adapter"))
         or (name.startswith("solver_benchmarks.datasets.")
-            and name.rsplit(".", 1)[1] not in {"base", "registry"})
+            and name.rsplit(".", 1)[1] not in {"base", "download", "registry"})
     }
 
 

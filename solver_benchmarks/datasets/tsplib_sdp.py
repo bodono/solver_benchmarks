@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import gzip
 import math
-import urllib.request
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -39,8 +38,8 @@ from .base import (
     atomic_write_bytes,
     group_problem_files,
     normalize_name_subset,
-    validate_gzip_payload,
 )
+from .download import prepare_each, read_url, validate_gzip_payload
 
 # Tracks the mirror's master branch, not a pinned commit.
 TSPLIB_BASE_URL = "https://raw.githubusercontent.com/mastqe/tsplib/master"
@@ -150,8 +149,7 @@ class TSPLIBSDPDataset(Dataset):
             names = list(TSPLIB_DEFAULT_SUBSET)
         del all_problems  # ``all`` would require remote enumeration.
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            download_tsplib_instance(name, self.folder)
+        prepare_each(names, lambda name: download_tsplib_instance(name, self.folder))
 
 
 def download_tsplib_instance(name: str, folder: Path) -> Path:
@@ -165,9 +163,7 @@ def download_tsplib_instance(name: str, folder: Path) -> Path:
     target = folder / Path(remote_filename).name
     if target.exists():
         return target
-    url = f"{TSPLIB_BASE_URL}/{remote_filename}"
-    with urllib.request.urlopen(url, timeout=120) as response:
-        body = response.read()
+    body = read_url(f"{TSPLIB_BASE_URL}/{remote_filename}", timeout=120)
     text_body = body
     if remote_filename.endswith(".gz"):
         validate_gzip_payload(body)

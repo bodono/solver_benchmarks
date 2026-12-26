@@ -23,7 +23,6 @@ from __future__ import annotations
 import gzip
 import io
 import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -38,8 +37,8 @@ from .base import (
     atomic_write_bytes,
     group_problem_files,
     normalize_name_subset,
-    validate_gzip_payload,
 )
+from .download import prepare_each, read_url, validate_gzip_payload
 
 MITTELMANN_SDP_BASE_URL = "https://plato.asu.edu/ftp/sdp"
 KOCVARA_SDP_BASE_URL = "https://web.mat.bham.ac.uk/kocvara/pennon/problems"
@@ -164,8 +163,7 @@ class MittelmannSDPDataset(Dataset):
         # Mittelmann's collection is curated, not enumerable.
         del all_problems
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            download_mittelmann_sdp_problem(name, self.folder)
+        prepare_each(names, lambda name: download_mittelmann_sdp_problem(name, self.folder))
 
 
 def download_mittelmann_sdp_problem(name: str, folder: Path) -> Path:
@@ -208,9 +206,8 @@ def _download_url_bytes_with_retries(
     last_error: BaseException | None = None
     for _ in range(attempts):
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as response:
-                return response.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            return read_url(url, timeout=timeout)
+        except urllib.error.URLError as exc:
             last_error = exc
     raise RuntimeError(f"Could not download {url!r}: {last_error}")
 

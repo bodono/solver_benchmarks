@@ -206,10 +206,16 @@ are prepared explicitly. The convention is:
   `tsplib_sdp`, `dc_opf` and `libsvm_qp`). Otherwise the dataset's small
   default subset is prepared. Requested problems that are already present are
   not requested again, and a failed preparation stops the run with an error
-  naming the dataset.
+  naming the dataset and each problem that failed.
 - `bench data prepare DATASET` downloads or extracts a small default subset.
 - `bench data prepare DATASET --problem NAME` prepares one or more named problems.
 - `bench data prepare DATASET --all` opts into the largest known source for that dataset.
+  An index that names no problem (a maintenance page, say) is an error.
+- A problem that cannot be downloaded does not keep the others from being
+  prepared: the command goes on, then fails naming each problem that is
+  missing and why. A full disk stops it at once. An empty or damaged download
+  is never cached; one cut short is caught by the length the server announced
+  or by the end of the file format.
 - Prepared files are cached under `problem_classes/<dataset>_data` or the
   dataset-specific cache directory and reused by later runs.
 
@@ -265,8 +271,6 @@ older version saved with an `.mps` suffix, on which every solve fails, is
 repaired by `bench data prepare mittelmann --problem NAME`; `--prepare-data`
 does not do it, as it leaves problems that are already there alone.
 Already cached standard MPS files are reused without a full validation parse.
-An empty remote index is an error for `mittelmann --all`; the default
-preparation command intentionally downloads only `qap15`.
 
 SDPLIB is different from the download-backed datasets above: the maintained
 adapter reads converted `.jld2` files, or extracts them from
@@ -333,10 +337,10 @@ index. MIPLIB `--all` follows the official MIPLIB 2017 benchmark v2 instance
 list, and `bench data prepare miplib --option max_size_mb=5` downloads only
 benchmark instances whose compressed `.mps.gz` file is at most 5 MB: an
 instance already on disk is sized there, and only the missing ones are asked
-for by HEAD request. When the benchmark index cannot be fetched but instances
-are on disk, those are used, with a warning. QPLIB `--all` uses
-`list_convex_qps.txt` from the data folder, else the one bundled in
-`problem_classes/qplib_data`.
+for by HEAD request. When the benchmark index cannot be fetched, or names no
+instance, but instances are on disk, those are used, with a warning. QPLIB
+`--all` uses `list_convex_qps.txt` from the data folder, else the one bundled
+in `problem_classes/qplib_data`.
 
 Benchmark runs can opt into preparation:
 
