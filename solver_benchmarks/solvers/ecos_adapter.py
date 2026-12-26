@@ -260,12 +260,11 @@ class ECOSSolverAdapter(SolverAdapter):
                 objective = None
         else:
             objective = _maybe_float(info.get("pcost"))
-        # ECOS_FATAL is a failure before the first iteration: its vectors are
-        # not an iterate.
-        kkt_dict = (
-            None if _exit_flag(info) == _ECOS_FATAL
-            else _compute_kkt(problem, mapped, raw, cone_dict, socp_state=socp_state)
-        )
+        # The exit flag says what the vectors are: at max_iters they may be a
+        # "close to" certificate, and ECOS_FATAL is a failure before the first
+        # iteration, which leaves no iterate.
+        returned = None if _exit_flag(info) == _ECOS_FATAL else _map_ecos_status(info)
+        kkt_dict = _compute_kkt(problem, returned, raw, cone_dict, socp_state=socp_state)
 
         return SolverResult(
             status=mapped,

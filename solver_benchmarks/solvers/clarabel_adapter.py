@@ -179,11 +179,11 @@ class ClarabelSolverAdapter(SolverAdapter):
             hit_iteration_limit=_at_least(getattr(solution, "iterations", None), settings.max_iter),
             hit_time_limit=_at_least(getattr(solution, "solve_time", None), settings.time_limit),
         )
-        # An "Unsolved" solution holds only where Clarabel would have started.
-        kkt_dict = (
-            None if str(solution.status) == "Unsolved"
-            else _compute_kkt(mapped, solution, problem, p, q, a, b, cone_dict)
-        )
+        # Clarabel's own status says what its vectors are: at a limit they may
+        # be an "Almost" certificate, and an "Unsolved" solution holds only
+        # where it would have started.
+        returned = None if str(solution.status) == "Unsolved" else _map_clarabel_status(str(solution.status))
+        kkt_dict = _compute_kkt(returned, solution, problem, p, q, a, b, cone_dict)
         info: dict = {
             "raw_status": str(solution.status),
             "r_prim": getattr(solution, "r_prim", None),

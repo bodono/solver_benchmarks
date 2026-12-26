@@ -351,6 +351,83 @@ def test_piqp_certificate_is_verified(make, claim, corrupt, monkeypatch, tmp_pat
         assert (verdict.verdict, verdict.status) == ("demoted", f"{claim}_inaccurate")
 
 
+# ---------------------------------------------------------------------------
+# A limit stop that holds a certificate (an inaccurate one, by the solver's
+# reduced tolerances): the row keeps the limit as its status, and its record
+# must hold the certificate, not the certificate's residuals as a solution.
+# Which cap leaves one depends on the release, so each library solves the
+# problem and its answer is relabelled as such a stop.
+
+LIMIT_STOP_CLAIMS = [
+    pytest.param(_infeasible_lp, status.PRIMAL_INFEASIBLE, id="infeasible"),
+    pytest.param(_unbounded_lp, status.DUAL_INFEASIBLE, id="unbounded"),
+]
+
+
+def _scs_limit_stop(monkeypatch, claim):
+    import scs
+
+    real = scs.solve
+    code, text = (-7, "infeasible") if claim == status.PRIMAL_INFEASIBLE else (-6, "unbounded")
+
+    def solve(data, cone, **settings):
+        raw = real(data, cone, **settings)
+        limit = {"status_val": code, "status": f"{text} (inaccurate - reached max_iters)"}
+        return {**raw, "info": {**raw["info"], **limit}}
+
+    monkeypatch.setattr(scs, "solve", solve)
+
+
+def _ecos_limit_stop(monkeypatch, claim):
+    import ecos
+
+    real = ecos.solve
+    flag = 11 if claim == status.PRIMAL_INFEASIBLE else 12
+
+    def solve(*args, **kwargs):
+        raw = real(*args, **kwargs)
+        return {**raw, "info": {**raw["info"], "exitFlag": flag, "iter": 100}}
+
+    monkeypatch.setattr(ecos, "solve", solve)
+
+
+def _clarabel_limit_stop(monkeypatch, claim):
+    import clarabel
+
+    real = clarabel.DefaultSolver
+    raw_status = "AlmostPrimalInfeasible" if claim == status.PRIMAL_INFEASIBLE else "AlmostDualInfeasible"
+
+    class Solver:
+        def __init__(self, *args):
+            self._solver = real(*args)
+
+        def solve(self):
+            solution = self._solver.solve()
+            return types.SimpleNamespace(status=raw_status, x=solution.x, z=solution.z, s=solution.s,
+                                         obj_val=solution.obj_val, iterations=200, solve_time=solution.solve_time)
+
+    monkeypatch.setattr(clarabel, "DefaultSolver", Solver)
+
+
+@pytest.mark.parametrize("make, claim", LIMIT_STOP_CLAIMS)
+@pytest.mark.parametrize("name, stop_at_limit, settings", [
+    ("scs", _scs_limit_stop, {"verbose": False}),
+    ("ecos", _ecos_limit_stop, {"verbose": False, "max_iters": 100}),
+    ("clarabel", _clarabel_limit_stop, {"verbose": False, "max_iter": 200}),
+])
+def test_a_limit_stop_keeps_the_certificate_it_returned(
+    name, stop_at_limit, settings, make, claim, monkeypatch, tmp_path
+):
+    adapter = _adapter(name, settings)
+    stop_at_limit(monkeypatch, claim)
+    result = adapter.solve(_problem(make()), tmp_path)
+    assert result.status == status.MAX_ITER_REACHED
+    assert result.kkt["certificate"] == claim and "primal_res_rel" not in result.kkt
+    view = {"status": result.status, "kkt": result.kkt, "expected_status": KNOWN_OUTCOME[claim]}
+    verdict = classify(view, tolerance=lambda: BUG_TOL)
+    assert (verdict.verdict, verdict.status) == ("promoted", claim), verdict.reason
+
+
 PROXQP_SETTINGS = {"verbose": False}
 
 

@@ -439,8 +439,8 @@ def classify(
     ``primal_infeasible_inaccurate`` / ``dual_infeasible_inaccurate`` row
     whose certificate is fully checked and accepted becomes accurate, and so
     does an iteration- or time-limited row whose record holds such a
-    certificate instead of a point (OSQP records its inaccurate certificates
-    so); a missing or partly checked certificate is never promoted. A
+    certificate instead of a point (OSQP, SCS, Clarabel and ECOS can return
+    one at a limit); a missing or partly checked certificate is never promoted. A
     ``solver_error`` row with no residuals to judge (no point, one that is not
     finite or not the solver's answer, or a certificate) stays as it is, with
     the verdict ``not_checked``. A row returned after the run's time limit is
@@ -471,8 +471,7 @@ def _classify_promotable(
         return Verdict("over_time_limit", reported, reason="returned after the time limit; not promoted")
     target = CERTIFICATE_PROMOTION.get(reported)
     if reported in LIMIT_STATUSES and kkt.get("certificate") in CERTIFICATE_DEMOTION:
-        # A limit stop that returned a certificate (OSQP records its
-        # inaccurate certificates so) is judged as one.
+        # A limit stop that returned a certificate is judged as one.
         target = kkt["certificate"]
     if target is not None:
         cert, complete = certificate_check(kkt)

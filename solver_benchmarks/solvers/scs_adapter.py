@@ -406,7 +406,9 @@ class SCSSolverAdapter(SolverAdapter):
         )
         info["raw_status"] = info.get("status")
         trace = _read_csv_trace(settings.get("log_csv_filename"))
-        kkt_dict = _compute_kkt(problem, mapped, raw, cone, inv_perm)
+        # At a limit SCS may return an inaccurate certificate, not a point.
+        returned = _SCS_INACCURATE.get(info.get("status_val"), mapped)
+        kkt_dict = _compute_kkt(problem, returned, raw, cone, inv_perm)
         # The objective is reported only for a claimed solution. For an
         # infeasibility certificate SCS's pobj is the certificate's
         # normalizer, and for an iterate cut off by max_iters or
@@ -526,7 +528,7 @@ def _compute_kkt(problem, mapped_status, raw, cone, inv_perm):
 # SCS 3.x returns its "inaccurate" codes only when it stops on max_iters or
 # time_limit_secs: it then reports whichever of solved / infeasible /
 # unbounded looks least bad and appends the limit to the status text, e.g.
-# "solved (inaccurate - reached max_iters)".
+# "solved (inaccurate - reached max_iters)". The code says what it returned.
 _SCS_INACCURATE = {
     2: status.OPTIMAL_INACCURATE,
     -6: status.DUAL_INFEASIBLE_INACCURATE,
