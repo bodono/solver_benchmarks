@@ -404,8 +404,9 @@ def _solve_model(model, settings: dict[str, Any], artifacts_dir: Path, compute_k
     # OR-Tools returns the dual negated relative to our QP sign convention
     # (y_qp = λ_u − λ_l). Flip here so downstream KKT helpers see the right sign.
     # Its reduced costs are the multipliers of the variables' bounds, in the
-    # same sign as the row duals.
-    y = -np.asarray(response.dual_value, dtype=float) if len(response.dual_value) else None
+    # same sign as the row duals. A model with bounds alone has no row duals.
+    has_dual = len(response.dual_value) or not len(model.constraint)
+    y = -np.asarray(response.dual_value, dtype=float) if has_dual else None
     bound_dual = -np.asarray(response.reduced_cost, dtype=float) if len(response.reduced_cost) else None
     primal_size = len(response.variable_value)
     dual_size = len(response.dual_value)

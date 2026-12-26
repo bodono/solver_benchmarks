@@ -146,6 +146,16 @@ def test_a_second_bound_on_a_variable_is_not_lost(which, tmp_path):
 
 
 @pytest.mark.parametrize("which", list(SOLVERS))
+def test_a_problem_of_bounds_alone_is_checked(which, tmp_path):
+    # PDLP returns no row duals for it, which read as no dual at all.
+    qp = _qp(None, [1, -1], [[1, 0], [0, 1]], [1, -INF], [INF, 3], {0: 0, 1: 1})
+    result = _solve(which, qp, tmp_path)
+    assert result.status == status.OPTIMAL
+    for residual in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"):
+        assert abs(result.kkt[residual]) < 1e-4, residual
+
+
+@pytest.mark.parametrize("which", list(SOLVERS))
 def test_crossed_bounds_are_infeasible(which, tmp_path):
     qp = _qp(None, [1, 1], [[1, 1], [1, 0], [0, 1]], [0, 2, 0], [10, 1, INF], {1: 0, 2: 1})
     assert _solve(which, qp, tmp_path).status != status.OPTIMAL
