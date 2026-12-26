@@ -394,9 +394,10 @@ def kkt_verify(
     ``optimal_inaccurate``, claimed certificates whose scaled residual exceeds
     it, or that are neither proofs nor of a kind the problem's known outcome
     confirms, the matching ``*_inaccurate`` status, and with ``promote`` (the
-    default) inaccurate, iteration- and time-limited stops whose point or
-    certificate passes become accurate, except a row returned after the run's
-    time limit. Claimed optima with residuals missing, and claimed
+    default) inaccurate, iteration- and time-limited and failed
+    (``solver_error``) stops whose point passes, and inaccurate and limit stops
+    whose certificate does, become accurate, except a row returned after the
+    run's time limit. Claimed optima with residuals missing, and claimed
     certificates whose adapter recorded none, are demoted unless
     ``missing_is_failure`` is False; claims whose only unknown residuals are
     distances to cones the harness cannot project are kept and counted under

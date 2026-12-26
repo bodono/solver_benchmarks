@@ -730,9 +730,9 @@ def merge_cmd(out_dir: Path, run_dirs: tuple[Path, ...], overwrite: bool) -> Non
     default=True,
     show_default=True,
     help=(
-        "Also mark inaccurate, iteration-limited or time-limited solves optimal when their returned "
-        "point passes the check (with the point's objective), and inaccurate infeasibility "
-        "certificates accurate when fully checked and passing; a result returned after the run's "
+        "Also mark inaccurate, iteration-limited, time-limited or failed (solver_error) solves optimal "
+        "when their returned point passes the check (with the point's objective), and inaccurate "
+        "infeasibility certificates accurate when fully checked and passing; a result returned after the run's "
         "time limit is never promoted "
         "(with a solver limit equal to timeout_seconds, its time-limit stops never are: set it lower)."
     ),
@@ -760,7 +760,7 @@ def kkt_verify_cmd(
     computed relative KKT residuals exceed the row's tolerance become
     optimal_inaccurate, infeasibility claims whose scaled certificate residual
     exceeds it the matching *_inaccurate status, and (with --promote, the
-    default) inaccurate and limit stops that pass become accurate. The
+    default) inaccurate, limit and failed stops that pass become accurate. The
     tolerance is --slack times the tolerance the solver's configuration asked
     for, for solutions and certificates alike, or --tol for every row. Claims
     without residuals or a recorded certificate are demoted unless

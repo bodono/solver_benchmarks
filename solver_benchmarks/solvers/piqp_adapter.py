@@ -130,7 +130,8 @@ class PIQPSolverAdapter(SolverAdapter):
             ineq_idx,
             ineq_dual,
         )
-        kkt_dict = split_qp_kkt(mapped, qp, result.x, y)
+        # Before a solve PIQP's vectors are only where it would have started.
+        kkt_dict = None if raw_status == piqp.PIQP_UNSOLVED else split_qp_kkt(mapped, qp, result.x, y)
         info = _info_dict(result.info)
         info["raw_status"] = info.get("status", str(raw_status))
         info["threads"] = threads_used

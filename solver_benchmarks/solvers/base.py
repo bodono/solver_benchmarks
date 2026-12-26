@@ -320,12 +320,16 @@ class SolverAdapter(ABC):
 # status in ``status.ANY_FEASIBLE`` (optimal, inaccurate, iteration or time
 # limit, error); adapters compute KKT residuals for that point whenever it is
 # finite, so the KKT verification (analysis/verify.py, which promotes by
-# default) judges every solver's limit-hit iterate by the same check. Only a
-# solution, though, has an objective value: ``objective_value`` is reported
-# for these statuses and is None for limits, certificates and errors (the
-# point's own objective is on kkt.primal_obj, and the worker records it in the
-# convention of objective_value as kkt.primal_obj_reported, which verification
-# uses for a row it promotes to optimal).
+# default) judges every solver on the point it returned by the same check,
+# whatever it called the stop. Vectors that are not the solver's answer to the
+# problem get no residuals, so they can never be promoted: a point it only
+# started from, a certificate that comes with an error, or a stationary point
+# of a QP the solver found non-convex (which passes a KKT check without being
+# optimal). Only a solution, though, has an objective value: it is None for
+# limits, certificates and errors (the point's own objective is on
+# kkt.primal_obj, and the worker records it in the convention of
+# objective_value as kkt.primal_obj_reported, which verification uses for a
+# row it promotes to optimal).
 OBJECTIVE_STATUSES = frozenset({status.OPTIMAL, status.OPTIMAL_INACCURATE})
 
 

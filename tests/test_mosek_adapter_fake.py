@@ -39,6 +39,8 @@ class _Solsta(enum.Enum):
     prim_feas = 4
     prim_infeas_cer = 6
     dual_infeas_cer = 7
+    prim_illposed_cer = 8
+    dual_illposed_cer = 9
     integer_optimal = 14
 
 
@@ -321,6 +323,13 @@ def test_mosek_uses_the_shared_infinity_cutoff(monkeypatch, tmp_path):
     qp = dict(qp, l=np.array([-9.999999999999998e19, -5.0]), u=np.array([5.0, 9.999999999999998e19]))
     _solve_with(monkeypatch, fake, tmp_path, {}, qp)
     assert [key for key, _, _ in record["bounds"]] == ["up", "lo"]
+
+
+@pytest.mark.parametrize("solsta", [_Solsta.prim_illposed_cer, _Solsta.dual_illposed_cer])
+def test_mosek_ill_posedness_certificate_is_not_a_point(solsta, monkeypatch, tmp_path):
+    fake = _fake_mosek(optimize=lambda: _Rescode.ok, solsta=solsta)
+    result = _solve(monkeypatch, fake, tmp_path)
+    assert (result.status, result.kkt) == (status.SOLVER_ERROR, None)
 
 
 def test_mosek_nan_point_has_no_kkt(monkeypatch, tmp_path):

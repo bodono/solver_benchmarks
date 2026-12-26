@@ -6,8 +6,8 @@ without solver ids that carry no tolerance tag) are KKT-verified when they
 are loaded, as every analysis command verifies them: each claimed solution
 and certificate is checked against the harness's own KKT residuals at 10 x
 the tolerance its solver was asked for, claims with nothing to check count as
-unsolved, and inaccurate or limit stops that pass are promoted (a run written
-by ``bench kkt-verify`` is used as it recorded its verification). The 1 %
+unsolved, and inaccurate, limit or failed stops that pass are promoted (a run
+written by ``bench kkt-verify`` is used as it recorded its verification). The 1 %
 late rule (``mark_late``) is applied after verification, so a row returned
 after the limit counts as a failure whatever verification made of it.
 ``--unverified``, ``--verify-tol``, ``--reverify``, ``--allow-missing``,

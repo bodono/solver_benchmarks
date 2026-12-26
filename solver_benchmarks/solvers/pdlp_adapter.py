@@ -416,11 +416,14 @@ def _solve_model(model, settings: dict[str, Any], artifacts_dir: Path, compute_k
             f"PDLP rejected a setting value in {given}: {solve_log.termination_string}"
         )
     mapped_status = _map_status(solve_log)
+    termination_reason = solve_log_pb2.TerminationReason.Name(solve_log.termination_reason)
     kkt_dict = None
-    if compute_kkt is not None and x is not None:
+    # PDLP refuses an invalid problem before its first iteration, so a point
+    # that comes with that reason is only where it would have started.
+    invalid = termination_reason == "TERMINATION_REASON_INVALID_PROBLEM"
+    if compute_kkt is not None and x is not None and not invalid:
         kkt_dict = compute_kkt(mapped_status, x, y)
 
-    termination_reason = solve_log_pb2.TerminationReason.Name(solve_log.termination_reason)
     info = {
         "raw_status": termination_reason,
         "termination_reason": termination_reason,

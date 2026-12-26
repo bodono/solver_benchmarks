@@ -6,10 +6,12 @@ Verification holds each row's claim to them: a claimed solution must have
 relative residuals at or below a tolerance, a claimed infeasibility
 certificate must be a proof or be of a kind the problem's known outcome
 confirms with a scaled certificate residual at or below the tolerance, and
-(with promotion) an inaccurate, iteration- or time-limited stop whose point
-passes becomes ``optimal``. :func:`classify` is the one definition of that rule; the
-loader (``load_results``, verified by default) and ``bench kkt-verify`` both
-call it.
+(with promotion) a stop that claims no solution (inaccurate, iteration- or
+time-limited, or ``solver_error``, such as a numerical breakdown) but whose
+returned point passes becomes ``optimal``: every solver is judged on the point
+it returned, whatever it called the stop. :func:`classify` is the one
+definition of that rule; the loader (``load_results``, verified by default)
+and ``bench kkt-verify`` both call it.
 
 The tolerance of a row is, by default, ``VERIFY_SLACK`` times the tolerance
 its configuration asked the solver for (``SolverAdapter.requested_tolerance``),
@@ -71,8 +73,11 @@ CONE_FIELDS = ("primal_cone_res_rel", "dual_cone_res_rel")
 # Records written before the relative distances existed only carry the
 # absolute ones; they are used in that case.
 _CONE_FALLBACK = {"primal_cone_res_rel": "primal_cone_res", "dual_cone_res_rel": "dual_cone_res"}
-# Statuses that carry a returned point which may still pass the check.
-PROMOTABLE = frozenset({status.OPTIMAL_INACCURATE, status.MAX_ITER_REACHED, status.TIME_LIMIT})
+# Statuses that carry a returned point which may still pass the check. A
+# solver_error row has KKT residuals only if the solver returned a finite point
+# as its answer (the adapters record none for vectors that are not one); one
+# without them is not_checked.
+PROMOTABLE = frozenset({status.OPTIMAL_INACCURATE, status.MAX_ITER_REACHED, status.TIME_LIMIT, status.SOLVER_ERROR})
 # Certificate statuses that count as a success, and what they become when
 # their certificate fails the check (see kkt.certificate_check).
 CERTIFICATE_DEMOTION = {
@@ -94,9 +99,11 @@ POINT_OBJECTIVE = "primal_obj_reported"
 
 # Values of the verify.verdict column (and of metadata.kkt_verify.verdict):
 # - kept: the reported status stands after the check (a claim that passed, or
-#   an inaccurate or limit stop that did not pass, or could not be checked).
+#   an inaccurate, limit or failed stop that did not pass, or could not be
+#   checked).
 # - demoted: a claim whose residuals (or certificate) fail the check.
-# - promoted: an inaccurate or limit stop whose point (or certificate) passes.
+# - promoted: an inaccurate, limit or failed stop whose point passes, or an
+#   inaccurate or limit stop whose certificate does.
 # - over_time_limit: a stop returned after the run's time limit; never promoted.
 # - missing_residuals: a claimed solution without complete residuals, or a
 #   claimed certificate with none recorded (demoted unless missing residuals
@@ -106,7 +113,8 @@ POINT_OBJECTIVE = "primal_obj_reported"
 # - unverified_certificate: a claimed certificate that passes every residual
 #   the harness can compute; its distance to a cone it cannot project is
 #   unknown (a claim with no certificate recorded is missing_residuals).
-# - not_checked: a status that claims nothing and cannot be promoted.
+# - not_checked: a status that claims nothing and cannot be promoted, or a
+#   solver_error row without a point to judge.
 VERDICTS = (
     "kept",
     "demoted",
@@ -171,7 +179,8 @@ class VerifyPolicy:
     (``--reverify``); ``"fixed"`` holds every row, solutions and certificates
     alike, to ``tol`` (``--verify-tol``). ``slack`` is the factor of the
     requested-tolerance rule. ``promote`` turns inaccurate, iteration- and
-    time-limited stops whose point or certificate passes into the accurate
+    time-limited and failed (``solver_error``) stops whose point passes, and
+    inaccurate and limit stops whose certificate does, into the accurate
     status. ``missing_is_failure`` demotes claimed solutions without complete
     residuals and claimed certificates without a recorded certificate.
     ``requested_tol`` maps solver ids to their requested tolerance, ahead of
@@ -419,18 +428,24 @@ def classify(
     that case is.
 
     With ``promote``, the converse also applies: a solve reported as
-    inaccurate, iteration-limited or time-limited whose returned point passes
-    the check becomes ``optimal`` (its recorded time is what it took to
-    produce that point). If it has no ``objective_value`` (adapters report
-    one only for a solution), it takes the point's objective that the worker
-    recorded as ``kkt.primal_obj_reported``. Likewise a
+    inaccurate, iteration-limited, time-limited or ``solver_error`` whose
+    returned point passes the check becomes ``optimal`` (its recorded time is
+    what it took to produce that point). Solvers name the same numerical
+    breakdown differently (Clarabel "insufficient progress", CVXOPT
+    "unknown", SCS inaccurate), so the point decides and not the name. If it
+    has no ``objective_value`` (adapters report one only for a solution), it
+    takes the point's objective that the worker recorded as
+    ``kkt.primal_obj_reported``. Likewise a
     ``primal_infeasible_inaccurate`` / ``dual_infeasible_inaccurate`` row
     whose certificate is fully checked and accepted becomes accurate, and so
     does an iteration- or time-limited row whose record holds such a
     certificate instead of a point (OSQP records its inaccurate certificates
-    so); a missing or partly checked certificate is never promoted. A row
-    returned after the run's time limit is never promoted
-    (``over_time_limit``; see :func:`returned_after_time_limit`).
+    so); a missing or partly checked certificate is never promoted. A
+    ``solver_error`` row with no residuals to judge (no point, one that is not
+    finite or not the solver's answer, or a certificate) stays as it is, with
+    the verdict ``not_checked``. A row returned after the run's time limit is
+    never promoted (``over_time_limit``; see
+    :func:`returned_after_time_limit`).
     """
     reported = view.get("status")
     kkt = view.get("kkt") or {}
@@ -449,6 +464,9 @@ def _classify_promotable(
     view: dict[str, Any], kkt: dict[str, Any], reported: str, tolerance: Tolerance, fields: tuple[str, ...],
     expected: str | None,
 ) -> Verdict:
+    check = check_residuals(view, fields)
+    if reported == status.SOLVER_ERROR and (check.worst is None or kkt.get("certificate")):
+        return Verdict("not_checked", reported)  # no point to judge
     if returned_after_time_limit(view):
         return Verdict("over_time_limit", reported, reason="returned after the time limit; not promoted")
     target = CERTIFICATE_PROMOTION.get(reported)
@@ -476,7 +494,6 @@ def _classify_promotable(
         if judged.accepted is True:
             return Verdict("promoted", target, reason=judged.reason, **base)
         return Verdict("kept", reported, reason=f"not promoted: {judged.reason}", **base)
-    check = check_residuals(view, fields)
     base = {"fields": tuple(check.checked), "worst": check.worst, "worst_field": check.worst_field}
     if check.worst is None:
         return Verdict("kept", reported, reason="not promoted: no KKT residuals recorded", **base)
@@ -1353,7 +1370,9 @@ def _inferred_verdict(current: Any, annotated: dict[str, Any], i: int, has_annot
             return "not_checked"
         # Older copies annotated only the rows they changed or kept with a
         # note; an unannotated claim passed, an unannotated promotable row
-        # was checked and stayed.
+        # was checked and stayed (they never checked solver_error rows).
+        if current == status.SOLVER_ERROR:
+            return "not_checked"
         if current in CLAIMS or (promote and (current in PROMOTABLE or current in CERTIFICATE_PROMOTION)):
             return "kept"
         return "not_checked"
@@ -1455,7 +1474,9 @@ def _info_from_columns(df: pd.DataFrame) -> dict[str, Any]:
     if "status_reported" in df.columns:
         reported = df["status_reported"].astype(object)
         promotable = reported.isin(list(PROMOTABLE | set(CERTIFICATE_PROMOTION))).to_numpy(dtype=bool)
-        promote = setting(promotable, checked)
+        # An unchecked solver_error row says nothing: it may have had no point.
+        silent = (reported == status.SOLVER_ERROR).to_numpy(dtype=bool) & ~checked
+        promote = setting(promotable & ~silent, checked)
         changed = df["status"].astype(object).to_numpy() != reported.to_numpy()
         missing_is_failure = setting((verdict == "missing_residuals").to_numpy(dtype=bool), changed)
     return _attrs("computed", rule=rule, tol=tol, slack=slack, promote=promote,
@@ -1473,8 +1494,8 @@ def verification_header(info_or_df: Any) -> str:
     if mode == "unverified":
         return "Statuses as the solvers reported them (not KKT-verified)."
     promotion = (
-        " Inaccurate and iteration- or time-limited stops whose point passes count as solved; results "
-        "returned after the run's time limit never do."
+        " Inaccurate, iteration- or time-limited and failed (solver_error) stops whose point passes count as "
+        "solved; results returned after the run's time limit never do."
     ) if info.get("promote") else ""
     caveats = _unchecked_caveats(info.get("counts") or {})
     if mode == "recorded":

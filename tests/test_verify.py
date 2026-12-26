@@ -128,8 +128,35 @@ def test_load_results_verifies_at_ten_times_the_requested_tolerance(tmp_path):
     assert info["mode"] == "computed" and info["rule"] == "requested" and info["slack"] == VERIFY_SLACK
 
 
-def test_a_promoted_stop_takes_its_point_objective(tmp_path):
-    rows = [_row("promote", "max_iter_reached", _kkt(1e-6))]
+def test_a_failed_stop_is_judged_on_its_point(tmp_path):
+    """Solvers name the same numerical breakdown differently, so a
+    solver_error row is judged like any other stop: on the point it returned."""
+    run = _write_run(tmp_path / "run", [
+        _row("passes", "solver_error", _kkt(1e-6)),
+        _row("fails", "solver_error", _kkt(5e-2)),
+        _row("late", "solver_error", _kkt(1e-9), info={"exceeded_time_limit": True}),
+        _row("no_point", "solver_error", None),
+        _row("certificate", "solver_error", _cert(1e-9), metadata={"expected_status": "infeasible"}),
+    ])
+    expected = {
+        "passes": ("optimal", "promoted"),
+        "fails": ("solver_error", "kept"),
+        "late": ("solver_error", "over_time_limit"),
+        "no_point": ("solver_error", "not_checked"),
+        "certificate": ("solver_error", "not_checked"),
+    }
+    kkt_verify(run, tmp_path / "copy")
+    for path in (run, tmp_path / "copy"):
+        df = _by_problem(load_results(path))
+        assert {p: (df.loc[p, "status"], df.loc[p, "verify.verdict"]) for p in expected} == expected
+        assert success_mask(df.reset_index()).tolist() == [True, False, False, False, False]
+    kept = _by_problem(load_results(run, verify=VerifyPolicy(promote=False)))
+    assert set(kept["status"]) == {"solver_error"} and set(kept["verify.verdict"]) == {"not_checked"}
+
+
+@pytest.mark.parametrize("reported", ["max_iter_reached", "solver_error"])
+def test_a_promoted_stop_takes_its_point_objective(tmp_path, reported):
+    rows = [_row("promote", reported, _kkt(1e-6))]
     df = load_results(_write_run(tmp_path / "run", rows))
     assert df.loc[0, "status"] == "optimal"
     assert df.loc[0, "objective_value"] == pytest.approx(3.5)
@@ -200,6 +227,14 @@ def test_a_frame_that_lost_its_attrs_is_described_from_its_columns(tmp_path, pol
     assert "rebuilt from the verify.* columns" in header
     assert ("count as solved" in header) == policy.promote
     assert ("--allow-missing" in header) == (not policy.missing_is_failure)
+
+
+def test_a_rebuilt_summary_reads_nothing_from_an_unchecked_failure(tmp_path):
+    # It may have had no point, so it does not show that promotion was off.
+    rows = [_row("promote", "max_iter_reached", _kkt(1e-6)), _row("error", "solver_error", None)]
+    df = load_results(_write_run(tmp_path / "run", rows))
+    df.attrs = {}
+    assert verification_info(df)["promote"] is True
 
 
 def test_a_rebuilt_summary_states_nothing_no_row_shows(tmp_path):
@@ -403,7 +438,9 @@ def test_a_copy_written_before_verdicts_were_recorded_is_read(tmp_path):
              metadata={"kkt_verify": {"tol": 1e-3, "original_status": "max_iter_reached", "reason": "<="}}),
         _row("late", "time_limit", _kkt(1e-9), metadata={"kkt_verify": {
             "tol": 1e-3, "original_status": "time_limit", "reason": "returned after the time limit; not promoted"}}),
+        # Such copies never judged a solver_error row, whatever it recorded.
         _row("error", "solver_error", None),
+        _row("error_point", "solver_error", _kkt(1e-9)),
     ]
     run = _write_run(tmp_path / "copy", rows)
     manifest = json.loads((run / "manifest.json").read_text())
@@ -412,7 +449,7 @@ def test_a_copy_written_before_verdicts_were_recorded_is_read(tmp_path):
     df = _by_problem(load_results(run))
     assert df["verify.verdict"].to_dict() == {"kept": "kept", "demoted": "demoted", "missing": "missing_residuals",
                                               "promoted": "promoted", "late": "over_time_limit",
-                                              "error": "not_checked"}
+                                              "error": "not_checked", "error_point": "not_checked"}
     assert df.loc["promoted", "status_reported"] == "max_iter_reached"
     assert df.loc["kept", "verify.tol"] == pytest.approx(1e-3)
 
@@ -461,7 +498,10 @@ def test_classify_asks_for_a_tolerance_only_to_compare():
     assert (claim.verdict, claim.status) == ("missing_residuals", "primal_infeasible_inaccurate")
     kept = classify({"status": "primal_infeasible", "kkt": {}}, tolerance=no_tolerance, missing_is_failure=False)
     assert (kept.verdict, kept.status) == ("missing_residuals", "primal_infeasible")
-    assert classify({"status": "solver_error"}, tolerance=no_tolerance).verdict == "not_checked"
+    for row in ({}, {"info": {"exceeded_time_limit": True}}, {"kkt": _cert(1e-9)}):
+        assert classify({"status": "solver_error", **row}, tolerance=no_tolerance).verdict == "not_checked"
+    unpromoted = classify({"status": "solver_error", "kkt": _kkt()}, tolerance=no_tolerance, promote=False)
+    assert (unpromoted.verdict, unpromoted.status) == ("not_checked", "solver_error")
 
 
 def test_a_certificate_on_cones_the_harness_cannot_project_is_kept_unverified():

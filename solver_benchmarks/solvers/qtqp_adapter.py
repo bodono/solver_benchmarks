@@ -200,7 +200,11 @@ class QTQPSolverAdapter(SolverAdapter):
             cone_dict["z"] = int(z)
         if a.shape[0] - z:
             cone_dict["l"] = int(a.shape[0] - z)
-        kkt_dict = _compute_kkt(mapped, solution, p, c, a, b, cone_dict)
+        # An "unfinished" solution holds only where qtqp would have started.
+        kkt_dict = (
+            None if str(raw_status) == "unfinished"
+            else _compute_kkt(mapped, solution, p, c, a, b, cone_dict)
+        )
         result_info = {"raw_status": raw_status, **info, "threads": None}
         mark_time_limit_ignored(result_info, time_limit)
         mark_threads_ignored(result_info, threads)

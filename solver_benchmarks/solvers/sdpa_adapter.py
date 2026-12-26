@@ -32,7 +32,10 @@ otherwise. sdpa-python reports a primal or dual error of ``None`` when its
 eigenvalue computation does not converge (common for PSD blocks of order 40
 and up); that error is then unknown and left out, not treated as a failure.
 A run that stops at ``maxIteration`` without SDPA declaring a solution or a
-certificate is ``max_iter_reached``.
+certificate is ``max_iter_reached``. SDPA has no phase for a stop on numerical
+trouble: it ends with the phase it had reached (``pFEAS``, ``dFEAS``,
+``noINFO``), which is ``solver_error``. The point and its KKT residuals are
+recorded, so the verification judges the point.
 
 sdpa-python refuses a problem with no constraint rows ("Inconsistent Size");
 that refusal is recorded as ``solver_error``, the solver failing that problem.

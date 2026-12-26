@@ -38,6 +38,7 @@ class _GRB:
     CUTOFF, ITERATION_LIMIT, NODE_LIMIT, TIME_LIMIT = 6, 7, 8, 9
     SOLUTION_LIMIT, INTERRUPTED, NUMERIC, SUBOPTIMAL = 10, 11, 12, 13
     WORK_LIMIT = 16
+    LOCALLY_OPTIMAL = 18
 
 
 class _Var:
@@ -236,6 +237,8 @@ class _CplexStatus:
     infeasible_or_unbounded = 4
     optimal_infeasible = 5
     num_best = 6
+    optimal_face_unbounded = 20
+    first_order = 23
     abort_iteration_limit = 10
     abort_time_limit = 11
     abort_dettime_limit = 25
@@ -458,6 +461,7 @@ def test_gurobi_objective_only_with_a_solution(monkeypatch, tmp_path, raw, expec
 @pytest.mark.parametrize("raw, expected, objective", [
     (_CplexStatus.optimal, status.OPTIMAL, -1.0),
     (_CplexStatus.num_best, status.OPTIMAL_INACCURATE, -1.0),
+    (_CplexStatus.optimal_face_unbounded, status.OPTIMAL_INACCURATE, -1.0),
     (_CplexStatus.abort_time_limit, status.TIME_LIMIT, None),
     (_CplexStatus.abort_iteration_limit, status.MAX_ITER_REACHED, None),
     (99, status.SOLVER_ERROR, None),
@@ -486,6 +490,19 @@ def test_cuopt_objective_only_with_a_solution(fake_cuopt, tmp_path, raw, expecte
     assert result.status == expected
     assert result.objective_value == objective
     assert result.kkt is not None and result.kkt["primal_obj"] == pytest.approx(-1.0)
+
+
+def test_a_local_optimum_is_not_an_answer(monkeypatch, tmp_path):
+    # Of a non-convex problem, which only a user's own setting asks for: the
+    # point passes a KKT check without being optimal, so it is not recorded.
+    _install_fake_gurobipy(monkeypatch, [{"Status": _GRB.LOCALLY_OPTIMAL, "values": _OPTIMAL_POINT}])
+    _install_fake_cplex(
+        monkeypatch,
+        [{"status": _CplexStatus.first_order, "x": [-1.0, -1.0], "objective": -1.0, "duals": [0.0] * 4}],
+    )
+    for solver in ("gurobi", "cplex"):
+        result = _solve(solver, _small_qp(), tmp_path)
+        assert (result.status, result.kkt) == (status.SOLVER_ERROR, None), solver
 
 
 def test_cuopt_infeasible_has_no_objective(fake_cuopt, tmp_path):

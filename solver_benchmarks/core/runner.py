@@ -1597,10 +1597,11 @@ def _apply_time_limit(result: ProblemResult, time_limit: float | None) -> None:
 
     Every such result gets ``info["exceeded_time_limit"]``, whatever its
     status, so that the KKT verification (analysis/verify.py, which promotes
-    passing limit stops) does not count its point as solved. A conclusive status is recorded as time_limit, with the
-    solver's own status in ``info["status_before_timeout"]``; it loses its
-    objective (reported only for optimal and optimal_inaccurate rows), which
-    is kept in ``info["objective_before_timeout"]``. Other statuses are kept.
+    limit and failed stops whose point passes) does not count its point as
+    solved. A conclusive status is recorded as time_limit, with the solver's
+    own status in ``info["status_before_timeout"]``; it loses its objective
+    (reported only for optimal and optimal_inaccurate rows), which is kept in
+    ``info["objective_before_timeout"]``. Other statuses are kept.
     """
     if (
         time_limit is None

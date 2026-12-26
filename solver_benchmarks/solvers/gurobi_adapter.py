@@ -172,9 +172,10 @@ class GurobiSolverAdapter(SolverAdapter):
                 kkt_dict = None
                 certificate_info: dict = {}
                 if mapped in status.ANY_FEASIBLE:
-                    kkt_dict = _solution_kkt(
-                        model, grb, qp, variables, constraints, constraint_rows
-                    )
+                    if not _is_local_optimum(model.Status, grb):
+                        kkt_dict = _solution_kkt(
+                            model, grb, qp, variables, constraints, constraint_rows
+                        )
                 elif mapped in _CERTIFICATE_ATTRIBUTES:
                     kkt_dict, unavailable = _certificate_kkt(
                         model, grb, qp, mapped, variables, constraints, constraint_rows
@@ -255,6 +256,14 @@ def _create_environment(grb):
         "LicenseID": 0,
         "WLSToken": Path(token_file).read_text().strip(),
     })
+
+
+def _is_local_optimum(raw_status: int, grb) -> bool:
+    """Whether Gurobi stopped at a local optimum of a non-convex model (newer
+    releases, when asked for one), which is not an answer: it passes a KKT
+    check without being optimal."""
+    local = getattr(grb.GRB, "LOCALLY_OPTIMAL", None)
+    return local is not None and raw_status == local
 
 
 def _solution_kkt(model, grb, qp, variables, constraints, constraint_rows):

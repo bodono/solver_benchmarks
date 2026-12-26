@@ -187,29 +187,42 @@ def test_cvxopt_unknown_at_the_iteration_cap_is_max_iter_whatever_the_residuals(
         raw = {
             "status": "unknown",
             "iterations": 40,
-            "relative gap": 1e-5,
+            "gap": 1e-5,
+            "primal objective": 0.5,
             "primal infeasibility": residual,
             "dual infeasibility": residual,
         }
         assert _map_cvxopt_status(raw, max_iters=40) == status.MAX_ITER_REACHED
 
 
-def test_cvxopt_unknown_with_small_relgap_and_low_infeas_maps_to_optimal_inaccurate():
-    """CVXOPT's "unknown" before the iteration cap with a tight relative
-    gap *and* small infeasibility metrics is the practical "I stopped on a
-    numerical difficulty but the answer looks fine" case. We require all
-    three signals because pre-fix the small-gap-alone gate would happily
-    promote results with primal infeasibility = 100 to OPTIMAL_INACCURATE."""
+@pytest.mark.parametrize("gap, relative, objective, expected", [
+    (1e-5, 2e-5, 0.5, status.OPTIMAL_INACCURATE),
+    (5.0, 5e-6, 1e6, status.OPTIMAL_INACCURATE),
+    (0.1, 0.2, 0.5, status.SOLVER_ERROR),
+    # An optimum of 0: CVXOPT's own relative gap is None or huge there.
+    (7e-13, None, 1e-13, status.OPTIMAL_INACCURATE),
+    (2.5e-8, 3.31, -7.5e-9, status.OPTIMAL_INACCURATE),
+    (0.1, None, 0.0, status.SOLVER_ERROR),
+    (None, None, None, status.SOLVER_ERROR),
+])
+def test_cvxopt_early_unknown_near_a_solution_is_optimal_inaccurate(gap, relative, objective, expected):
+    """CVXOPT's "unknown" before the iteration cap with a tight gap *and*
+    small infeasibility metrics is the practical "I stopped on a numerical
+    difficulty but the answer looks fine" case. We require all three signals
+    because pre-fix the small-gap-alone gate would happily promote results
+    with primal infeasibility = 100 to OPTIMAL_INACCURATE."""
     from solver_benchmarks.solvers.cvxopt_adapter import _map_cvxopt_status
 
     raw = {
         "status": "unknown",
         "iterations": 15,
-        "relative gap": 1e-5,
+        "gap": gap,
+        "relative gap": relative,
+        "primal objective": objective,
         "primal infeasibility": 1e-8,
         "dual infeasibility": 1e-8,
     }
-    assert _map_cvxopt_status(raw) == status.OPTIMAL_INACCURATE
+    assert _map_cvxopt_status(raw) == expected
 
 
 @pytest.mark.parametrize(
@@ -226,7 +239,8 @@ def test_cvxopt_early_unknown_without_a_near_solution_is_solver_error(primal, du
     raw = {
         "status": "unknown",
         "iterations": 15,
-        "relative gap": 1e-5,
+        "gap": 1e-5,
+        "primal objective": 0.5,
         "primal infeasibility": primal,
         "dual infeasibility": dual,
     }

@@ -253,16 +253,17 @@ def test_osqp_solved_inaccurate_at_max_iter_is_reported_as_max_iter(tmp_path):
 
 def test_osqp_inaccurate_infeasibility_names_the_certificate_it_carries():
     osqp = pytest.importorskip("osqp")
-    from solver_benchmarks.solvers.osqp_adapter import _certificate_kind
+    from solver_benchmarks.solvers.osqp_adapter import _returned_kind
 
-    assert _certificate_kind(osqp.constant("OSQP_PRIMAL_INFEASIBLE_INACCURATE"), osqp) == (
-        status.PRIMAL_INFEASIBLE_INACCURATE
-    )
-    assert _certificate_kind(osqp.constant("OSQP_DUAL_INFEASIBLE_INACCURATE"), osqp) == (
-        status.DUAL_INFEASIBLE_INACCURATE
-    )
-    for name in ("OSQP_SOLVED", "OSQP_SOLVED_INACCURATE", "OSQP_PRIMAL_INFEASIBLE"):
-        assert _certificate_kind(osqp.constant(name), osqp) is None
+    for name, mapped, returned in [
+        ("OSQP_PRIMAL_INFEASIBLE_INACCURATE", status.TIME_LIMIT, status.PRIMAL_INFEASIBLE_INACCURATE),
+        ("OSQP_DUAL_INFEASIBLE_INACCURATE", status.MAX_ITER_REACHED, status.DUAL_INFEASIBLE_INACCURATE),
+        ("OSQP_SOLVED", status.OPTIMAL, status.OPTIMAL),
+        ("OSQP_SOLVED_INACCURATE", status.MAX_ITER_REACHED, status.MAX_ITER_REACHED),
+        ("OSQP_PRIMAL_INFEASIBLE", status.PRIMAL_INFEASIBLE, status.PRIMAL_INFEASIBLE),
+        ("OSQP_NON_CVX", status.SOLVER_ERROR, None),
+    ]:
+        assert _returned_kind(osqp.constant(name), mapped, osqp) == returned
 
 
 def test_osqp_keeps_the_certificate_of_an_inaccurate_infeasibility_at_a_limit(tmp_path):

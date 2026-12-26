@@ -165,7 +165,12 @@ class ProxQPSolverAdapter(SolverAdapter):
             ineq_idx,
             getattr(result, "z", None),
         )
-        kkt_dict = split_qp_kkt(mapped, qp, result.x, y)
+        # Before a solve ProxQP's vectors are only where it would have started.
+        not_run = getattr(proxsuite.proxqp, "PROXQP_NOT_RUN", None)
+        kkt_dict = (
+            None if not_run is not None and result.info.status == not_run
+            else split_qp_kkt(mapped, qp, result.x, y)
+        )
         info = _info_dict(result.info)
         info["raw_status"] = info.get("status", str(result.info.status))
         info["threads"] = None

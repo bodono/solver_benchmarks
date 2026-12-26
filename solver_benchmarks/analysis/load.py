@@ -33,8 +33,8 @@ def load_results(
     ``status`` is the verified status (see ``analysis/verify.py``): every
     claimed solution and certificate is checked against the harness's own
     KKT residuals at ``VERIFY_SLACK`` times the tolerance its configuration
-    requested, and inaccurate or limit stops that pass are promoted, except
-    those returned after the run's time limit. ``status_reported`` keeps the
+    requested, and inaccurate, limit or failed stops that pass are promoted,
+    except those returned after the run's time limit. ``status_reported`` keeps the
     status the solver reported and the ``verify.*`` columns say what was
     decided and why; ``df.attrs["verification"]`` sums it up. A run written by
     ``bench kkt-verify`` keeps the verification it recorded. ``verify`` may be

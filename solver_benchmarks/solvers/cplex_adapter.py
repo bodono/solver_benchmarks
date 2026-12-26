@@ -188,7 +188,7 @@ class CPLEXSolverAdapter(SolverAdapter):
                     # it took counts; an attempt that gave none does not
                     # (the claim is unverified whatever it cost).
                     elapsed += certificate_info["certificate_seconds"]
-            elif mapped in status.ANY_FEASIBLE:
+            elif mapped in status.ANY_FEASIBLE and not _is_first_order(raw_status, model):
                 # A returned iterate may exist even with an error or limit status.
                 try:
                     x = np.asarray(model.solution.get_values(), dtype=float)
@@ -427,12 +427,23 @@ def _map_cplex_status(raw_status: int, model) -> str:
     }
     for name, canonical in [
         ("optimal_infeasible", status.OPTIMAL_INACCURATE),
+        # An optimum whose set of optimal points is unbounded (barrier
+        # without crossover): the point returned is the last iterate.
+        ("optimal_face_unbounded", status.OPTIMAL_INACCURATE),
         ("num_best", status.OPTIMAL_INACCURATE),
         ("abort_dettime_limit", status.TIME_LIMIT),
     ]:
         if hasattr(sol_status, name):
             mapping[getattr(sol_status, name)] = canonical
     return mapping.get(raw_status, status.SOLVER_ERROR)
+
+
+def _is_first_order(raw_status: int, model) -> bool:
+    """Whether CPLEX stopped at a stationary point of a non-convex QP (only
+    with ``optimalitytarget`` set to look for one), which is not an answer:
+    it passes a KKT check without being optimal."""
+    first_order = getattr(model.solution.status, "first_order", None)
+    return first_order is not None and raw_status == first_order
 
 
 def _resolve_infeasible_or_unbounded(model, settings: dict, time_limit: float | None, start: float) -> bool:

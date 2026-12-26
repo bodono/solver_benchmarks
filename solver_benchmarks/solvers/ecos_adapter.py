@@ -260,7 +260,12 @@ class ECOSSolverAdapter(SolverAdapter):
                 objective = None
         else:
             objective = _maybe_float(info.get("pcost"))
-        kkt_dict = _compute_kkt(problem, mapped, raw, cone_dict, socp_state=socp_state)
+        # ECOS_FATAL is a failure before the first iteration: its vectors are
+        # not an iterate.
+        kkt_dict = (
+            None if _exit_flag(info) == _ECOS_FATAL
+            else _compute_kkt(problem, mapped, raw, cone_dict, socp_state=socp_state)
+        )
 
         return SolverResult(
             status=mapped,
@@ -768,6 +773,7 @@ def translate_settings(settings: dict) -> dict:
 # ECOS's iteration cap when ``max_iters`` is not given.
 _ECOS_DEFAULT_MAX_ITERS = 100
 
+_ECOS_FATAL = -7
 _ECOS_EXIT_FLAG_MAP = {
     0: status.OPTIMAL,                  # ECOS_OPTIMAL
     1: status.PRIMAL_INFEASIBLE,        # ECOS_PINF
@@ -779,7 +785,7 @@ _ECOS_EXIT_FLAG_MAP = {
     -2: status.SOLVER_ERROR,            # ECOS_NUMERICS
     -3: status.SOLVER_ERROR,            # ECOS_OUTCONE
     -4: status.SOLVER_ERROR,            # ECOS_SIGINT (interrupted)
-    -7: status.SOLVER_ERROR,            # ECOS_FATAL
+    _ECOS_FATAL: status.SOLVER_ERROR,
 }
 # "Close to" a solution or certificate: the reduced-tolerance verdicts.
 _ECOS_INACCURATE_FLAGS = frozenset({10, 11, 12})
@@ -792,18 +798,19 @@ def _map_ecos_status(info: dict, *, max_iters=None) -> str:
     ``max_iters`` is ``max_iter_reached``: ECOS stopped on its limit and
     labelled the last iterate by its reduced tolerances.
     """
-    flag = info.get("exitFlag")
-    if flag is None:
-        return status.SOLVER_ERROR
-    try:
-        flag_int = int(flag)
-    except (TypeError, ValueError):
-        return status.SOLVER_ERROR
-    if flag_int in _ECOS_INACCURATE_FLAGS and max_iters is not None:
+    flag = _exit_flag(info)
+    if flag in _ECOS_INACCURATE_FLAGS and max_iters is not None:
         iterations = _maybe_int(info.get("iter"))
         if iterations is not None and iterations >= int(max_iters):
             return status.MAX_ITER_REACHED
-    return _ECOS_EXIT_FLAG_MAP.get(flag_int, status.SOLVER_ERROR)
+    return _ECOS_EXIT_FLAG_MAP.get(flag, status.SOLVER_ERROR)
+
+
+def _exit_flag(info: dict) -> int | None:
+    try:
+        return int(info.get("exitFlag"))
+    except (TypeError, ValueError):
+        return None
 
 
 def _compute_kkt(problem, mapped_status, raw, cone_dict, *, socp_state=None):

@@ -231,6 +231,8 @@ def _cone_solution(task, mosek, soltype, socp):
         return None, None
     p, q, a, b, cone = socp
     mapped = _map_mosek_status(task.getsolsta(soltype), None, mosek)
+    if _is_ill_posed(task.getsolsta(soltype), mosek):
+        return None, None
     try:
         if mapped in PRIMAL_CERTIFICATE_STATUSES:
             y = np.asarray(task.getaccdotys(soltype))
@@ -376,6 +378,13 @@ def _map_mosek_status(raw_status, termination_code, mosek) -> str:
     return status.SOLVER_ERROR
 
 
+def _is_ill_posed(raw_status, mosek) -> bool:
+    """Whether the solution is a certificate that the problem is ill-posed:
+    its vectors are neither a point nor an infeasibility certificate."""
+    names = ("prim_illposed_cer", "dual_illposed_cer")
+    return raw_status in [getattr(mosek.solsta, name) for name in names if hasattr(mosek.solsta, name)]
+
+
 def _select_mosek_solution(task, mosek, qp):
     """Select the point with the smallest worst relative KKT residual.
 
@@ -392,6 +401,8 @@ def _select_mosek_solution(task, mosek, qp):
         mapped = _map_mosek_status(task.getsolsta(soltype), None, mosek)
         if mapped in status.ANY_INFEASIBLE:
             return (soltype, *_certificate_kkt(task, soltype, mapped, qp))
+        if _is_ill_posed(task.getsolsta(soltype), mosek):
+            continue
         x = np.asarray(task.getxx(soltype), dtype=float)
         y = -np.asarray(task.gety(soltype), dtype=float)
         if not finite_point(x, y):
