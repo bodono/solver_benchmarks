@@ -54,7 +54,9 @@ def data_prepare_command(
     if repo_root is not None:
         parts.extend(["--repo-root", str(repo_root)])
     for key, value in sorted(dataset_config.dataset_options.items()):
-        parts.extend(["--option", f"{key}={_format_option_value(value)}"])
+        # The command line has no null: it would read the text "None".
+        if value is not None:
+            parts.extend(["--option", f"{key}={_format_option_value(value)}"])
     if all_problems:
         parts.append("--all")
     for problem in problem_names or []:
