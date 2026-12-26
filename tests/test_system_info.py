@@ -350,6 +350,16 @@ def test_manifest_solver_snapshot_does_not_replace_per_solve_versions(tmp_path: 
     assert rewritten["system"]["library_versions"]["scs"] == "parent-version"
 
 
+def test_runtime_metadata_matches_the_solver_name_in_any_case():
+    """The registry does, so a config may say ``solver: SCS``."""
+    from solver_benchmarks.core.environment import runtime_metadata
+
+    upper, lower = runtime_metadata("SCS"), runtime_metadata("scs")
+    assert set(upper["solver_package_versions"]) == {"scs"}
+    for field in ("solver_package_versions", "solver_package_vcs"):
+        assert upper[field] == lower[field]
+
+
 def test_runtime_metadata_includes_cpu_model():
     from solver_benchmarks.core.environment import runtime_metadata
 

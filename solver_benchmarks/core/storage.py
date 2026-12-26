@@ -375,7 +375,10 @@ class ResultStore:
             manifest[LEGACY_SIGNATURES_KEY] = legacy_signature_aliases(existing)
         else:
             manifest[LEGACY_SIGNATURES_KEY] = {}
-        atomic_write_text(self.manifest_path, json.dumps(to_jsonable(manifest), indent=2))
+        # to_jsonable makes null of inf and nan, which suits results; a setting
+        # of .inf is written as Infinity, so that it does not read as unset.
+        record = {**to_jsonable(manifest), "config": manifest["config"]}
+        atomic_write_text(self.manifest_path, json.dumps(record, indent=2))
 
     def copy_source_config(self, config_path: str | Path, *, name: str = "run_config") -> Path:
         source = Path(config_path)

@@ -710,12 +710,12 @@ def _format_sweep_value(value: Any) -> str:
 def _load_mapping(path: Path) -> dict[str, Any]:
     text = path.read_text()
     if path.suffix.lower() == ".json":
-        data = json.loads(text)
+        data = _load_json(text, path)
     else:
         try:
             import yaml  # type: ignore
         except ModuleNotFoundError:
-            data = json.loads(text)
+            data = _load_json(text, path)
         else:
             try:
                 data = yaml.load(text, Loader=_config_loader())
@@ -726,22 +726,56 @@ def _load_mapping(path: Path) -> dict[str, Any]:
     return data
 
 
+def _load_json(text: str, path: Path) -> Any:
+    """``json.loads``, refusing a repeated key, of which it would keep the last value."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        mapping = dict(pairs)
+        if len(mapping) < len(pairs):
+            keys = [key for key, _ in pairs]
+            repeated = next(key for key in mapping if keys.count(key) > 1)
+            raise ValueError(f"found the key {repeated!r} more than once in one object")
+        return mapping
+
+    try:
+        return json.loads(text, object_pairs_hook=unique)
+    except ValueError as exc:
+        raise ValueError(f"Could not parse config {path}: {exc}") from exc
+
+
 _YAML_LOADER: Any = None
 
 
 def _config_loader() -> Any:
-    """A SafeLoader that reads floats the YAML 1.2 way.
+    """A SafeLoader that reads floats the YAML 1.2 way and refuses repeated keys.
 
     PyYAML follows YAML 1.1, where a float needs a dot and a signed
     exponent: ``1e-6`` and ``1.0e6`` load as strings and reach the solver
     as such, failing every solve. YAML 1.2 (and JSON) read them as floats.
+
+    Of a key given twice in one mapping, which YAML forbids, PyYAML keeps the
+    last value: a second ``solvers:`` section would replace the first. The
+    keys are compared as the mapping is written, before ``<<`` merges, so a
+    mapping may still override a key it merges in.
     """
     global _YAML_LOADER
     if _YAML_LOADER is None:
         import yaml  # type: ignore
 
         class ConfigLoader(yaml.SafeLoader):
-            pass
+            def compose_mapping_node(self, anchor: Any) -> Any:
+                node = super().compose_mapping_node(anchor)
+                seen = set()
+                for key, _ in node.value:
+                    if not isinstance(key, yaml.ScalarNode) or key.tag == "tag:yaml.org,2002:merge":
+                        continue
+                    if (key.tag, key.value) in seen:
+                        raise yaml.composer.ComposerError(
+                            "while reading a mapping", node.start_mark,
+                            f"found the key {key.value!r} more than once", key.start_mark,
+                        )
+                    seen.add((key.tag, key.value))
+                return node
 
         ConfigLoader.add_implicit_resolver(
             "tag:yaml.org,2002:float",

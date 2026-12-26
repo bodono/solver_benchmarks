@@ -819,8 +819,8 @@ solvers:
 ```
 
 Important fields (a key not listed here is rejected with a suggestion, as are
-unknown solver and dataset names; an empty section such as `run:` with nothing
-under it counts as empty). Numbers such as `1e-6` and `1.0e6` are read as floats,
+unknown solver and dataset names and a key given twice in one section; an empty
+section such as `run:` with nothing under it counts as empty). Numbers such as `1e-6` and `1.0e6` are read as floats,
 as YAML 1.2 and JSON read them:
 
 | Field | Meaning |
@@ -1588,7 +1588,7 @@ Files:
 
 | File | Purpose |
 |---|---|
-| `manifest.json` | Run metadata, normalized config, config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
+| `manifest.json` | Run metadata, normalized config (an infinite setting is written as `Infinity`, which Python's `json` reads), config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
 | `run_config.yaml` / `run_config.json` | Exact source config file passed to `bench run`, copied into the run directory before solving. |
 | `events.jsonl` | Structured warnings/events, including unavailable solvers and unsupported combinations. |
 | `results.jsonl` | One JSON record per completed or skipped solve. Human-readable and append-friendly. |
