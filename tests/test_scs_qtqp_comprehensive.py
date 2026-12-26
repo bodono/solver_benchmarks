@@ -200,74 +200,6 @@ def test_scs_status_val_takes_precedence_over_text():
 
 
 # ---------------------------------------------------------------------------
-# SCS - num_threads probe and caching.
-# ---------------------------------------------------------------------------
-
-
-def test_scs_num_threads_probe_caches_after_first_call(monkeypatch):
-    """The probe runs a 1x1 SCS solve and caches the result. A second
-    call must not run the probe again — otherwise every solve with
-    ``threads`` would pay the probe cost."""
-    pytest.importorskip("scs")
-    import types
-
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    # Force a fresh probe.
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", None)
-    first = scs_mod._scs_supports_num_threads()
-    # Replace SCS with a stand-in that records every solve: the cached path
-    # must short-circuit before importing it.
-    probes = []
-    monkeypatch.setitem(
-        sys.modules, "scs", types.SimpleNamespace(SCS=lambda *args, **kwargs: probes.append(kwargs))
-    )
-    second = scs_mod._scs_supports_num_threads()
-    assert first == second
-    assert probes == []
-
-
-def test_scs_num_threads_probe_returns_false_when_scs_missing(monkeypatch):
-    """If SCS is not installed, the probe must report no support
-    instead of raising. Sets the cached value too so subsequent calls
-    do not retry."""
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", None)
-
-    real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "scs":
-            raise ModuleNotFoundError("simulated missing scs")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.__import__", fake_import)
-    assert scs_mod._scs_supports_num_threads() is False
-    assert scs_mod._SCS_NUM_THREADS_SUPPORTED is False
-
-
-def test_scs_num_threads_probe_treats_non_typeerror_as_supported(monkeypatch):
-    """Any error that is not TypeError means SCS at least accepted the
-    ``num_threads`` kwarg — the OpenMP build is present, the toy 1x1
-    problem just failed for unrelated reasons (e.g. eps). Cache as
-    True."""
-    pytest.importorskip("scs")
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", None)
-
-    class FakeSCSModule:
-        @staticmethod
-        def SCS(*_args, **_kwargs):
-            # Anything except TypeError keeps support=True.
-            raise RuntimeError("solver state not initialized")
-
-    monkeypatch.setitem(sys.modules, "scs", FakeSCSModule)
-    assert scs_mod._scs_supports_num_threads() is True
-
-
-# ---------------------------------------------------------------------------
 # SCS - is_available and SolverUnavailable.
 # ---------------------------------------------------------------------------
 
@@ -369,31 +301,20 @@ def test_scs_log_csv_filename_true_routes_to_artifacts_dir(tmp_path, monkeypatch
     assert routed.endswith("scs_trace.csv")
 
 
-def test_scs_threads_setting_forwards_when_probe_supports(tmp_path, monkeypatch):
-    """If the installed SCS exposes num_threads (OpenMP build), the
-    cross-adapter ``threads`` setting forwards to ``num_threads``;
-    otherwise it is recorded as ignored (covered separately).
-    """
+def test_scs_threads_request_comes_from_the_environment(tmp_path):
+    """scs-python has no thread setting: the runner's environment caps set the
+    count of its MKL, BLAS and OpenMP code. The row called the request
+    ignored."""
     pytest.importorskip("scs")
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
+    from solver_benchmarks.solvers.scs_adapter import SCSSolverAdapter
 
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", True)
-
-    captured: dict = {}
-
-    def fake_solve(data, cone, **kwargs):
-        captured.update(kwargs)
-        # Return x=None so the adapter short-circuits KKT computation.
-        # These tests verify settings forwarding, not residuals.
-        return {"x": None, "y": None, "s": None, "info": {"status_val": 1}}
-
-    fake_scs = MagicMock()
-    fake_scs.solve = fake_solve
-
-    monkeypatch.setitem(sys.modules, "scs", fake_scs)
-    adapter = scs_mod.SCSSolverAdapter({"threads": 4, "verbose": False})
-    adapter.solve(_make_qp_problem(_small_qp()), tmp_path)
-    assert captured.get("num_threads") == 4
+    settings = {"verbose": False, "max_iters": 5000, "eps_abs": 1e-8, "eps_rel": 1e-8}
+    result = SCSSolverAdapter({**settings, "threads": 2}).solve(_make_qp_problem(_small_qp()), tmp_path)
+    assert result.status == status.OPTIMAL
+    recorded = {key: value for key, value in result.info.items() if key.startswith("threads")}
+    assert recorded == {"threads": None, "threads_requested": 2, "threads_from_env": True}
+    default = SCSSolverAdapter(settings).solve(_make_qp_problem(_small_qp()), tmp_path)
+    assert {key for key in default.info if key.startswith("threads")} == {"threads"}
 
 
 # ---------------------------------------------------------------------------
@@ -832,28 +753,6 @@ def test_qtqp_write_trace_persists_each_row_as_jsonl(tmp_path):
 # ---------------------------------------------------------------------------
 # QTQP - cone_dict construction: pure-equality (z only) and pure-NN (l only).
 # ---------------------------------------------------------------------------
-
-
-def test_scs_threads_ignored_propagates_to_info(tmp_path, monkeypatch):
-    """When the installed SCS does not accept ``num_threads`` and the
-    user requests ``threads``, the solve must succeed and the request
-    must show up on ``result.info`` as the ignored marker.
-
-    Pre-fix this is the path through scs_adapter.py:101 and 130 — the
-    earlier test_adapter_option_forwarding.py reproduces the same path
-    inline, but does not exercise the real adapter solve.
-    """
-    pytest.importorskip("scs")
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", False)
-    adapter = scs_mod.SCSSolverAdapter(
-        {"verbose": False, "threads": 2, "max_iters": 5000, "eps_abs": 1e-8, "eps_rel": 1e-8}
-    )
-    result = adapter.solve(_make_qp_problem(_small_qp()), tmp_path)
-    assert result.status == status.OPTIMAL
-    assert result.info.get("threads_ignored") is True
-    assert result.info.get("threads_requested") == 2
 
 
 def test_qtqp_cone_dict_includes_zero_cone_when_equality_present(tmp_path):

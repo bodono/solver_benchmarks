@@ -22,6 +22,10 @@ the value ranges SCS enforces first and turns SCS's own refusal of a setting
 into ``SolverConfigError``; any other exception from SCS (problem data it
 cannot take: a non-convex ``P``, crossed bounds, non-finite entries, a problem
 without rows) is the solver failing that problem, ``solver_error``.
+
+SCS has no thread setting: MKL, its BLAS and its OpenMP code read the
+environment variables the runner sets to ``threads``. A ``threads`` request is
+therefore recorded as ``threads_requested`` with ``threads_from_env``.
 """
 
 from __future__ import annotations
@@ -53,7 +57,6 @@ from .base import (
     finite_point,
     is_setting_type_error,
     loosest_tolerance,
-    mark_threads_ignored,
     module_available,
     pop_max_iter,
     pop_threads,
@@ -64,46 +67,6 @@ from .base import (
     translate_tolerance_aliases,
     version_tuple,
 )
-
-_SCS_NUM_THREADS_SUPPORTED: bool | None = None
-
-
-def _scs_supports_num_threads() -> bool:
-    """Detect whether the installed SCS build accepts ``num_threads``.
-
-    Only the OpenMP-built variant accepts the kwarg; on a stock build
-    SCS' C extension raises ``TypeError: 'num_threads' is an invalid
-    keyword argument for this function``. We probe once with a 1x1
-    problem and cache the result, so cross-adapter ``threads`` requests
-    can be either forwarded or marked ignored without crashing the
-    solve.
-    """
-    global _SCS_NUM_THREADS_SUPPORTED
-    if _SCS_NUM_THREADS_SUPPORTED is not None:
-        return _SCS_NUM_THREADS_SUPPORTED
-    try:
-        import scs as _scs
-    except IMPORT_ERRORS:
-        _SCS_NUM_THREADS_SUPPORTED = False
-        return False
-    data = {
-        "P": sp.csc_matrix((1, 1)),
-        "A": sp.csc_matrix(np.array([[1.0]])),
-        "b": np.array([0.0]),
-        "c": np.array([0.0]),
-    }
-    cone = {"z": 1}
-    try:
-        _scs.SCS(data, cone, num_threads=1, verbose=False)
-    except TypeError:
-        _SCS_NUM_THREADS_SUPPORTED = False
-    except Exception:
-        # Any other failure means SCS at least accepted the kwarg.
-        _SCS_NUM_THREADS_SUPPORTED = True
-    else:
-        _SCS_NUM_THREADS_SUPPORTED = True
-    return _SCS_NUM_THREADS_SUPPORTED
-
 
 # Values of info["scs_time_limit_mode"], set whenever a time limit is:
 # - "solve_minus_setup": the solver was constructed without a limit and its
@@ -243,15 +206,9 @@ class SCSSolverAdapter(SolverAdapter):
             settings["time_limit_secs"] = float(time_limit)
         translated = translate_settings(settings)
         threads = pop_threads(settings)
-        threads_ignored = False
+        thread_info: dict = {"threads": None}
         if threads is not None:
-            # SCS only accepts the ``num_threads`` kwarg on OpenMP
-            # builds — on a stock build the C extension raises
-            # TypeError. Probe once and either forward or mark ignored.
-            if _scs_supports_num_threads():
-                settings.setdefault("num_threads", threads)
-            else:
-                threads_ignored = True
+            thread_info.update(threads_requested=threads, threads_from_env=True)
         if settings.get("log_csv_filename") is True:
             settings["log_csv_filename"] = str(artifacts_dir / "scs_trace.csv")
         _check_setting_values(settings, translated)
@@ -301,7 +258,6 @@ class SCSSolverAdapter(SolverAdapter):
             data["P"] = sp.csc_matrix(data["P"], dtype=float)
         data["b"] = np.asarray(data["b"], dtype=float)
         data["c"] = np.asarray(data["c"], dtype=float)
-        threads_used = settings.get("num_threads") if not threads_ignored else None
         limit_secs = settings.get("time_limit_secs")
         limit_info: dict = {}
         # The time limit SCS's solve was given, for the status mapping.
@@ -324,8 +280,7 @@ class SCSSolverAdapter(SolverAdapter):
                     # large problem can take long; setup has used the whole
                     # limit, so the solve is not started.
                     return _setup_used_time_limit(
-                        start, setup_seconds, float(limit_secs), threads_used,
-                        threads, threads_ignored, translated, limit_info,
+                        start, setup_seconds, float(limit_secs), thread_info, translated, limit_info,
                     )
                 update_error = None
                 try:
@@ -354,8 +309,7 @@ class SCSSolverAdapter(SolverAdapter):
                     }
                     if fallback_secs <= 0:
                         return _setup_used_time_limit(
-                            start, setup_seconds, float(limit_secs), threads_used,
-                            threads, threads_ignored, translated, limit_info,
+                            start, setup_seconds, float(limit_secs), thread_info, translated, limit_info,
                             reason=(f"update() failed and two setups of {setup_seconds:.3g} s "
                                     f"would use the {float(limit_secs):g} s time limit"),
                         )
@@ -371,21 +325,22 @@ class SCSSolverAdapter(SolverAdapter):
                 raw = scs.solve(data, cone, **settings)
         except (TypeError, ValueError) as exc:
             # SCS raises from the solving call both for a setting it refuses
-            # (an unknown keyword, a value of the wrong type or range) and for
-            # problem data it cannot take; only the first is a configuration
-            # error.
-            if isinstance(exc, TypeError) and is_setting_type_error(exc):
+            # (an unknown keyword, a value of the wrong type or range, a flag
+            # it no longer has: "The solver-selection flag(s)
+            # use_indirect=True were removed") and for problem data it cannot
+            # take; only the first is a configuration error.
+            if isinstance(exc, TypeError) and (
+                is_setting_type_error(exc) or any(f"{key}=" in str(exc) for key in settings)
+            ):
                 raise SolverConfigError(f"SCS rejected the settings {sorted(settings)}: {exc}") from exc
             if isinstance(exc, ValueError) and _is_setting_error(exc, settings):
                 raise SolverConfigError(f"SCS rejected a setting value: {exc}") from exc
             error_info = {
                 "raw_status": "error",
                 "error": f"{type(exc).__name__}: {exc}",
-                "threads": threads_used,
+                **thread_info,
                 **limit_info,
             }
-            if threads_ignored:
-                mark_threads_ignored(error_info, threads)
             return SolverResult(
                 status=status.SOLVER_ERROR,
                 run_time_seconds=time.perf_counter() - start,
@@ -393,9 +348,7 @@ class SCSSolverAdapter(SolverAdapter):
             )
         elapsed = time.perf_counter() - start
         info = dict(raw.get("info", {}))
-        info["threads"] = threads_used
-        if threads_ignored:
-            mark_threads_ignored(info, threads)
+        info.update(thread_info)
         if translated:
             info["settings_translated"] = translated
         info.update(limit_info)
@@ -428,8 +381,7 @@ class SCSSolverAdapter(SolverAdapter):
 
 
 def _setup_used_time_limit(
-    start, setup_seconds, limit_secs, threads_used, threads, threads_ignored, translated, limit_info,
-    reason=None,
+    start, setup_seconds, limit_secs, thread_info, translated, limit_info, reason=None,
 ) -> SolverResult:
     """The result when constructing the solver took the whole time limit.
 
@@ -438,14 +390,12 @@ def _setup_used_time_limit(
     """
     info = {
         "raw_status": None,
-        "threads": threads_used,
+        **thread_info,
         "solve_skipped": reason or (
             f"setup took {setup_seconds:.3g} s of the {limit_secs:g} s time limit"
         ),
         **limit_info,
     }
-    if threads_ignored:
-        mark_threads_ignored(info, threads)
     if translated:
         info["settings_translated"] = translated
     return SolverResult(

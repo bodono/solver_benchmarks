@@ -876,9 +876,11 @@ A few setting names mean the same thing for every adapter:
   run several workers in parallel (`run.parallelism`), which a solver using
   every core would oversubscribe. The count the solver was given is on
   `info.threads` (0: the solver's choice); it is `None` where the adapter cannot
-  set it (OSQP, ProxQP, QTQP, ECOS, CVXOPT, SCS without OpenMP), and a
-  `threads` request there is recorded as `threads_ignored`. cuOpt, a GPU
-  solver, forwards `threads` to `num_cpu_threads` only when it is set.
+  set it (OSQP, ProxQP, QTQP, ECOS, CVXOPT, SCS), and a
+  `threads` request there is recorded as `threads_ignored`, or for SCS, whose
+  MKL, BLAS and OpenMP code follow the variables below, as `threads_from_env`.
+  cuOpt, a GPU solver, forwards `threads` to `num_cpu_threads` only when it is
+  set.
   The runner caps the worker's BLAS / OpenMP pools to the same number: each
   worker starts with `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
   `MKL_NUM_THREADS` and `VECLIB_MAXIMUM_THREADS` set to `threads` (one unless

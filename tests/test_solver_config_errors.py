@@ -149,13 +149,12 @@ def test_threads_default_to_one_and_are_recorded(solver_name, tmp_path):
         assert _solve(solver_name, {"threads": 2}, tmp_path).info["threads"] == 2
         zero = _solve(solver_name, {"threads": 0}, tmp_path)
         assert zero.info["threads"] == _THREAD_KNOBS[solver_name]
-    elif solver_name == "scs" and result.info["threads"] is not None:
-        pytest.skip("this SCS build has OpenMP threads")
     else:
         assert result.info["threads"] is None
-        ignored = _solve(solver_name, {"threads": 2}, tmp_path)
-        assert ignored.info["threads"] is None
-        assert ignored.info["threads_ignored"] is True
+        requested = _solve(solver_name, {"threads": 2}, tmp_path)
+        assert requested.info["threads"] is None
+        # SCS's MKL, BLAS and OpenMP code follow the runner's environment caps.
+        assert requested.info["threads_from_env" if solver_name == "scs" else "threads_ignored"] is True
 
 
 def test_threads_reach_the_solvers(tmp_path, monkeypatch):
@@ -188,6 +187,22 @@ def test_cpo3_threads_reach_the_solver(tmp_path, monkeypatch):
     _solve("cpo3", {}, tmp_path)
     _solve("cpo3", {"threads": 0}, tmp_path)
     assert seen == [1, 0]
+
+
+def test_scs_removed_solver_flag_is_a_config_error(tmp_path, monkeypatch):
+    # scs-python 3.3.2 refuses the flags LinearSolver replaced in these words,
+    # which were read as bad data: a solver_error on every problem.
+    scs = pytest.importorskip("scs")
+
+    def refuse(data, cone, **settings):
+        raise TypeError(
+            "The solver-selection flag(s) use_indirect=True were removed in scs 3.3.0. "
+            "Pass `linear_solver=scs.LinearSolver.CPU_INDIRECT` instead."
+        )
+
+    monkeypatch.setattr(scs, "solve", refuse)
+    with pytest.raises(SolverConfigError, match="use_indirect=True were removed"):
+        _solve("scs", {"use_indirect": True}, tmp_path)
 
 
 def test_scs_nan_iterate_has_no_kkt(tmp_path, monkeypatch):
