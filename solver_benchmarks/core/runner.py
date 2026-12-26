@@ -10,7 +10,6 @@ import json
 import logging
 import math
 import os
-import re
 import shutil
 import signal
 import site
@@ -1595,7 +1594,7 @@ def _run_one(
     if completed.timed_out:
         _emit_progress(stream_output, f"timeout {problem.name} with {solver_config.id}")
         extra = getattr(completed, "extra_seconds", 0.0)
-        in_residuals = _RESIDUALS_FRAME.search(getattr(completed, "stderr", None) or "") is not None
+        in_residuals = solve_start.residuals_noted(solve_state)
         return ProblemResult(
             run_id=store.run_id,
             dataset=dataset_config.id,
@@ -1683,12 +1682,6 @@ def _warmup_failure(completed, warmup_state: Path, worker_result_path: Path) -> 
 _CONCLUSIVE_STATUSES = frozenset(
     {status.OPTIMAL, status.OPTIMAL_INACCURATE, *status.ANY_INFEASIBLE}
 )
-
-
-# A frame of the residual computation in the stack a worker writes to stderr
-# just before its deadline (worker._stack_before_the_kill). A Python traceback
-# has a comma after the line number, and does not match.
-_RESIDUALS_FRAME = re.compile(r'File ".*solver_benchmarks[/\\]analysis[/\\]kkt\.py", line \d+ in ')
 
 
 def _unclean_exit(completed) -> str | None:

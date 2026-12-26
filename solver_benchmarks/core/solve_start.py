@@ -43,6 +43,17 @@ def mark(path: Path | None) -> None:
     write_state(path, {"wall_time": time.time()})
 
 
+def note_residuals(path: Path) -> None:
+    """Add to the mark that the worker is computing the returned point's
+    residuals (the worker, shortly before the runner's deadline)."""
+    write_state(path, {**(read_state(path) or {}), "computing_residuals": True})
+
+
+def residuals_noted(path: Path) -> bool:
+    """Whether the worker said so (the runner, of a worker killed at its deadline)."""
+    return (read_state(path) or {}).get("computing_residuals") is True
+
+
 def seconds_before(path: Path, launched_at: float, at_most: float | None = None) -> float | None:
     """Seconds from the worker's launch (``launched_at``, the runner's ``time.time()``)
     to the start of its solve, from the worker's state file; None when the worker has

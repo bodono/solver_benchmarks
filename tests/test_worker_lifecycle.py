@@ -955,7 +955,7 @@ def test_a_separator_only_pythonpath_is_not_handed_to_a_matrix_child(
 
 # A solver whose solve finishes, after which the process dies at interpreter
 # exit ("crash"), hangs there ("hang"), or never gets through the residuals of
-# the returned point ("residuals").
+# the returned point ("residuals"); or one that never finishes ("solver").
 _BAD_ENDINGS = textwrap.dedent(
     """
     import atexit, os, signal, time
@@ -978,8 +978,10 @@ _BAD_ENDINGS = textwrap.dedent(
                 atexit.register(lambda: os.kill(os.getpid(), signal.SIGSEGV))
             elif ending == "hang":
                 atexit.register(lambda: time.sleep(600))
-            else:
+            elif ending == "residuals":
                 kkt.qp_residuals(Unread(), *[Unread()] * 6)
+            else:
+                time.sleep(600)
             return SolverResult(status="optimal", objective_value=1.5, iterations=1, run_time_seconds=0.01)
 
     registry.SOLVERS["badending"] = BadEnding
@@ -1017,11 +1019,34 @@ def test_a_result_written_before_an_unclean_exit_is_kept(tmp_path: Path, monkeyp
     assert row["error"] is None
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="no faulthandler.register")
-def test_a_solve_killed_in_the_harness_residuals_says_so(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("ending", ["residuals", "solver"])
+def test_a_solve_killed_in_the_harness_residuals_says_so(tmp_path: Path, monkeypatch, ending):
     """The residuals of the returned point count against the grace. A kill
     during them loses a finished solve, which the row must not hide."""
-    row = _run_bad_ending(tmp_path, monkeypatch, "residuals")
+    row = _run_bad_ending(tmp_path, monkeypatch, ending)
     assert (row["status"], row["run_time_seconds"]) == ("time_limit", 2.0)
-    assert row["info"] == {"killed_in_residuals": True}
-    assert row["error"].endswith("; the harness was computing residuals")
+    in_residuals = ending == "residuals"
+    assert row["info"] == ({"killed_in_residuals": True} if in_residuals else {})
+    assert row["error"].endswith("; the harness was computing residuals") is in_residuals
+
+
+def test_the_last_look_at_running_residuals_does_not_stop_them(tmp_path: Path):
+    """They are Python code around many small calls when the cones are many and
+    small. faulthandler, which reads the stack while that code runs, followed a
+    stale frame for ever on Python 3.12, about one time in three here."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    from solver_benchmarks import worker
+    from solver_benchmarks.analysis import kkt
+    from solver_benchmarks.core import solve_start
+
+    blocks = 40_000  # PSD of order 2: about a second
+    v = np.random.default_rng(0).normal(size=3 * blocks)
+    zero = sp.csc_matrix((v.size, v.size))
+    state = tmp_path / "solve_start.json"
+    solve_start.mark(state)
+    before = solve_start.read_state(state)
+    with worker._residuals_noted_before_the_kill(worker._LAST_LOOK_SECONDS + 0.05, state):
+        kkt.cone_residuals(zero, v, -sp.identity(v.size, format="csc"), v, {"s": [2] * blocks}, v, v, v)
+    assert solve_start.read_state(state) == {**before, "computing_residuals": True}

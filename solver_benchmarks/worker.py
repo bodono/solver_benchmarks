@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import faulthandler
 import json
 import math
 import os
 import signal
 import sys
+import threading
 import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -87,29 +87,42 @@ def _limit_memory(limit_mb: int, artifacts_dir: Path) -> None:
     warmup.write_state(artifacts_dir / memory_limit.STATE_FILE, memory_limit.apply(limit_mb))
 
 
-# How long before the runner's deadline the worker writes its stack.
-_STACK_LEAD_SECONDS = 0.5
+# How long before the runner's deadline the worker looks where its solve is.
+_LAST_LOOK_SECONDS = 0.5
+_RESIDUALS_MODULE = "solver_benchmarks.analysis.kkt"
 
 
 @contextmanager
-def _stack_before_the_kill(kill_after: float | None) -> Iterator[None]:
-    """Write the Python stack to stderr shortly before the runner kills this
-    worker, ``kill_after`` seconds from now, unless the solve ends first.
+def _residuals_noted_before_the_kill(kill_after: float | None, state: Path) -> Iterator[None]:
+    """Note in ``state`` (core/solve_start.py) if this worker is computing
+    residuals shortly before the runner kills it, ``kill_after`` seconds from
+    now: the solver had returned, and the runner's row says so.
 
-    The stack tells the runner whether the harness was computing residuals
-    (``runner._RESIDUALS_FRAME``), and a reader of stderr.log where the solve
-    was. ``faulthandler`` writes it from a thread of its own, so also during a
-    long call of a solver or of LAPACK. A handler of the runner's SIGTERM
-    would not do: run in the interrupted thread, it dies of SIGILL inside
-    Accelerate's ``eigh`` on an Apple M4."""
-    if kill_after is None or kill_after <= _STACK_LEAD_SECONDS:
+    A timer thread looks at the Python stack of the solve while it holds the
+    interpreter lock. The residuals give that up often enough, LAPACK's
+    factorizations included; a solver that never does is not in the residuals.
+    ``faulthandler`` would read the stack without the lock: while Python code
+    runs, it can follow a stale frame without end, and the solve then never
+    returns."""
+    if kill_after is None:
         yield
         return
-    faulthandler.dump_traceback_later(kill_after - _STACK_LEAD_SECONDS, file=sys.stderr)
+    solving = threading.get_ident()
+
+    def look() -> None:
+        frame = sys._current_frames().get(solving)
+        while frame is not None and frame.f_globals.get("__name__") != _RESIDUALS_MODULE:
+            frame = frame.f_back
+        if frame is not None:
+            solve_start.note_residuals(state)
+
+    timer = threading.Timer(kill_after - _LAST_LOOK_SECONDS, look)
+    timer.daemon = True
+    timer.start()
     try:
         yield
     finally:
-        faulthandler.cancel_dump_traceback_later()
+        timer.cancel()
 
 
 def run_payload(payload: dict) -> ProblemResult:
@@ -132,9 +145,10 @@ def run_payload(payload: dict) -> ProblemResult:
         warmup_record = _warm_up(payload, solver, problem, artifacts_dir)
         before_solve = set(sys.modules.copy())
         # The runner's deadline counts from here (core/solve_start.py).
-        solve_start.mark(artifacts_dir / solve_start.STATE_FILE)
+        solve_state = artifacts_dir / solve_start.STATE_FILE
+        solve_start.mark(solve_state)
         try:
-            with _stack_before_the_kill(payload.get("kill_after_seconds")):
+            with _residuals_noted_before_the_kill(payload.get("kill_after_seconds"), solve_state):
                 solver_result = solver.solve(problem, artifacts_dir)
         finally:
             # Modules first imported during the adapter's whole ``solve`` call
