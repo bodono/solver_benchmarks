@@ -756,7 +756,8 @@ def completion_summary(
 
     A dataset whose expected problems are unknown (``expected_problems_unknown``)
     gets empty ``expected``, ``missing`` and ``unexpected`` counts and
-    ``complete`` False.
+    ``complete`` False. Pairs with rows but no planned solve are not checked;
+    ``rows_outside_manifest`` lists them.
     """
     run_dir = Path(run_dir)
     if results is None:
@@ -829,6 +830,53 @@ def completion_summary(
     if unknown:
         table = table.astype({"expected": "Int64", "missing": "Int64", "unexpected": "Int64"})
     return table
+
+
+def rows_outside_manifest(
+    run_dir: str | Path,
+    results: pd.DataFrame,
+    *,
+    repo_root: str | Path | None = None,
+    data_root: str | Path | None = None,
+) -> pd.DataFrame:
+    """Recorded rows per ``(solver, dataset)`` pair the manifest plans no solve for.
+
+    A run directory used again with another config keeps the rows of the
+    solvers and datasets the new config does not name (each ``bench run``
+    rewrites the manifest), and merges written before ``derived.selections``
+    plan only the first shard. Comparisons use these rows; completion checks
+    know nothing about them. Empty without a manifest.
+    """
+    columns = ["solver_id", "dataset", "rows"]
+    manifest_path = Path(run_dir) / "manifest.json"
+    if results.empty or not manifest_path.exists():
+        return pd.DataFrame(columns=columns)
+    jobs, _ = _jobs_for_run(manifest_path, repo_root, data_root)
+    planned_solvers = {solver_id for solver_id, _ in jobs}
+    has_dataset = "dataset" in results.columns
+    keys = ["solver_id", "dataset"] if has_dataset else ["solver_id"]
+    counts = results.groupby(keys, observed=True).size().reset_index(name="rows")
+    outside = [
+        (str(row.solver_id), str(row.dataset)) not in jobs if has_dataset else str(row.solver_id) not in planned_solvers
+        for row in counts.itertuples()
+    ]
+    return counts[outside].reindex(columns=columns).reset_index(drop=True)
+
+
+def rows_outside_manifest_text(outside: pd.DataFrame, *, shown: int = 5) -> str:
+    """``outside`` (:func:`rows_outside_manifest`) in one sentence, "" when it is empty."""
+    if outside.empty:
+        return ""
+    pairs = [
+        f"{row.solver_id}{'' if pd.isna(row.dataset) else f' on {row.dataset}'} ({row.rows})"
+        for row in outside.itertuples()
+    ]
+    named = ", ".join(pairs[:shown]) + (f" and {len(pairs) - shown} more" if len(pairs) > shown else "")
+    rows, what = int(outside["rows"].sum()), "solver/dataset pair" + ("" if len(pairs) == 1 else "s")
+    return (
+        f"{rows} row{'' if rows == 1 else 's'} of {len(pairs)} {what} the manifest does not plan "
+        f"{'is' if rows == 1 else 'are'} compared too, but not checked for completeness: {named}."
+    )
 
 
 def missing_results(
@@ -1103,6 +1151,8 @@ def failures_with_successful_alternatives(
         *keys,
         "solver_id",
         "status",
+        "status_reported",
+        "verify.reason",
         "best_success_solver",
         f"best_success_{metric}",
         "artifact_dir",
@@ -1134,7 +1184,7 @@ def failures_with_successful_alternatives(
         best_lookup[f"best_success_{metric}"] = best_successes[metric]
     best_lookup = best_lookup.reset_index()
     failure_columns = [
-        col for col in (*keys, "solver_id", "status", "artifact_dir", "error")
+        col for col in (*keys, "solver_id", "status", "status_reported", "verify.reason", "artifact_dir", "error")
         if col in failures.columns
     ]
     merged = failures[failure_columns].merge(best_lookup, on=keys, how="inner")
@@ -1265,6 +1315,9 @@ def solver_problem_tables(
         *keys,
         "problem_kind",
         "status",
+        # what the solver reported, and why verification kept or changed it
+        "status_reported",
+        "verify.reason",
         "run_time_seconds",
         "iterations",
         "objective_value",

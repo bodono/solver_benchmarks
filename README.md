@@ -1347,7 +1347,8 @@ Each `bench run` into the directory rewrites `manifest.json` and
 describe only the last config run (here `osqp_1_1.yaml`). The results of both
 environments are kept and analysed, but `bench missing` and the completion
 table in `bench summary` / `bench report` check only the last config's solver
-variants: an interrupted first-environment run is not reported as incomplete.
+variants: they name the other rows as outside the manifest, and an interrupted
+first-environment run is not reported as incomplete.
 When the full plan matters, use the environment matrix below, whose manifest
 records every environment's variants, or run each environment into its own
 directory and combine them with `bench merge`.
@@ -1519,9 +1520,9 @@ Run and analysis commands:
 |---|---|---|
 | `bench run CONFIG_PATH` | `--run-dir PATH`, `--repo-root PATH` (default: the current directory if it has `problem_classes`, else the checkout the package was installed from, as for the other commands), `--data-root PATH`, `--prepare-data` default false, `--stream-output` / `--no-stream-output`, `--environment-id ID`, `--environment-metadata JSON` | Execute a benchmark config. Without `--run-dir`, creates a new immutable run directory named from `run.name` or the config filename stem plus a readable UTC timestamp, and copies the source config into the run directory. With `--run-dir`, resumes/appends to that run subject to `resume: true`. `--data-root` sets the `data_root` dataset option of every dataset in the config: the directory used in place of `problem_classes/`, holding each dataset's `*_data` folder. Without `--prepare-data`, missing external data is reported with exact preparation commands instead of being downloaded implicitly. `--no-stream-output` keeps solver stdout/stderr in per-solve log files but does not tee it to the terminal; benchmark progress still prints. The environment flags are normally used by version-comparison workflows and are recorded in result metadata. |
 | `bench env run CONFIG_PATH` | `--run-dir PATH`, `--repo-root PATH`, `--stream-output` / `--no-stream-output` | Execute an environment matrix config. Each environment supplies a Python executable, optional install commands, metadata, and solver variants; all results are written into one run directory, with the source environment config copied into it. `--no-stream-output` is forwarded to each child benchmark run. |
-| `bench summary RUN_DIR` | `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Print how the statuses were verified, solver metrics, status counts, a verification table (per solver: the tolerance its settings requested and where that came from, the tolerances its rows were checked at, and the claims kept, demoted, promoted, returned after the time limit and kept unverified), and run completion information. Statuses are KKT-verified by default (see [Independent KKT verification](#independent-kkt-verification)); the verification options choose another rule. Solver metrics count each `(dataset, problem, solver)` once (a duplicated solve counts as its successful attempt); `total` is the number of solves the success and failure counts and rates are over (planned solves never recorded included), `completed` the number with a recorded result; run time and iteration totals cover every solve, means, medians and maxima the successful ones. A dataset whose expected problems are unknown (no problems of it found here) has empty `expected`, `missing` and `unexpected` counts, `complete` False, and a line saying so. |
+| `bench summary RUN_DIR` | `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Print how the statuses were verified, solver metrics, status counts, a verification table (per solver: the tolerance its settings requested and where that came from, the tolerances its rows were checked at, and the claims kept, demoted, promoted, returned after the time limit and kept unverified), and run completion information. Statuses are KKT-verified by default (see [Independent KKT verification](#independent-kkt-verification)); the verification options choose another rule. Solver metrics count each `(dataset, problem, solver)` once (a duplicated solve counts as its successful attempt); `total` is the number of solves the success and failure counts and rates are over (planned solves never recorded included), `completed` the number with a recorded result; run time and iteration totals cover every solve, means, medians and maxima the successful ones. A dataset whose expected problems are unknown (no problems of it found here) has empty `expected`, `missing` and `unexpected` counts, `complete` False, and a line saying so; another line names the solver/dataset pairs with rows the manifest does not plan. |
 | `bench failures RUN_DIR` | `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Print success/failure rates by solver over KKT-verified statuses, one count per solve. Planned solves with no recorded row count as `not_attempted` failures, as in the report (`bench summary` counts them the same way). Only `optimal` counts as success by default; on problems known to be infeasible or unbounded only the matching certificate does (see [Known outcomes](#known-outcomes)). |
-| `bench missing RUN_DIR` | `--repo-root PATH`, `--data-root PATH` | Print missing `(solver, dataset, problem)` results relative to the run manifest and dataset filters (which rows exist, so no verification is needed). A dataset whose expected problems cannot be listed (its directory is not found here or holds none of its problems) is named with that directory, instead of being reported complete. |
+| `bench missing RUN_DIR` | `--repo-root PATH`, `--data-root PATH` | Print missing `(solver, dataset, problem)` results relative to the run manifest and dataset filters (which rows exist, so no verification is needed). A dataset whose expected problems cannot be listed (its directory is not found here or holds none of its problems) is named with that directory, instead of being reported complete, and so are the solver/dataset pairs with rows the manifest does not plan. |
 | `bench profile RUN_DIR` | `--metric FIELD` default `run_time_seconds`, `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Write Dolan-More performance profile data, over KKT-verified statuses, to `performance_profile_<metric>.csv` (how they were verified is printed on stderr). Solves the manifest planned but the run did not record count as failures; `--repo-root` and `--data-root` locate the dataset directories used to list them (see below). |
 | `bench geomean RUN_DIR` | `--metric FIELD` default `run_time_seconds`, `--shift VALUE` default metric-dependent, `--max-value VALUE` optional, `--success-only` default false, `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Write shifted geometric means, over KKT-verified statuses, into the run directory. Time-metric failures cost three times the manifest's time limit unless `--max-value` overrides it; use `--success-only` for solved-problem-only geomeans. |
 | `bench plot RUN_DIR` | `--metric FIELD` default `run_time_seconds`, `--output-dir PATH` default run dir, `--max-value VALUE` optional, `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Write PNG plots, over KKT-verified statuses, for Dolan-More profile, cactus plot, pairwise scatter, performance-ratio heatmap, shifted geomean, status heatmap, failure rates, three KKT-residual plots (per-solver boxplot, problem-by-solver heatmap, and KKT-accuracy profile), a setup-vs-solve time breakdown (`setup_solve_breakdown.png`), and a difficulty-scaling plot of the metric by problem size (`difficulty_scaling_<metric>.png`). |
@@ -1702,7 +1703,8 @@ counts, and completion counts. The completion table is the fastest way to detect
 an interrupted run: every `(solver, dataset)` row should have `missing = 0` and
 `complete = True`. For multi-dataset runs, `bench summary` and `bench missing`
 emit one row per `(solver, dataset)` pair so an interrupted dataset is easy to
-spot.
+spot. The table covers what the manifest plans; rows of other pairs, left by an
+earlier config of the same directory, are named below it.
 
 Generate a Dolan-More performance-profile CSV:
 
@@ -2180,7 +2182,13 @@ directory that was not found or held no problems, the report names the dataset,
 and solves on its problems that no solver recorded are not charged. Merged-run selections retain
 each source's filters and solver associations when determining planned jobs.
 Comparisons then use the combined observed/expected problem population for all
-retained solvers, whereas completion reports count only planned jobs.
+retained solvers, whereas completion reports count only planned jobs. Rows
+outside the manifest (of a solver or dataset the config no longer names) are
+therefore compared like the others, and every solver is charged a failure on a
+problem it has no row for, planned or not; the report, `bench summary` and
+`bench missing` name such rows, and the report says how many of the charged
+solves nobody planned. When the solvers were not given one problem list, read
+the report's By Dataset tables.
 No-manifest analyses use the union of observed problems crossed with observed solvers. Python callers can
 pass `expected=` as a DataFrame of `dataset`, `problem`, and `solver_id` identities
 to include completely absent solvers or problems. Duplicate attempts contribute
@@ -2197,9 +2205,13 @@ functions get the same resolution through their `metric=` argument
 (`run_time_seconds` by default).
 A solver that reports no value of the metric on any of its successful solves
 (several adapters never set `solve_time_seconds` or `setup_time_seconds`) is left
-out of profiles and geomeans on that metric with a warning, instead of having
-its solved problems scored as failures; a solver that reports it elsewhere is
-still charged for a success without a usable value.
+out of profiles, cactus plots and geomeans on that metric with a warning (also in
+the report), instead of having its solved problems scored as failures; a solver
+that reports it elsewhere is still charged for a success without a usable value.
+A solution has no certificate residual and a certificate no solution residuals,
+so comparisons on a `kkt.*` metric also leave out the problems whose
+[known outcome](#known-outcomes) has no value of it: those known to be infeasible
+or unbounded, or, for `kkt.cert_res`, all the others.
 
 Generate PNG plots:
 
@@ -2218,15 +2230,15 @@ bench report results/<run_id> --metric iterations --output-dir reports/my_run
 `bench report` writes:
 
 - A `## Verification` section near the top (and one sentence in the executive summary) saying how the statuses of every table and plot were verified, with the per-solver table of `bench summary` in `verification.csv` and, in `verification_changes.csv`, the rows of each solver by reported and verified status.
-- A generated Markdown report at `index.md`, mirrored to `README.md`, that presents run metadata, completion, solver metrics, status counts, plots, diagnostics, provenance (including the captured `### System` block — CPU model, cores, RAM, OS, library versions), and links to the full CSV artifacts in a single document.
-- Solver-level metrics, status counts, failure rates, completion, and missing results.
+- A generated Markdown report at `index.md`, mirrored to `README.md`, that presents run metadata, completion, solver metrics, status counts, plots, diagnostics, provenance (including the captured `### System` block — CPU model, cores, RAM, OS, library versions — and the solver package versions the rows recorded, with the commit of a build from source), and links to the full CSV artifacts in a single document.
+- Solver-level metrics, status counts, failure rates, completion (incomplete pairs first), missing results, and the rows outside the manifest (`rows_outside_manifest.csv`).
 - Dolan-More performance-profile CSVs and plots. In the profile, cactus, KKT-accuracy and difficulty-scaling plots each solver has one colour and line style (and marker), the same in every plot of the run: ten colours, then the same colours dashed, dash-dotted and dotted, so up to 40 solvers look different.
 - Cactus plots showing the fraction of problems solved under each time/iteration budget, over the same problems as the performance profile (planned solves never recorded included) and with values floored at the profile's resolution (0.01 s, one iteration).
 - A difficulty-scaling table and plot: problems in equal-population bins of `metadata.n`, each sized from any of its rows that recorded it (a solve killed at the time limit or lost to a worker crash records no dimensions), with the solves of problems no row sized in a row with an empty `size_bin`.
 - Pairwise scatter plots for problems solved by both solvers.
 - Pairwise speedup tables with wins/losses/ties and largest wins.
 - A per-problem cross-solver table, `problem_solver_comparison.csv`, with columns such as `qtqp_default__status`, `qtqp_default__run_time_seconds`, and `qtqp_default__iterations`.
-- Per-solver problem tables under `solver_problem_tables/`, with rows as problems and columns for status, runtime, iterations, objective, the KKT residuals `kkt.primal_res_rel`, `kkt.dual_res_rel`, `kkt.comp_slack`, `kkt.comp_slack_rel` and `kkt.duality_gap_rel`, artifact path, and problem dimensions when available. Complementary slackness is shown absolute (`kkt.comp_slack`, in objective units) and relative (`kkt.comp_slack_rel`, scaled like the duality gap) for inspection only: verification does not check it, so it never changes a status. A residual a row did not record (a failed solve, an infeasibility certificate) is blank. Per-solver files and per-dataset `by_dataset/` folders are named like the run's artifact directories (`solver_problem_tables/scs__scale=1e+06.csv`); ids that would still share a name (compared case-insensitively) each get `~` and the first 8 hex digits of the id's SHA-256 appended instead, and the artifact index names the id of each such file.
+- Per-solver problem tables under `solver_problem_tables/`, with rows as problems and columns for the verified and the reported status, the verification's reason, runtime, iterations, objective, the KKT residuals `kkt.primal_res_rel`, `kkt.dual_res_rel`, `kkt.comp_slack`, `kkt.comp_slack_rel` and `kkt.duality_gap_rel`, artifact path, and problem dimensions when available. Complementary slackness is shown absolute (`kkt.comp_slack`, in objective units) and relative (`kkt.comp_slack_rel`, scaled like the duality gap) for inspection only: verification does not check it, so it never changes a status. A residual a row did not record (a failed solve, an infeasibility certificate) is blank. Per-solver files and per-dataset `by_dataset/` folders are named like the run's artifact directories (`solver_problem_tables/scs__scale=1e+06.csv`); ids that would still share a name (compared case-insensitively) each get `~` and the first 8 hex digits of the id's SHA-256 appended instead, and the artifact index names the id of each such file.
 - Objective-spread and slowest-solve tables.
 - Failures-with-successful-alternatives tables, listing problems where one solver failed but at least one other solver succeeded.
 - Status and performance-ratio heatmaps.

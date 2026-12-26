@@ -25,6 +25,8 @@ from solver_benchmarks.analysis.tables import (
     expected_results,
     failure_rates,
     missing_results,
+    rows_outside_manifest,
+    rows_outside_manifest_text,
     solver_metrics,
 )
 from solver_benchmarks.analysis.verify import (
@@ -528,6 +530,9 @@ def summary_cmd(run_dir: Path, repo_root: Path | None, data_root: Path | None, *
     if not completion.empty:
         click.echo("\nCompletion:")
         click.echo(completion.to_string(index=False))
+    outside = rows_outside_manifest(run_dir, df, repo_root=repo_root, data_root=data_root)
+    if not outside.empty:
+        click.echo(rows_outside_manifest_text(outside))
     for message in expected_problems_unknown(run_dir, repo_root=repo_root, data_root=data_root).values():
         click.echo(message)
 
@@ -555,10 +560,13 @@ def missing_cmd(run_dir: Path, repo_root: Path | None, data_root: Path | None) -
     df = load_results(run_dir, verify=False)
     missing = missing_results(run_dir, df, repo_root=repo_root, data_root=data_root)
     unknown = expected_problems_unknown(run_dir, repo_root=repo_root, data_root=data_root)
+    outside = rows_outside_manifest(run_dir, df, repo_root=repo_root, data_root=data_root)
     if not missing.empty:
         click.echo(missing.to_string(index=False))
     elif not unknown:
-        click.echo("No missing results.")
+        click.echo("No missing results." if outside.empty else "No missing results among the solves the manifest plans.")
+    if not outside.empty:
+        click.echo(rows_outside_manifest_text(outside))
     for message in unknown.values():
         click.echo(message)
 
