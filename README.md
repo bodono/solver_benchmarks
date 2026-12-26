@@ -1769,9 +1769,10 @@ for. That requested tolerance is the loosest of the feasibility and gap
 tolerances, absolute and relative, the solver is asked to meet, with every
 knob the settings leave unset at the library's default: a solver that stops
 on `r <= abs + rel * N` has `r / (1 + N) <= max(abs, rel)`, which is how the
-harness measures its residuals, and the factor of ten absorbs the different
-norms and scalings solvers measure in (it is the factor of the published
-3.3.2 figures, which were verified at `--tol 10*eps`). Each adapter computes
+harness measures its residuals (`N` over the rows with a finite bound, those a
+solver is given), and the factor of ten absorbs the different norms and
+scalings solvers measure in (it is the factor of the published 3.3.2 figures,
+which were verified at `--tol 10*eps`). Each adapter computes
 it with its own alias translation (`SolverAdapter.requested_tolerance`), so
 `eps`, `eps_abs` and `eps_rel` mean what they mean in a solve. Certificates
 are held to the same tolerance as the row's solutions. The solvers' own
@@ -2063,11 +2064,11 @@ certificate whose residuals cancel exactly is still a proof however wide the
 range of its entries (the first problem with `a − b ≥ 0` added, and the same
 `y` with weight 1 on that row).
 
-A bound of `1e18` or more, which the residuals read as absent
-(`kkt._INF_BOUND`), counts as a bound for the dual proof (a direction must
-respect it: a solver may hold the row to it) and not for the primal one (no
-weight on it, not in the box), so each proof holds whichever way such a bound
-is meant.
+A bound between `1e18` and `1e19`, which the residuals read as absent
+(`kkt._INF_BOUND`) but the solvers are given, counts as a bound for the dual
+proof (a direction must respect it) and not for the primal one (no weight on
+it, not in the box), so each proof holds whichever way such a bound is meant.
+A bound of `1e19` or more is absent for both, as it is for every solver.
 
 Its limits:
 - It covers linear constraints only (QP bounds, zero and nonnegative cones).

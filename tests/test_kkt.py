@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 
 import numpy as np
+import pytest
 import scipy.sparse as sp
 
 from solver_benchmarks.analysis import kkt
@@ -113,6 +114,56 @@ def test_qp_residuals_detect_infeasible_point():
     y = np.array([0.0])
     res = kkt.qp_residuals(P, q, A, l, u, x, y)
     assert res["primal_res"] >= 3.0
+
+
+@pytest.mark.parametrize("absent", [np.inf, 1.0e20])
+def test_qp_primal_residual_is_not_scaled_by_free_rows(absent):
+    # x1 <= 1 violated by 1, next to a free variable of size 1e6. Datasets
+    # with one row per variable write a row for it; dropping the row leaves
+    # the same problem, so it must leave the same relative residual.
+    P, q = sp.csc_matrix((2, 2)), np.zeros(2)
+    x = np.array([2.0, 1.0e6])
+    with_free_row = kkt.qp_residuals(
+        P, q, sp.csc_matrix(np.eye(2)), np.array([-absent, -absent]), np.array([1.0, absent]), x, np.zeros(2)
+    )
+    without = kkt.qp_residuals(P, q, sp.csc_matrix([[1.0, 0.0]]), np.array([-np.inf]), np.array([1.0]), x, np.zeros(1))
+    assert with_free_row["primal_res_rel"] == without["primal_res_rel"] == 1.0 / 3.0
+
+
+def _both_forms(q, A, b, x, y):
+    """Residuals of ``min q'x  s.t.  Ax <= b`` at ``(x, y)`` in the QP and the cone form."""
+    A = sp.csc_matrix(np.asarray(A, dtype=float))
+    q, b, x, y = (np.asarray(v, dtype=float) for v in (q, b, x, y))
+    P = sp.csc_matrix((q.size, q.size))
+    return (
+        kkt.qp_residuals(P, q, A, np.full(b.size, -np.inf), b, x, y),
+        kkt.cone_residuals(P, q, A, b, {"l": b.size}, x, y, b - A @ x),
+    )
+
+
+def test_relative_duality_gap_is_a_magnitude_in_both_forms():
+    # min -x s.t. x <= 4 at the feasible x = 1 with the optimal multiplier 1:
+    # primal objective -1, dual objective -4, gap 3 over 1 + 1 + 4.
+    for res in _both_forms([-1], [[1]], [4], [1], [1]):
+        assert (res["primal_obj"], res["dual_obj"]) == (-1.0, -4.0)
+        assert (res["duality_gap"], res["duality_gap_rel"]) == (3.0, 0.5)
+    # At x = 7 (infeasible) the primal objective is below the dual one: the
+    # gap is negative, its relative size is not.
+    for res in _both_forms([-1], [[1]], [4], [7], [1]):
+        assert (res["duality_gap"], res["duality_gap_rel"]) == (-3.0, 0.25)
+
+
+def test_a_large_negative_gap_shows_at_a_nearly_feasible_point():
+    # min 2^20 (x - z) s.t. x >= 1, z <= 1, at x = 1 - 2^-20, z = 1 + 2^-20:
+    # violations of 1e-6 times multipliers of 1e6 put the primal objective 2
+    # below the dual one.
+    big, small = 2.0**20, 2.0**-20
+    for res in _both_forms([big, -big], [[-1, 0], [0, 1]], [-1, 1], [1 - small, 1 + small], [big, big]):
+        assert res["dual_res"] == 0.0
+        assert res["duality_gap"] == -2.0
+        assert res["duality_gap_rel"] == 2.0 / 3.0
+        # The primal scale is that of Ax and the bounds, not of the multipliers.
+        assert res["primal_res_rel"] == small / (2.0 + small)
 
 
 def test_qp_residuals_sentinel_bounds_gap_immune_to_tiny_multiplier():
@@ -650,6 +701,22 @@ def test_exp_cone_projection_satisfies_moreau_conditions():
     dual = kkt._project_exp_dual(points)
     for v, p in zip(points, dual):
         _check_projection(v, p, _in_exp_dual, _in_exp)
+
+
+def test_dual_exp_cone_distance_is_exact_at_the_boundary():
+    # Boundary points of K_exp* = {u < 0, -u exp(v / u) <= e w}, with
+    # log(w / -u) up to 30: an inactive exponential term. A solver that
+    # projects its iterate (SCS) returns multipliers like these.
+    w = np.repeat(np.array([1.0e-2, 1.0, 1.0e3]), 301)
+    log_ratio = np.tile(np.linspace(0.0, 30.0, 301), 3)
+    u = -w * np.exp(-log_ratio)
+    y = np.column_stack([u, u * (1.0 + log_ratio), w])
+    distance = np.max(np.abs(kkt._project_exp_dual(y) - y), axis=1)
+    assert np.max(distance / (1.0 + w)) < 1e-12
+    # A multiplier far below the cone's face w = 0: the closest point of the
+    # cone moves only its third coordinate, to about 0.
+    y = np.array([[-3.436e5, 2.351e8, -29.4]])
+    assert np.max(np.abs(kkt._project_exp_dual(y) - y)) == pytest.approx(29.4, rel=1e-6)
 
 
 def test_exp_cone_projection_of_a_row_does_not_depend_on_the_others():

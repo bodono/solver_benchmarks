@@ -64,6 +64,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from solver_benchmarks.core.problem import as_list, cone_items_in_row_order, cone_row_count
+from solver_benchmarks.transforms.cones import _INF_CUT
 
 _EPS = 1.0e-16
 # Shortest run of equal-sized second-order cones projected as one batch.
@@ -152,8 +153,11 @@ def qp_residuals(
     gap = primal_obj - dual_obj
     gap_norm = 1.0 + abs(primal_obj) + abs(dual_obj)
 
+    # Rows without a finite bound constrain nothing and no solver is given
+    # them, so their Ax (the free variables themselves in the datasets that
+    # write one row per variable) is not a scale for the violations.
     norm_pri = 1.0 + max(
-        _inf_norm(Ax),
+        _inf_norm(np.where(finite_l | finite_u, Ax, 0.0)),
         _inf_norm(np.where(finite_l, l, 0.0)),
         _inf_norm(np.where(finite_u, u, 0.0)),
     )
@@ -860,14 +864,16 @@ def _qp_dual_proof(P, q: np.ndarray, A, l: np.ndarray, u: np.ndarray, x: np.ndar
     of ``[l, u]``, i.e. ``(Ax)_i ≤ 0`` where ``u_i`` is present and ``≥ 0``
     where ``l_i`` is.
 
-    A bound counts as present unless it is infinite, including one of
-    ``_INF_BOUND`` or more, which the residuals read as absent: a solver may
-    hold the row to it (HiGHS keeps bounds below 1e20), and a direction that
-    leaves a bound of 5e18 behind (``min −x`` subject to ``x ≤ 5e18``) is no
-    proof. The primal proof reads such bounds as absent instead, the safe
-    side for it (it then puts no weight on them and does not use them in
-    the box), so both proofs hold whichever way such a bound is meant."""
-    return _dual_proof(P, q, A, x, u != np.inf, l != -np.inf)
+    A bound beyond the cutoff every adapter shares (``transforms.cones``,
+    1e19) is absent: the datasets write absent bounds as ±1e20 and no solver
+    is given them. One between ``_INF_BOUND`` and that cutoff, which the
+    residuals read as absent, counts as present here: the solvers are given
+    it, and a direction that leaves a bound of 5e18 behind (``min −x``
+    subject to ``x ≤ 5e18``) is no proof. The primal proof reads such bounds
+    as absent instead, the safe side for it (it then puts no weight on them
+    and does not use them in the box), so both proofs hold whichever way such
+    a bound is meant."""
+    return _dual_proof(P, q, A, x, ~(u >= _INF_CUT), ~(l <= -_INF_CUT))
 
 
 def _cone_dual_proof(P, q: np.ndarray, A, cone: dict[str, Any], x: np.ndarray) -> dict[str, Any]:
@@ -1183,7 +1189,8 @@ def _exp_constraint(v: np.ndarray, mu: np.ndarray) -> np.ndarray:
     """``x₁ + x₂ log(x₂ / x₃)`` at the minimizer for multiplier ``mu``."""
     x2, x3 = _exp_inner(v[:, 1], v[:, 2], mu)
     with np.errstate(divide="ignore", invalid="ignore"):
-        entropy = np.where(x2 > 0, x2 * np.log(x2 / x3), 0.0)
+        # Two logarithms: the quotient underflows for a subnormal x2.
+        entropy = np.where(x2 > 0, x2 * (np.log(x2) - np.log(x3)), 0.0)
     return v[:, 0] - mu + entropy
 
 
@@ -1229,9 +1236,32 @@ def _exp_inner(s: np.ndarray, t: np.ndarray, mu: np.ndarray) -> tuple[np.ndarray
 
 
 def _project_exp_dual(v: np.ndarray) -> np.ndarray:
-    """Projection onto K_exp* by Moreau: ``Π_K*(v) = v + Π_K(−v)``."""
+    """Projection onto K_exp* by Moreau: ``Π_K*(v) = v + Π_K(−v)``.
+
+    For ``v`` on or next to the boundary of K_exp* the exact ``Π_K(−v)`` is
+    about zero, and what is computed is its absolute error (up to 6e-7 of
+    ``v``). The points of K_exp* reached by raising ``v``'s second or third
+    coordinate, or on its face ``u = 0``, bound the distance from above and
+    are near-optimal exactly there, so the closest point is kept (as
+    :func:`_project_exp_general` does for K_exp).
+    """
     v = np.asarray(v, dtype=float).reshape(-1, 3)
-    return v + _project_exp(-v)
+    r, s, t = v[:, 0], v[:, 1], v[:, 2]
+    negative = r < 0
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        raised_t = np.where(negative, np.maximum(t, -r * np.exp(s / r - 1.0)), np.inf)
+        raised_s = np.where(negative & (t > 0), np.maximum(s, r * (1.0 + np.log(t / -r))), np.inf)
+        candidates = np.stack([
+            v + _project_exp(-v),
+            np.column_stack([r, s, raised_t]),
+            np.column_stack([r, raised_s, t]),
+            np.column_stack([np.zeros_like(r), np.maximum(s, 0.0), np.maximum(t, 0.0)]),
+        ])
+        distances = np.sum((candidates - v[None, :, :]) ** 2, axis=2)
+    # A candidate without a finite distance is never the closest (the first
+    # one is kept for a non-finite v).
+    best = np.argmin(np.where(np.isfinite(distances), distances, np.inf), axis=0)
+    return candidates[best, np.arange(v.shape[0])]
 
 
 # Power cone K_a = {(x, y, z): x^a y^(1-a) >= |z|, x, y >= 0} for 0 < a < 1,
