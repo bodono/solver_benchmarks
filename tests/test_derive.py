@@ -1099,6 +1099,7 @@ def test_an_unreadable_manifest_is_a_one_line_error(tmp_path):
     assert "Unterminated string starting at: line 1 column" in result.output, result.output
     assert not (tmp_path / "o1").exists() and not (tmp_path / "o2").exists()
 
+
 def test_every_source_config_file_is_copied(tmp_path):
     src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=dict(_PASSING_KKT))])
     (src / "run_config.yaml").unlink()
@@ -1156,3 +1157,23 @@ def test_merge_names_the_solver_ids_configured_differently(tmp_path):
     assert result.exit_code == 0, result.output
     assert "warning: these runs gave the same solver id different settings or time limits" in result.stderr
     assert result.stderr.rstrip().endswith(": a")
+
+
+def test_default_output_name_and_printed_check_give_the_tolerance_exactly(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from solver_benchmarks.cli import main
+
+    src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=dict(_PASSING_KKT))])
+    result = CliRunner().invoke(main, ["kkt-verify", str(src), "--tol", "1.5e-3"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "src_kkt1.5e-03").exists()
+    assert "check=1.5e-03" in result.stdout
+    # 10 x 1e-6 is 9.999999999999999e-06
+    result = CliRunner().invoke(main, ["kkt-verify", str(src), "--requested-tol", "a=1e-6"])
+    assert "requested=1e-06\tcheck=1e-05" in result.stdout, result.output
+    # The run directory given as ".": the copy goes next to it, as for its name.
+    monkeypatch.chdir(src)
+    result = CliRunner().invoke(main, ["kkt-verify", ".", "--tol", "2e-3"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "src_kkt2e-03" / "results.jsonl").exists()

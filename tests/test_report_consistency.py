@@ -1086,6 +1086,7 @@ def test_report_plots_use_the_expected_problems_and_the_report_resolution(tmp_pa
     # the boxplot draws the attempt the tables describe (fewest iterations)
     assert sorted(boxes[0]["a"].tolist()) == sorted(np.log10([5e-4, 1e-9]).tolist())
 
+
 # --- a merge's report describes every merged run ---
 
 

@@ -89,12 +89,12 @@ def write_run_report(
     """
     run_dir = Path(run_dir)
     output_dir = Path(output_dir) if output_dir is not None else run_dir / "report"
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     if results is None:
         results = load_results(run_dir, verify=verify)
     if results.empty:
         return []
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     expected = expected_results(run_dir, repo_root=repo_root, data_root=data_root)
     # Without a recorded time limit only the penalized time geomean is left

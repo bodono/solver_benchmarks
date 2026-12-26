@@ -282,6 +282,7 @@ def test_recorded_options_go_through_a_subclass_constructor():
     plain = SyntheticQPDataset.from_recorded_options(options={"unread": 1})
     assert plain.options == {"unread": 1}
 
+
 # --- rows the manifest does not plan ---
 
 
@@ -345,3 +346,54 @@ def test_a_problem_no_longer_included_is_unexpected(tmp_path):
     (run / "manifest.json").write_text(json.dumps(manifest))
     (row,) = completion_summary(run, load_results(run)).to_dict("records")
     assert (row["expected"], row["missing"], row["unexpected"], row["complete"]) == (1, 0, 1, False)
+
+
+# --- a directory that is no run, a run without its manifest, a metric nobody has ---
+
+
+@pytest.mark.parametrize("command", ["summary", "failures", "missing", "profile", "geomean", "plot", "report"])
+def test_analysis_of_a_directory_that_is_no_run_is_refused_and_writes_nothing(tmp_path, command):
+    parent = tmp_path / "results"
+    (parent / "run").mkdir(parents=True)
+    result = CliRunner().invoke(main, [command, str(parent)])
+    assert result.exit_code == 1 and "is not a run directory" in result.output
+    assert [path.name for path in parent.iterdir()] == ["run"]
+
+
+def test_a_report_of_a_run_without_results_leaves_no_empty_directory(tmp_path):
+    run = _planned_and_leftover_run(tmp_path)
+    (run / "results.jsonl").unlink()
+    result = CliRunner().invoke(main, ["report", str(run)])
+    assert result.exit_code == 0, result.output
+    assert not (run / "report").exists()
+
+
+def test_missing_without_a_manifest_says_nothing_was_checked(tmp_path):
+    run = _planned_and_leftover_run(tmp_path)
+    (run / "manifest.json").unlink()
+    result = CliRunner().invoke(main, ["missing", str(run)])
+    assert result.exit_code == 1
+    assert "no manifest.json" in result.output and "No missing results" not in result.output
+    # The other commands compare what was recorded.
+    assert CliRunner().invoke(main, ["failures", str(run)]).exit_code == 0
+
+
+def test_a_run_left_with_only_its_parquet_is_still_analysed(tmp_path):
+    from solver_benchmarks.core.storage import normalize_table_for_parquet, read_results_jsonl
+
+    run = _planned_and_leftover_run(tmp_path)
+    normalize_table_for_parquet(read_results_jsonl(run / "results.jsonl")).to_parquet(run / "results.parquet")
+    for name in ("results.jsonl", "manifest.json"):
+        (run / name).unlink()
+    result = CliRunner().invoke(main, ["failures", str(run)])
+    assert result.exit_code == 0 and "old" in result.output
+
+
+@pytest.mark.parametrize("command", ["profile", "geomean", "plot", "report"])
+def test_a_metric_no_result_has_is_refused(tmp_path, command):
+    run = _planned_and_leftover_run(tmp_path)
+    before = sorted(run.iterdir())
+    result = CliRunner().invoke(main, [command, str(run), "--metric", "run_time_second"])
+    assert result.exit_code == 1
+    assert "'run_time_second' (did you mean 'run_time_seconds'?)" in result.output
+    assert sorted(run.iterdir()) == before
