@@ -392,6 +392,28 @@ def test_a_problem_whose_file_is_there_but_not_listed_is_not_called_missing(
     assert "bench data prepare" not in message and "good" not in message
 
 
+def test_a_shared_include_name_one_dataset_leaves_out_is_not_only_a_failed_download(
+    no_downloads, monkeypatch, tmp_path, repo_root
+):
+    """Preparation goes on to ask the other dataset, which does not have it
+    either; the file that is there is the useful part of the answer."""
+    from solver_benchmarks.core import runner
+
+    _cblib_config(tmp_path)
+    _two_downloads(monkeypatch, remote={"remote_a": set()}, local={"remote_a": set()})
+    config = parse_run_config(
+        {"run": {"include": ["semidefinite"], "auto_prepare_data": True},
+         "datasets": [
+             "remote_a", {"name": "cblib", "dataset_options": {"data_root": str(tmp_path / "data")}}
+         ],
+         "solvers": [{"id": "scs", "solver": "scs"}]}
+    )
+    with pytest.raises(RuntimeError) as raised:
+        runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    assert "HTTP Error 404: semidefinite" in str(raised.value)
+    assert "'cblib' does not list 'semidefinite', although" in str(raised.value)
+
+
 def test_a_missing_problem_beside_an_unlisted_one_still_gets_its_command(
     no_downloads, tmp_path, repo_root
 ):

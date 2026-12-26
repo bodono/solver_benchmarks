@@ -614,9 +614,18 @@ def _prepare_shared_include(
                 failures.setdefault(name, []).append(str(exc))
         listings[position] = (dataset_config, dataset, list(dataset.list_problems()))
     listed = {problem.name for _, _, problems in listings for problem in problems}
-    errors = [error for name, found in failures.items() if name not in listed for error in found]
-    if errors:
-        raise RuntimeError("\n".join(errors))
+    names = [name for name in failures if name not in listed]
+    if not names:
+        return
+    errors = [error for name in names for error in failures[name]]
+    for dataset_config, dataset, problems in listings:
+        # One of them may have the file and leave it out: that, not another's
+        # failed download, is then what is wrong.
+        if _shares_run_include(config, dataset_config) and (
+            files := unlisted_files(dataset, names, problems)
+        ):
+            errors.append(unlisted_files_message(f"Dataset {dataset_config.id!r}", files))
+    raise RuntimeError("\n".join(errors))
 
 
 def _may_have_problem(dataset: Any, listed: list[ProblemSpec], name: str) -> bool:
