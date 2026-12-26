@@ -1613,7 +1613,6 @@ Files:
 | File | Purpose |
 |---|---|
 | `manifest.json` | Run metadata, normalized config (an infinite setting is written as `Infinity`, which Python's `json` reads), config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
-| `previous_manifest.json` | Only after a `bench env run` into an existing run directory: the manifest it found there, with which its environments' runs compare rows that have no resume signature. |
 | `run_config.yaml` / `run_config.json` | Exact source config file passed to `bench run`, copied into the run directory before solving. |
 | `events.jsonl` | Structured warnings/events, including unavailable solvers and unsupported combinations. |
 | `results.jsonl` | One JSON record per completed or skipped solve. Human-readable and append-friendly. |

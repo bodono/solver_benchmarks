@@ -50,11 +50,7 @@ from solver_benchmarks.core.data_prepare import (
     unlisted_files,
     unlisted_files_message,
 )
-from solver_benchmarks.core.env_runner import (
-    MATRIX_RUNNER_PID_ENV,
-    PREVIOUS_MANIFEST_ENV,
-    run_environment_matrix,
-)
+from solver_benchmarks.core.env_runner import MATRIX_RUNNER_PID_ENV, run_environment_matrix
 from solver_benchmarks.core.parent_watch import watch_parent
 from solver_benchmarks.core.runner import run_benchmark
 from solver_benchmarks.datasets import get_dataset, list_datasets
@@ -322,7 +318,6 @@ def run_cmd(
     if prepare_data:
         config = replace(config, auto_prepare_data=True)
     env_metadata = _parse_json_option(environment_metadata)
-    previous_manifest = os.environ.pop(PREVIOUS_MANIFEST_ENV, None)
     try:
         with terminate_like_interrupt():
             _stop_with_matrix_runner()
@@ -341,7 +336,6 @@ def run_cmd(
                     data_root=data_root,
                 ),
                 source_config_path=config_path,
-                previous_manifest_path=Path(previous_manifest) if previous_manifest else None,
             )
     except (RuntimeError, ValueError, KeyError) as exc:
         raise click.ClickException(_error_text(exc)) from exc

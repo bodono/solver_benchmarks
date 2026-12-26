@@ -99,7 +99,6 @@ def run_benchmark(
     environment_metadata: dict | None = None,
     prepare_data_command: str | None = None,
     source_config_path: str | Path | None = None,
-    previous_manifest_path: Path | None = None,
 ) -> ResultStore:
     """Run every solve ``config`` plans into a run directory; return its store.
 
@@ -109,10 +108,6 @@ def run_benchmark(
     planning fails (missing data, a solver that may not be skipped), a run
     directory this call created is removed again, so no directory holding
     only a manifest is left behind; one that existed before is kept.
-
-    ``previous_manifest_path`` is the manifest a resume compares the recorded
-    rows with, when the caller has already replaced the directory's own
-    (``bench env run``, for each of its environments).
     """
     lock = RunDirLock()
     new_dir = _NewRunDir()
@@ -129,7 +124,6 @@ def run_benchmark(
             environment_metadata=environment_metadata,
             prepare_data_command=prepare_data_command,
             source_config_path=source_config_path,
-            previous_manifest_path=previous_manifest_path,
         )
     except BaseException:  # Ctrl+C in planning too
         new_dir.remove_if_unplanned()
@@ -181,7 +175,6 @@ def _run_benchmark(
     environment_metadata: dict | None,
     prepare_data_command: str | None,
     source_config_path: str | Path | None,
-    previous_manifest_path: Path | None,
 ) -> ResultStore:
     repo_root = Path(repo_root).resolve() if repo_root else default_repo_root()
     config = resolve_output_dir(config, repo_root)
@@ -210,10 +203,6 @@ def _run_benchmark(
         # Before ResultStore.create rewrites the manifest with this config.
         previous_manifest = ResultStore.read_manifest(run_dir)
         refuse_to_change_warmup(run_dir, config, previous_manifest)
-        if previous_manifest_path is not None:
-            previous_manifest = ResultStore.read_manifest(
-                previous_manifest_path.parent, previous_manifest_path.name
-            )
     available_solver_ids = {
         solver_config.id
         for solver_config in config.solvers

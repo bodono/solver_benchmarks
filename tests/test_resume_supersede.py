@@ -620,12 +620,10 @@ def matrix_children(fake_worker, monkeypatch):
 
     ran = []
 
-    def run_child(cmd, *, cwd, env=None):
+    def run_child(cmd, *, cwd):
         if cmd[0] == "missing":
             raise FileNotFoundError(cmd[0])
         ran.append(cmd[cmd.index("--environment-id") + 1])
-        for name, value in (env or {}).items():
-            monkeypatch.setenv(name, value)
         cli.main(cmd[cmd.index("run"):], standalone_mode=False)
 
     monkeypatch.setattr(env_runner, "_run_child", run_child)
@@ -701,24 +699,60 @@ def test_an_environment_matrix_leaves_a_directory_in_use_alone(
     assert _files(store.run_dir) == before
 
 
+def _without_signatures(run_dir: Path) -> None:
+    """Make the rows those of the first releases."""
+    rows = _rows(run_dir / "results.jsonl")
+    for row in rows:
+        del row["metadata"]["resume_signature"]
+    (run_dir / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize("manifest", [True, False])
+def test_an_interrupted_resume_does_not_adopt_unsigned_rows_of_other_settings(
+    fake_worker, monkeypatch, tmp_path: Path, repo_root: Path, manifest: bool
+):
+    """The settings of a row without a resume signature are in the manifest
+    alone, which a run replaces before it has solved the row again."""
+    store = run_benchmark(
+        _config(tmp_path, settings={"eps": 1e-4}), run_dir=tmp_path / "run", repo_root=repo_root
+    )
+    _without_signatures(store.run_dir)
+    if not manifest:
+        store.manifest_path.unlink()
+    changed = _config(tmp_path, settings={"eps": 1e-8})
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_module, "_run_one", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run_benchmark(changed, run_dir=store.run_dir, repo_root=repo_root)
+    fake_worker.calls.clear()
+
+    run_benchmark(changed, run_dir=store.run_dir, repo_root=repo_root)
+    assert [call["problem"] for call in fake_worker.calls] == ["p1", "p2"]
+
+
 def test_an_environment_matrix_compares_unsigned_rows_with_the_manifest_it_found(
     fake_worker, matrix_children, tmp_path: Path, repo_root: Path
 ):
-    """Rows of early releases have no resume signature: the settings they
-    were solved with are in the manifest the matrix replaces."""
+    """Also after an environment that did not start, and so left its rows."""
     from solver_benchmarks.core.env_runner import run_environment_matrix
 
     first = {"a": {"eps": 1e-4}, "b": {"eps": 1e-4}}
     run_dir = run_environment_matrix(
         _matrix(first), run_dir=tmp_path / "run", repo_root=repo_root, stream_output=False
     )
-    rows = _rows(run_dir / "results.jsonl")
-    for row in rows:
-        del row["metadata"]["resume_signature"]
-    (run_dir / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    _without_signatures(run_dir)
     fake_worker.calls.clear()
 
     changed = {"a": {"eps": 1e-4}, "b": {"eps": 1e-8}}
+    with pytest.raises(RuntimeError, match="env_b"):
+        run_environment_matrix(
+            _matrix(changed, missing=["b"]), run_dir=run_dir, repo_root=repo_root, stream_output=False
+        )
+    assert fake_worker.calls == []
     run_environment_matrix(_matrix(changed), run_dir=run_dir, repo_root=repo_root, stream_output=False)
     assert [(call["solver"]["id"], call["problem"]) for call in fake_worker.calls] == [
         ("b", "p1"), ("b", "p2")

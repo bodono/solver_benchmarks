@@ -13,7 +13,11 @@ from conftest import FakeWorker
 
 from solver_benchmarks.analysis.load import load_results
 from solver_benchmarks.cli import main
-from solver_benchmarks.core.config import parse_environment_run_config, parse_run_config
+from solver_benchmarks.core.config import (
+    parse_environment_run_config,
+    parse_run_config,
+    solve_signature,
+)
 from solver_benchmarks.core.env_runner import run_environment_matrix
 from solver_benchmarks.core.problem import CONE, QP, ProblemSpec
 from solver_benchmarks.core.result import ProblemResult
@@ -254,7 +258,9 @@ def test_resume_supersedes_legacy_rows_when_solver_settings_change(
         json.loads(line)
         for line in (store.run_dir / "results.superseded.jsonl").read_text().splitlines()
     ]
-    assert len(superseded) == 1 and "resume_signature" not in superseded[0]["metadata"]
+    assert [row["metadata"]["resume_signature"] for row in superseded] == [
+        solve_signature(config1, config1.datasets[0], config1.solvers[0])
+    ]
 
 
 @pytest.mark.parametrize("parallelism", [1, 2])
@@ -1752,7 +1758,7 @@ def test_environment_matrix_without_a_run_dir_makes_one_under_output_dir(
     from solver_benchmarks.core import env_runner
 
     commands = []
-    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, **_: commands.append(cmd))
+    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, cwd: commands.append(cmd))
     run_dir = run_environment_matrix(
         _one_environment_config(tmp_path, name="mx"), repo_root=repo_root, stream_output=False
     )
@@ -1770,7 +1776,7 @@ def test_environment_matrix_with_resume_false_refuses_a_run_dir_with_results(
     from solver_benchmarks.core import env_runner
 
     commands = []
-    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, **_: commands.append(cmd))
+    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, cwd: commands.append(cmd))
     run_dir = tmp_path / "matrix"
     run_dir.mkdir()
     (run_dir / "results.jsonl").write_text(
