@@ -1095,7 +1095,7 @@ def _shard(tmp_path, name, solver, *, cpu, settings=None, timeout=60, problems=(
     run.mkdir()
     (run / "manifest.json").write_text(json.dumps({
         "run_id": name, "created_at_utc": f"created-{name}",
-        "system": {"cpu": {"model": cpu, "logical_count": 10}, "memory": {"available_bytes": 2**30 + len(name)}},
+        "system": {"cpu": {"model": cpu, "logical_count": 10}, "memory": {"available_bytes": 2**30 * len(name)}},
         "config": {
             "name": name, "timeout_seconds": timeout, "config_hash": f"hash-{name}",
             "datasets": [{"id": dataset, "name": "synthetic_qp", "include": list(problems)}],
