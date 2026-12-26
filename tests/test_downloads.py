@@ -283,6 +283,26 @@ def test_an_index_page_without_its_end_is_reported():
         assert download.linked_files(whole[:40], "Test", ".bz2") == ["one.bz2"]
 
 
+@pytest.mark.parametrize("dataset_id", ["libsvm_qp", "mittelmann_sdp", "tsplib_sdp"])
+def test_all_problems_of_a_source_without_an_index_says_what_it_prepares(
+    monkeypatch, tmp_path: Path, dataset_id
+):
+    module, function = _DOWNLOADERS[dataset_id]
+    fetched: list[str] = []
+    monkeypatch.setattr(module, function, lambda name, folder: fetched.append(name))
+    dataset = get_dataset(dataset_id)(data_root=tmp_path)
+
+    with pytest.warns(UserWarning, match=f"{dataset_id} has no index .*default subset"):
+        dataset.prepare_data(all_problems=True)
+    assert len(fetched) == 6
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        dataset.prepare_data()
+        dataset.prepare_data(["named"], all_problems=True)
+    assert fetched[-1] == "named"
+
+
 # --- one problem that fails does not stop the others -------------------------------------
 
 _DOWNLOADERS = {

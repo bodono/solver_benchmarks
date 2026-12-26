@@ -9,15 +9,17 @@ randomized graph instances and Lovász theta numbers.
 
 Default subset: a handful of small TSPLIB instances (14–29 cities)
 that solve in well under a second on modern interior-point SDP
-codes. Pass ``--problem`` / ``--all`` to ``prepare_tsplib_sdp.py`` to
-fetch larger ones from the TSPLIB mirror.
+codes. Pass ``--problem`` to ``prepare_tsplib_sdp.py`` to fetch a larger
+one from the TSPLIB mirror; the mirror is not enumerated, so ``--all`` is
+the default subset.
 
 Format support: TSPLIB95 ``.tsp`` files with EDGE_WEIGHT_TYPE in
 ``EUC_2D``, ``EUC_3D``, ``MAN_2D``, ``MAN_3D``, ``MAX_2D``,
 ``MAX_3D``, ``GEO``, ``ATT`` (computed from coords), or
 ``EXPLICIT`` (FULL_MATRIX, UPPER_ROW, LOWER_ROW, UPPER_DIAG_ROW,
 LOWER_DIAG_ROW, UPPER_COL, LOWER_COL, UPPER_DIAG_COL,
-LOWER_DIAG_COL). ATSP instances are accepted — the MaxCut SDP
+LOWER_DIAG_COL). An asymmetric (ATSP) FULL_MATRIX instance is accepted
+when its file is named ``.tsp``, not TSPLIB's ``.atsp``; the MaxCut SDP
 symmetrizes the weight matrix as part of construction.
 """
 
@@ -39,7 +41,7 @@ from .base import (
     group_problem_files,
     normalize_name_subset,
 )
-from .download import prepare_each, read_url, validate_gzip_payload
+from .download import prepare_each, read_url, validate_gzip_payload, warn_no_index
 
 # Tracks the mirror's master branch, not a pinned commit.
 TSPLIB_BASE_URL = "https://raw.githubusercontent.com/mastqe/tsplib/master"
@@ -147,7 +149,8 @@ class TSPLIBSDPDataset(Dataset):
             names = sorted(subset)
         else:
             names = list(TSPLIB_DEFAULT_SUBSET)
-        del all_problems  # ``all`` would require remote enumeration.
+            if all_problems:
+                warn_no_index(self.dataset_id)
         self.folder.mkdir(parents=True, exist_ok=True)
         prepare_each(names, lambda name: download_tsplib_instance(name, self.folder))
 

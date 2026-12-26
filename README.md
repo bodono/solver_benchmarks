@@ -197,10 +197,10 @@ are prepared explicitly. The convention is:
   data implied by the config before solving. If `include` is set, those problem
   names are prepared; when a run-level `include` applies to several datasets,
   each name that none of them has yet is asked of them in turn until one
-  provides it. If `dataset_options.subset: all` is set, the dataset's full
-  remote index is prepared. If the subset names problems, those are prepared: a
-  single name (a number such as `subset: 8790` included), a list
-  or a comma-separated string, for the datasets whose `subset` takes problem
+  provides it. If `dataset_options.subset: all` is set, the same problems are
+  prepared as with `bench data prepare DATASET --all`. If the subset names
+  problems, those are prepared: a single name (a number such as
+  `subset: 8790` included), a list or a comma-separated string, for the datasets whose `subset` takes problem
   names (`qplib`, where a category such as `ccb`
   also works, `mpc_qpbenchmark`, `cutest_qp`, `cblib`, `mittelmann_sdp`,
   `tsplib_sdp`, `dc_opf` and `libsvm_qp`). Otherwise the dataset's small
@@ -209,8 +209,10 @@ are prepared explicitly. The convention is:
   naming the dataset and each problem that failed.
 - `bench data prepare DATASET` downloads or extracts a small default subset.
 - `bench data prepare DATASET --problem NAME` prepares one or more named problems.
-- `bench data prepare DATASET --all` opts into the largest known source for that dataset.
-  An index that names no problem (a maintenance page, say) is an error.
+- `bench data prepare DATASET --all` prepares the dataset's full index. The
+  sources of `mittelmann_sdp`, `tsplib_sdp` and `libsvm_qp` have no index to
+  follow: for them it is the default subset, with a warning. An index that
+  names no problem (a maintenance page, say) is an error.
 - A problem that cannot be downloaded does not keep the others from being
   prepared: the command goes on, then fails naming each problem that is
   missing and why. A full disk stops it at once. An empty or damaged download
@@ -1533,7 +1535,7 @@ Data-management commands:
 | Command | Arguments | Purpose |
 |---|---|---|
 | `bench data status [DATASET]` | `--repo-root PATH`, `--option key=value` | Report whether local data is available, how many problems are visible after options and generic filters, the data path, source, exact preparation command when one exists, and status message. Omit `DATASET` to check all datasets: each then gets only the `--option`s it reads, a dataset that rejects the value given is skipped with a note, and an option no dataset reads is an error. |
-| `bench data prepare DATASET` | `--repo-root PATH`, `--option key=value`, `--problem NAME`, `--all` default false | Download or prepare missing data for datasets that support automatic preparation. Repeat `--problem` for selected instances. Use `--all` only when you intentionally want every known remote problem. |
+| `bench data prepare DATASET` | `--repo-root PATH`, `--option key=value`, `--problem NAME`, `--all` default false | Download or prepare missing data for datasets that support automatic preparation. Repeat `--problem` for selected instances. Use `--all` only when you intentionally want every problem of the source's index. |
 
 Run and analysis commands:
 

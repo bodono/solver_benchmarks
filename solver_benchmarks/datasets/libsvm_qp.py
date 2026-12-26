@@ -47,7 +47,7 @@ import scipy.sparse as sp
 from solver_benchmarks.core.problem import QP, ProblemData, ProblemSpec
 
 from .base import Dataset, atomic_write_bytes, normalize_name_subset
-from .download import prepare_each, read_url, validate_gzip_payload
+from .download import prepare_each, read_url, validate_gzip_payload, warn_no_index
 
 LIBSVM_BASE_URL = (
     "https://www.csie.ntu.edu.tw/~cjlin/libsvmtools/datasets/binary"
@@ -220,6 +220,7 @@ class LibsvmQPDataset(Dataset):
             # curated subset since LIBSVM hosts hundreds of datasets,
             # most of which are too large to fit a small-QP benchmark.
             names = list(LIBSVM_DEFAULT_SUBSET)
+            warn_no_index(self.dataset_id)
         else:
             # The datasets the subset option names (the default subset when
             # it names none): one name is not passed in as problem names.

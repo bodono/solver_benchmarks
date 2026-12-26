@@ -38,7 +38,7 @@ from .base import (
     group_problem_files,
     normalize_name_subset,
 )
-from .download import prepare_each, read_url, validate_gzip_payload
+from .download import prepare_each, read_url, validate_gzip_payload, warn_no_index
 
 MITTELMANN_SDP_BASE_URL = "https://plato.asu.edu/ftp/sdp"
 KOCVARA_SDP_BASE_URL = "https://web.mat.bham.ac.uk/kocvara/pennon/problems"
@@ -72,7 +72,8 @@ class MittelmannSDPDataset(Dataset):
             locally; ``"default"`` lists those of
             ``MITTELMANN_SDP_DEFAULT_SUBSET``. Preparation downloads the
             default subset unless names are given: there is no remote
-            enumeration since Mittelmann's site is a fixed collection.
+            enumeration since Mittelmann's site is a fixed collection,
+            and a request for all problems says so in a warning.
     """
 
     dataset_id = "mittelmann_sdp"
@@ -159,9 +160,8 @@ class MittelmannSDPDataset(Dataset):
             names = sorted(subset)
         else:
             names = list(MITTELMANN_SDP_DEFAULT_SUBSET)
-        # ``all_problems`` is treated the same as the default subset:
-        # Mittelmann's collection is curated, not enumerable.
-        del all_problems
+            if all_problems:
+                warn_no_index(self.dataset_id)
         self.folder.mkdir(parents=True, exist_ok=True)
         prepare_each(names, lambda name: download_mittelmann_sdp_problem(name, self.folder))
 

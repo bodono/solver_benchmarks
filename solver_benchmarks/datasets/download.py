@@ -192,3 +192,12 @@ def prepare_each(
         f"{len(failed)} of {total} problems could not be prepared:\n"
         + "\n".join(f"  {error}" for error in failed)
     )
+
+
+def warn_no_index(dataset_id: str) -> None:
+    """Say that a request for all problems prepares the default subset only."""
+    warnings.warn(
+        f"The source of {dataset_id} has no index to follow: `--all` and `subset: all` prepare "
+        "its default subset. Name any other problem to prepare it.",
+        stacklevel=3,
+    )
