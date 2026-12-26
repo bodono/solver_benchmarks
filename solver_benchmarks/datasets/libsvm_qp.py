@@ -36,6 +36,7 @@ a second per instance.
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -65,6 +66,16 @@ LIBSVM_DEFAULT_SUBSET: dict[str, str] = {
     "diabetes": "diabetes",
     "ionosphere": "ionosphere_scale",
     "german-numer": "german.numer",
+}
+# The rows of each. A LIBSVM file does not state its length, so a copy cut at
+# the end of a line can only be told from the whole by the number of rows.
+LIBSVM_DEFAULT_ROWS: dict[str, int] = {
+    "heart": 270,
+    "breast-cancer": 683,
+    "australian": 690,
+    "diabetes": 768,
+    "ionosphere": 351,
+    "german-numer": 1000,
 }
 # The two QP shapes; a problem is named ``<kind>_<LIBSVM dataset name>``.
 LIBSVM_KINDS = ("svm_dual", "markowitz")
@@ -225,9 +236,12 @@ class LibsvmQPDataset(Dataset):
 def download_libsvm_dataset(name: str, folder: Path) -> Path:
     """Download a LIBSVM binary-classification dataset into ``folder``.
 
-    The remote files at ``LIBSVM_BASE_URL`` are plain text (no gzip);
-    we still validate the response by parsing the first non-empty
-    line so a truncated download surfaces immediately.
+    The whole text is parsed before it is cached. A cut download still
+    parses when the cut falls between two tokens, and its QP can have the
+    size of the right one, so the text must also end with a newline, and a
+    default data set must have all its rows (``LIBSVM_DEFAULT_ROWS``). For
+    another data set, a copy cut at the end of a line is noticed only when
+    the server announced the length of the file.
     """
     # Only the final path component is used, so a name containing
     # ``../`` cannot write outside ``folder``; an absolute URL is
@@ -247,11 +261,13 @@ def download_libsvm_dataset(name: str, folder: Path) -> Path:
     if source_name.endswith(".gz") or url.endswith(".gz"):
         validate_gzip_payload(body)
         # Decompress on disk so list_problems doesn't need to handle gz.
-        import gzip as _gzip
-
-        body = _gzip.decompress(body)
-    # Validate the file is parsable LIBSVM format before committing.
-    _parse_libsvm_first_line(body)
+        body = gzip.decompress(body)
+    try:
+        _check_libsvm_download(body, LIBSVM_DEFAULT_ROWS.get(name, 1))
+    except ValueError as exc:
+        raise RuntimeError(
+            f"LIBSVM data set {name!r} did not download as a whole LIBSVM file: {exc}"
+        ) from exc
     folder.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(target, body)
     return target
@@ -268,12 +284,14 @@ def read_libsvm_file(path: Path) -> tuple[sp.csr_matrix, np.ndarray]:
     on sklearn so the dataset has no extra Python dependencies.
     """
     if path.suffix == ".gz" or path.name.endswith(".libsvm.gz"):
-        import gzip as _gzip
-
-        with _gzip.open(path, "rb") as handle:
+        with gzip.open(path, "rb") as handle:
             raw = handle.read()
     else:
         raw = path.read_bytes()
+    return _parse_libsvm(raw)
+
+
+def _parse_libsvm(raw: bytes) -> tuple[sp.csr_matrix, np.ndarray]:
     rows: list[int] = []
     cols: list[int] = []
     data: list[float] = []
@@ -313,36 +331,13 @@ def read_libsvm_file(path: Path) -> tuple[sp.csr_matrix, np.ndarray]:
     return x, y
 
 
-def _parse_libsvm_first_line(body: bytes) -> None:
-    """Validate that the first non-empty line is well-formed.
-
-    Used as a download-integrity check: a truncated download with a
-    valid HTTP 200 will sometimes produce HTML or partial content
-    that does not parse as LIBSVM; surface it immediately rather
-    than baking the corruption into the cache.
-    """
-    text = body.decode("utf-8", errors="replace")
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) < 1:
-            raise ValueError("LIBSVM file's first non-empty line is empty.")
-        try:
-            float(parts[0])
-        except ValueError as exc:
-            raise ValueError(
-                f"LIBSVM file's first label {parts[0]!r} is not a number; "
-                "the download may be HTML or partial."
-            ) from exc
-        for token in parts[1:]:
-            if ":" in token:
-                col_str, value_str = token.split(":", 1)
-                int(col_str)
-                float(value_str)
-        return
-    raise ValueError("LIBSVM file is empty (no non-comment lines).")
+def _check_libsvm_download(body: bytes, minimum_rows: int) -> None:
+    """Raise ValueError unless ``body`` is a LIBSVM file with ``minimum_rows`` rows or more."""
+    if not body.endswith(b"\n"):
+        raise ValueError("it does not end with a newline")
+    _, labels = _parse_libsvm(body)
+    if labels.size < minimum_rows:
+        raise ValueError(f"it has {labels.size} rows, not {minimum_rows}")
 
 
 # ---------------------------------------------------------------------------

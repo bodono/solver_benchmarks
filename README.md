@@ -215,7 +215,9 @@ are prepared explicitly. The convention is:
   prepared: the command goes on, then fails naming each problem that is
   missing and why. A full disk stops it at once. An empty or damaged download
   is never cached; one cut short is caught by the length the server announced
-  or by the end of the file format.
+  or by the end of the file format. LIBSVM text has no such end, so a body
+  without a final newline is refused, and so is one of the six default data
+  sets with too few rows.
 - Prepared files are cached under `problem_classes/<dataset>_data` or the
   dataset-specific cache directory and reused by later runs.
 
