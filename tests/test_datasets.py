@@ -332,6 +332,25 @@ def test_mpc_loader_clips_known_roundoff_bounds(name, row, repo_root):
     assert problem.qp["u"][row] >= 0.0
 
 
+def test_mpc_loader_clips_only_roundoff_bounds_of_empty_rows(tmp_path: Path):
+    """The rule behind the test above, on a file that is always there: a row
+    ``0 <= -1e-17`` is read as ``0 <= 0``, one that no point satisfies stays
+    infeasible, and a row with entries keeps its bound."""
+    folder = tmp_path / "mpc_qpbenchmark_data"
+    folder.mkdir()
+    np.savez(
+        folder / "toy.npz",
+        P=np.eye(2),
+        q=np.zeros(2),
+        G=np.array([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]]),
+        h=np.array([-1.0e-17, -1.0e-3, -1.0e-17]),
+    )
+
+    problem = get_dataset("mpc_qpbenchmark")(data_root=tmp_path).load_problem("toy")
+
+    assert problem.qp["u"].tolist() == [0.0, -1.0e-3, -1.0e-17]
+
+
 def test_maros_meszaros_loader_normalizes_sentinel_bounds(tmp_path: Path):
     # The archived .mat files store +-1e20 infinity sentinels, in a few
     # files with ULPs of representation error; the loader must hand back
