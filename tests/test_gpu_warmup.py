@@ -335,10 +335,16 @@ def test_a_worker_error_row_keeps_the_warm_up_record(probe, fake_gpu, repo_root,
     assert warmup["notes"] == ["tiny solve raised RuntimeError: solver crashed"]
 
 
-def test_the_worker_runs_a_gpu_solve_without_a_gpu(probe, repo_root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mapped", [CUBLAS, "/usr/lib/libc.so.6"], ids=["cublas", "no-cublas"])
+def test_the_worker_runs_a_gpu_solve_without_a_gpu(
+    probe, fake_gpu, repo_root, tmp_path, monkeypatch, mapped
+):
+    """Without a CUDA context the row is not fully warmed, also when the
+    solver maps no cuBLAS that could have been left unwarmed."""
     def no_driver(name):
         raise OSError(f"{name}: cannot open shared object file")
 
+    fake_gpu.maps.write_text(_maps_line(mapped))
     monkeypatch.setattr(gpu_warmup, "open_library", no_driver)
     probe.modules, probe.gpu = ("json",), True
 
