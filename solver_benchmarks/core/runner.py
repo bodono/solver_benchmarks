@@ -394,6 +394,7 @@ def _run_benchmark(
                     continue
                 tasks.append((dataset_config, problem, solver_config))
     new_dir.planned = True
+    _warn_about_rows_of_other_settings(store, tasks, stream_output)
 
     parallelism = max(1, int(config.parallelism))
     progress = _ProgressReporter(
@@ -2339,6 +2340,43 @@ def refuse_to_change_warmup(
             "timed with and without the warm-up in one directory, which time different things. "
             "Use the same run.warmup, or a new --run-dir."
         )
+
+
+def _warn_about_rows_of_other_settings(
+    store: ResultStore,
+    tasks: list[tuple[DatasetConfig, ProblemSpec, SolverConfig]],
+    stream_output: bool,
+) -> None:
+    """Warn about results solved under other settings that nothing replaces.
+
+    A superseded row leaves results.jsonl once its solve has a new result.
+    When the config also stopped selecting the problem there is none: the row
+    is kept, and counts next to the new ones under the same solver id.
+    """
+    planned = {(dataset.id, problem.name, solver.id) for dataset, problem, solver in tasks}
+    left = sorted(store.superseded_keys() - planned)
+    if not left:
+        return
+    solver_ids = sorted({solver_id for _, _, solver_id in left})
+    message = (
+        f"{len(left)} result(s) of {_quoted(solver_ids)} were solved under other settings, and "
+        "this config does not select their problems, so nothing replaces them: reports count "
+        "them together with the new ones. Select the problems again, or give the new settings "
+        "a new solver id."
+    )
+    store.append_event(
+        "warning",
+        message,
+        solver_ids=solver_ids,
+        results=[
+            {"dataset": dataset, "problem": problem, "solver_id": solver_id}
+            for dataset, problem, solver_id in left
+        ],
+    )
+    named = ", ".join(f"{dataset}/{problem}" for dataset, problem, _ in left[:5])
+    _emit_progress(
+        stream_output, f"warning: {message} ({named}{', ...' if len(left) > 5 else ''})"
+    )
 
 
 def _already_done(

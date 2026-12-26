@@ -594,6 +594,10 @@ class ResultStore:
         """Whether resume selected a failed attempt that must stay retryable."""
         return (dataset, problem, solver_id) in self._retry_rows
 
+    def superseded_keys(self) -> set[tuple[str, str, str]]:
+        """Keys that have only results solved under other settings."""
+        return set(self._superseded_rows)
+
     def retire_superseded_rows(self, keys: set[tuple[str, str, str]]) -> int:
         """Move superseded rows of already-complete ``keys`` out of results.jsonl.
 

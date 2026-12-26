@@ -9,6 +9,7 @@ keep counting, also after those options change.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -541,6 +542,29 @@ def test_unsupported_kind_skips_stay_complete(fake_worker, monkeypatch, tmp_path
     run_benchmark(config, run_dir=store.run_dir, repo_root=repo_root)
     assert store.results_jsonl_path.read_bytes() == original
     assert fake_worker.calls == []
+
+
+def test_rows_of_other_settings_that_nothing_replaces_are_named(
+    fake_worker, tmp_path: Path, repo_root: Path, capsys
+):
+    """The resume changes the settings and drops a problem: that problem's
+    old row stays, and the run says so."""
+    store = run_benchmark(_config(tmp_path, settings={"eps": 1e-4}), run_dir=tmp_path / "run",
+                          repo_root=repo_root)
+    changed = _config(tmp_path, settings={"eps": 1e-8})
+    narrowed = dataclasses.replace(changed, include=["p1"])
+    run_benchmark(narrowed, run_dir=store.run_dir, repo_root=repo_root, stream_output=True)
+
+    warnings = [event for event in _rows(store.events_path) if event["level"] == "warning"]
+    (warning,) = [event for event in warnings if "under other settings" in event["message"]]
+    assert warning["results"] == [{"dataset": "resume_fixture", "problem": "p2", "solver_id": "s"}]
+    assert "resume_fixture/p2" in capsys.readouterr().err
+    assert sorted(row["problem"] for row in _rows(store.results_jsonl_path)) == ["p1", "p2"]
+
+    # Selected again, it is solved again, and there is nothing to warn about.
+    run_benchmark(changed, run_dir=store.run_dir, repo_root=repo_root)
+    assert [event for event in _rows(store.events_path) if event["level"] == "warning"] == warnings
+    assert [call["problem"] for call in fake_worker.calls] == ["p1", "p2", "p1", "p2"]
 
 
 def test_resume_false_refuses_a_run_directory_with_results(

@@ -1205,7 +1205,9 @@ triple is solved again, and at the end of the run the old rows whose
 replacements were written move from `results.jsonl` to
 `results.superseded.jsonl` in one rewrite, so reports only see results for the
 current settings. Until then, and after a crash that skips that step, both rows
-are in `results.jsonl`; the next resume moves the old one out. The superseded
+are in `results.jsonl`; the next resume moves the old one out. A row whose
+problem the config no longer selects has no replacement: it stays, reports count
+it, and the run warns about it. The superseded
 attempt's logs stay where its row points; the new attempt writes into a
 `rerun-N` subdirectory. Rows with `worker_error` are retried automatically
 when their solve settings match the current config, up to
@@ -1254,8 +1256,8 @@ bench run configs/my_run.yaml --run-dir results/<run_id>
 ```
 
 The resume key is exactly `(dataset, problem, solver_id)`. If you change solver
-settings but keep the same `id`, the old rows are superseded: every problem is
-solved again with the new settings and the old rows move to
+settings but keep the same `id`, the old rows are superseded: every problem the
+config selects is solved again with the new settings and its old rows move to
 `results.superseded.jsonl`. To compare the two settings, give the new variant a
 new `id`, such as `clarabel_tight` instead of reusing `clarabel_default`.
 
