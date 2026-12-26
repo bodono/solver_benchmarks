@@ -11,6 +11,11 @@ from pathlib import Path
 import pandas as pd
 
 from solver_benchmarks import __version__ as BENCHMARK_VERSION
+from solver_benchmarks.analysis.derive import (
+    SOURCE_CONFIG_FILES,
+    solver_variants,
+    source_run_manifests,
+)
 from solver_benchmarks.analysis.load import load_results, status_counts
 from solver_benchmarks.analysis.outcomes import success_mask as solved_mask
 from solver_benchmarks.analysis.outcomes import with_expected_outcomes
@@ -290,7 +295,7 @@ def _derived_report_tables(
             metric=metric,
         ),
         "software_and_runtime.csv": _software_versions_table(results, config),
-        "configured_solver_variants.csv": _configured_solvers_table(config),
+        "configured_solver_variants.csv": _configured_solvers_table(manifest),
         "runtime_environments.csv": _runtime_environments_table(results),
     }
     prefixes = _per_dataset_artifact_prefixes(dataset_entries)
@@ -812,12 +817,18 @@ def _render_provenance_block(
             source_link="software_and_runtime.csv",
         )
     )
-    configured_solvers = _configured_solvers_table(config)
+    merge = _first_merge_step(manifest.get("derived"))
+    configured_solvers = _configured_solvers_table(manifest)
     if not configured_solvers.empty:
         lines.extend(
             _section_table(
                 "Configured Solver Variants",
                 configured_solvers,
+                intro=None if merge is None else (
+                    "One row per configuration of a solver id in the merged runs, with the datasets it ran on."
+                    if _merge_input_manifests(merge)
+                    else "Each solver id as the first merged run that has it configured it."
+                ),
                 max_rows=50,
                 level=3,
                 source_link="configured_solver_variants.csv",
@@ -839,6 +850,11 @@ def _render_provenance_block(
         [
             "### Manifest Excerpt",
             "",
+            *(
+                ["`run_id`, `created_at_utc` and `config_hash` are the first merged run's.", ""]
+                if merge is not None
+                else []
+            ),
             "```json",
             json.dumps(_manifest_excerpt(manifest), indent=2, sort_keys=True, default=str),
             "```",
@@ -1410,10 +1426,13 @@ def _run_scope_table(
 ) -> pd.DataFrame:
     solver_count = results["solver_id"].nunique() if "solver_id" in results else 0
     completion = tables.get("completion.csv", pd.DataFrame())
+    # A merge's manifest is the first merged run's, with the datasets and
+    # solvers of all of them.
+    whose = "" if _first_merge_step(manifest.get("derived")) is None else " (first merged run)"
     rows = [
-        ("Run name", config.get("name") or manifest.get("run_id") or run_dir.name),
+        (f"Run name{whose}", config.get("name") or manifest.get("run_id") or run_dir.name),
         ("Run directory", str(run_dir)),
-        ("Created at UTC", manifest.get("created_at_utc") or _unknown()),
+        (f"Created at UTC{whose}", manifest.get("created_at_utc") or _unknown()),
         ("Datasets", dataset_label),
         ("Primary metric", metric),
         ("Result rows", len(results)),
@@ -1440,7 +1459,7 @@ def _run_scope_table(
                 ("Duplicate rows", _int_sum(completion, "duplicate_rows")),
             ]
         )
-    rows.append(("Config hash", config.get("config_hash", _unknown())))
+    rows.append((f"Config hash{whose}", config.get("config_hash", _unknown())))
     return pd.DataFrame(rows, columns=["field", "value"])
 
 
@@ -1594,17 +1613,25 @@ def _metric_aggregates(results: pd.DataFrame, metric: str) -> pd.DataFrame:
     )
 
 
-def _configured_solvers_table(config: dict) -> pd.DataFrame:
-    solvers = pd.DataFrame(config.get("solvers", []))
-    if solvers.empty:
-        return solvers
-    if "settings" in solvers:
-        solvers["settings"] = solvers["settings"].map(_compact_json)
-    columns = [
-        column
-        for column in ("id", "solver", "timeout_seconds", "settings")
-        if column in solvers
-    ]
+def _configured_solvers_table(manifest: dict) -> pd.DataFrame:
+    """The solver configurations of a run, in configured order.
+
+    A merge has a row per distinct configuration of an id in the merged
+    runs, with the datasets of the runs that used it.
+    """
+    runs = source_run_manifests(manifest)
+    variants = solver_variants(runs)
+    if not variants:
+        return pd.DataFrame()
+    ids = [variant["id"] for variant in variants]
+    solvers = pd.DataFrame(sorted(variants, key=lambda variant: ids.index(variant["id"])))
+    solvers["settings"] = solvers["settings"].map(_compact_json)
+    solvers["datasets"] = solvers["datasets"].map(", ".join)
+    columns = ["id", "solver", "timeout_seconds", "settings"]
+    if solvers["timeout_seconds"].isna().all():
+        columns.remove("timeout_seconds")
+    if len(runs) > 1:
+        columns.append("datasets")
     return solvers[columns]
 
 
@@ -1676,13 +1703,55 @@ def _system_summary_lines(manifest: dict) -> list[str]:
     question "what hardware made these timings"; surface the most
     relevant fields up-front (CPU model and count, total RAM, OS,
     Python version) so a reviewer can size up the timing data
-    without scrolling to the manifest. Older runs without a
-    ``system`` block render as an empty section so downstream
-    parsing doesn't break on legacy data.
+    without scrolling to the manifest. A merge has a table with a row per
+    distinct system of the merged runs, naming the runs made on it. Older
+    runs without a ``system`` block render as an empty section so
+    downstream parsing doesn't break on legacy data.
     """
-    system = manifest.get("system") or {}
-    if not system:
+    merge = _first_merge_step(manifest.get("derived"))
+    if merge is not None and _merge_input_manifests(merge):
+        return _merged_systems_lines(source_run_manifests(manifest))
+    rows = _system_rows(manifest.get("system") or {})
+    if not rows:
         return []
+
+    # Route both field name and value through ``_escape_cell`` so a
+    # CPU model / platform / library string with a literal ``|`` or
+    # newline doesn't break the Markdown table layout. Other report
+    # tables (``_section_table``) do this routing already; pre-fix
+    # ``_system_summary_lines`` was the one place that didn't.
+    lines = ["### System", ""]
+    if merge is not None:
+        lines.extend(["The first merged run's: this merge did not keep the others'.", ""])
+    lines.extend(["| Field | Value |", "| --- | --- |"])
+    for field, value in rows:
+        lines.append(f"| {_escape_cell(field)} | {_escape_cell(value)} |")
+    lines.append("")
+    return lines
+
+
+def _merged_systems_lines(runs: list[dict]) -> list[str]:
+    """The System section of a merge: one row per distinct system of ``runs``."""
+    systems: dict[tuple[tuple[str, str], ...], list[str]] = {}
+    for run in runs:
+        # The free memory differs between runs on one machine.
+        fields = tuple(row for row in _system_rows(run.get("system") or {}) if row[0] != "RAM available at start")
+        names = systems.setdefault(fields, [])
+        name = str(run.get("run_id") or (run.get("config") or {}).get("name") or _unknown())
+        if name not in names:
+            names.append(name)
+    if not any(systems):
+        return []
+    table = pd.DataFrame([dict(fields) for fields in systems])
+    table["Runs"] = [", ".join(names) for names in systems.values()]
+    known = len(systems) - (() in systems)
+    intro = f"The {len(runs)} merged runs were made on {'one system' if known == 1 else f'{known} systems'}"
+    intro += "; the row without fields is of runs that recorded none." if () in systems else "."
+    return _section_table("System", table, level=3, max_rows=50, intro=intro)
+
+
+def _system_rows(system: dict) -> list[tuple[str, str]]:
+    """The fields of a ``system`` block a report shows, as ``(name, value)``."""
     cpu = system.get("cpu") or {}
     memory = system.get("memory") or {}
 
@@ -1725,20 +1794,7 @@ def _system_summary_lines(manifest: dict) -> list[str]:
         )
         if formatted:
             rows.append(("Libraries", formatted))
-
-    if not rows:
-        return []
-
-    # Route both field name and value through ``_escape_cell`` so a
-    # CPU model / platform / library string with a literal ``|`` or
-    # newline doesn't break the Markdown table layout. Other report
-    # tables (``_section_table``) do this routing already; pre-fix
-    # ``_system_summary_lines`` was the one place that didn't.
-    lines = ["### System", "", "| Field | Value |", "| --- | --- |"]
-    for field, value in rows:
-        lines.append(f"| {_escape_cell(field)} | {_escape_cell(value)} |")
-    lines.append("")
-    return lines
+    return rows
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -1788,7 +1844,8 @@ def _source_config_section(run_dir: Path, manifest: dict) -> list[str]:
     lines.extend(
         [
             "No copied source config file was found in this run directory. "
-            "The normalized manifest config is shown instead.",
+            "The normalized manifest config is shown instead"
+            + ("." if merge is None else ": the first merged run's, with the datasets and solvers of all of them."),
             "",
             "```json",
             json.dumps(config, indent=2, sort_keys=True, default=str),
@@ -1943,15 +2000,7 @@ def _derived_run_lines(manifest: dict) -> list[str]:
 
 
 def _source_config_paths(run_dir: Path) -> list[Path]:
-    candidates = [
-        "run_config.yaml",
-        "run_config.yml",
-        "run_config.json",
-        "environment_config.yaml",
-        "environment_config.yml",
-        "environment_config.json",
-    ]
-    return [run_dir / name for name in candidates if (run_dir / name).exists()]
+    return [run_dir / name for name in SOURCE_CONFIG_FILES if (run_dir / name).exists()]
 
 
 def _fence_language(path: Path) -> str:

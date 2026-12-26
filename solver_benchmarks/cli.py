@@ -688,6 +688,13 @@ def merge_cmd(out_dir: Path, run_dirs: tuple[Path, ...], overwrite: bool) -> Non
             + "); the merged run is verified again from the reported statuses when it is analysed",
             err=True,
         )
+    mixed = summary["mixed_settings"]
+    if mixed:
+        click.echo(
+            "warning: these runs gave the same solver id different settings or time limits, so its rows are "
+            f"not of one configuration (bench report lists each): {', '.join(mixed)}",
+            err=True,
+        )
     mixed = summary["mixed_forms"]
     if mixed:
         shown = ", ".join(mixed[:5]) + (", ..." if len(mixed) > 5 else "")

@@ -1098,3 +1098,61 @@ def test_an_unreadable_manifest_is_a_one_line_error(tmp_path):
     result = runner.invoke(main, ["merge", str(tmp_path / "o2"), str(torn)])
     assert "Unterminated string starting at: line 1 column" in result.output, result.output
     assert not (tmp_path / "o1").exists() and not (tmp_path / "o2").exists()
+
+def test_every_source_config_file_is_copied(tmp_path):
+    src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=dict(_PASSING_KKT))])
+    (src / "run_config.yaml").unlink()
+    names = ("run_config.yml", "environment_config.yaml", "events.jsonl")
+    for name in names:
+        (src / name).write_text(f"# {name}\n")
+    kkt_verify(src, tmp_path / "verified", tol=1e-6)
+    merge_runs([src], tmp_path / "merged")
+    for out in ("verified", "merged"):
+        assert all((tmp_path / out / name).read_text() == f"# {name}\n" for name in names), out
+
+
+def test_a_run_left_with_only_its_parquet_is_refused(tmp_path):
+    """The analysis commands read such a run from the parquet; deriving from
+    it would write a run without its rows."""
+    import pytest
+
+    from solver_benchmarks.core.storage import normalize_table_for_parquet, read_results_jsonl
+
+    src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=dict(_PASSING_KKT))])
+    normalize_table_for_parquet(read_results_jsonl(src / "results.jsonl")).to_parquet(src / "results.parquet")
+    (src / "results.jsonl").unlink()
+    with pytest.raises(ValueError, match="results.parquet but no results.jsonl"):
+        kkt_verify(src, tmp_path / "verified", tol=1e-6)
+    with pytest.raises(ValueError, match="results.parquet but no results.jsonl"):
+        merge_runs([src], tmp_path / "merged")
+    assert not (tmp_path / "verified").exists() and not (tmp_path / "merged").exists()
+
+
+def _configured_run(tmp_path, name, settings, *, timeout=60, solver_timeout=None):
+    run = _write_run(tmp_path, name, [_row(f"p_{name}", "a")])
+    (run / "manifest.json").write_text(json.dumps({"run_id": name, "config": {
+        "name": name, "timeout_seconds": timeout, "datasets": [{"id": "d", "name": "synthetic_qp"}],
+        "solvers": [{"id": "a", "solver": "scs", "settings": settings, "timeout_seconds": solver_timeout}]}}))
+    return run
+
+
+def test_merge_names_the_solver_ids_configured_differently(tmp_path):
+    from click.testing import CliRunner
+
+    from solver_benchmarks.cli import main
+
+    first = _configured_run(tmp_path, "first", {"eps_abs": 1e-4})
+    # The same limit, set for the solver instead of the run.
+    same = _configured_run(tmp_path, "same", {"eps_abs": 1e-4}, timeout=900, solver_timeout=60.0)
+    tighter = _configured_run(tmp_path, "tighter", {"eps_abs": 1e-9})
+    longer = _configured_run(tmp_path, "longer", {"eps_abs": 1e-4}, timeout=900)
+    assert merge_runs([first, same], tmp_path / "alike")["mixed_settings"] == []
+    for index, other in enumerate((tighter, longer)):
+        assert merge_runs([first, other], tmp_path / f"mixed{index}")["mixed_settings"] == ["a"]
+    # Also inside a merge that is merged again, and through a verified copy.
+    kkt_verify(tmp_path / "mixed0", tmp_path / "verified", tol=1e-3)
+    assert merge_runs([tmp_path / "verified"], tmp_path / "again")["mixed_settings"] == ["a"]
+    result = CliRunner().invoke(main, ["merge", str(tmp_path / "cli"), str(first), str(tighter)])
+    assert result.exit_code == 0, result.output
+    assert "warning: these runs gave the same solver id different settings or time limits" in result.stderr
+    assert result.stderr.rstrip().endswith(": a")

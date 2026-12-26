@@ -1086,6 +1086,96 @@ def test_report_plots_use_the_expected_problems_and_the_report_resolution(tmp_pa
     # the boxplot draws the attempt the tables describe (fewest iterations)
     assert sorted(boxes[0]["a"].tolist()) == sorted(np.log10([5e-4, 1e-9]).tolist())
 
+# --- a merge's report describes every merged run ---
+
+
+def _shard(tmp_path, name, solver, *, cpu, settings=None, timeout=60, problems=("p1",), dataset="d"):
+    run = tmp_path / name
+    run.mkdir()
+    (run / "manifest.json").write_text(json.dumps({
+        "run_id": name, "created_at_utc": f"created-{name}",
+        "system": {"cpu": {"model": cpu, "logical_count": 10}, "memory": {"available_bytes": 2**30 + len(name)}},
+        "config": {
+            "name": name, "timeout_seconds": timeout, "config_hash": f"hash-{name}",
+            "datasets": [{"id": dataset, "name": "synthetic_qp", "include": list(problems)}],
+            "solvers": [{"id": solver, "solver": "scs", "settings": settings or {}}]}}))
+    rows = [with_passing_kkt({**_row(problem, solver), "dataset": dataset}) for problem in problems]
+    (run / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return run
+
+
+def _sections(report: Path) -> dict[str, str]:
+    """The report's text by heading, whatever its level."""
+    sections, title = {}, ""
+    for line in (report / "index.md").read_text().splitlines():
+        if line.startswith("#"):
+            title = line.lstrip("#").strip()
+        sections[title] = sections.get(title, "") + line + "\n"
+    return sections
+
+
+def test_report_of_a_merge_describes_every_machine_and_setting(tmp_path, repo_root):
+    from solver_benchmarks.analysis.derive import kkt_verify, merge_runs
+
+    mac = _shard(tmp_path, "mac", "scs", cpu="Apple M4", settings={"eps_abs": 1e-4})
+    mac2 = _shard(tmp_path, "mac_second", "other", cpu="Apple M4")
+    xeon = _shard(tmp_path, "xeon", "scs", cpu="Intel Xeon", settings={"eps_abs": 1e-9}, timeout=900,
+                  dataset="e", problems=("q1",))
+    merge_runs([mac, mac2], tmp_path / "macs")
+    merge_runs([tmp_path / "macs", xeon], tmp_path / "merged")  # nested
+    kkt_verify(tmp_path / "merged", tmp_path / "verified", tol=1e-3)
+    for run in ("merged", "verified"):
+        write_run_report(tmp_path / run, output_dir=tmp_path / f"{run}_report", repo_root=repo_root)
+        sections = _sections(tmp_path / f"{run}_report")
+        system = sections["System"]
+        # One row per machine: the free memory at the start does not make another.
+        assert "3 merged runs were made on 2 systems" in system
+        apple = next(line for line in system.splitlines() if "Apple M4" in line)
+        assert "mac, mac_second" in apple and "xeon" not in apple
+        assert "xeon" in next(line for line in system.splitlines() if "Intel Xeon" in line)
+        scope = sections["Run Scope"]
+        for field in ("Run name", "Created at UTC", "Config hash"):
+            assert f"| {field} (first merged run) |" in scope, field
+        assert "are the first merged run's" in sections["Manifest Excerpt"]
+        variants = pd.read_csv(tmp_path / f"{run}_report" / "configured_solver_variants.csv")
+        assert variants[["id", "timeout_seconds", "settings", "datasets"]].to_numpy().tolist() == [
+            ["scs", 60, '{"eps_abs": 0.0001}', "d"], ["scs", 900, '{"eps_abs": 1e-09}', "e"],
+            ["other", 60, "{}", "d"]]
+
+
+def test_report_of_a_merge_says_which_runs_recorded_no_system():
+    from solver_benchmarks.analysis.markdown_report import _merged_systems_lines
+
+    runs = [{"run_id": "new", "system": {"cpu": {"model": "Apple M4"}}}, {"run_id": "old"}]
+    text = "\n".join(_merged_systems_lines(runs))
+    assert "2 merged runs were made on one system; the row without fields" in text
+    assert "| Apple M4 | new |" in text and "|  | old |" in text
+    assert _merged_systems_lines([{"run_id": "old"}]) == []
+
+
+def test_report_of_a_merge_that_kept_no_source_manifests_says_whose_system_it_shows(tmp_path, repo_root):
+    from solver_benchmarks.analysis.derive import merge_runs
+
+    merge_runs([_shard(tmp_path, "mac", "a", cpu="Apple M4"), _shard(tmp_path, "xeon", "b", cpu="Intel Xeon")],
+               tmp_path / "merged")
+    path = tmp_path / "merged" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["derived"]["source_manifests"]
+    path.write_text(json.dumps(manifest))
+    write_run_report(tmp_path / "merged", output_dir=tmp_path / "report", repo_root=repo_root, max_value=100.0)
+    system = _sections(tmp_path / "report")["System"]
+    assert "Apple M4" in system and "The first merged run's" in system
+
+
+def test_report_of_a_plain_run_describes_it_without_merge_labels(tmp_path, repo_root):
+    run = _shard(tmp_path, "mac", "a", cpu="Apple M4")
+    write_run_report(run, output_dir=tmp_path / "report", repo_root=repo_root)
+    text = (tmp_path / "report" / "index.md").read_text()
+    assert "merged run" not in text
+    assert "| CPU model | Apple M4 |" in text and "| Run name | mac |" in text
+    variants = pd.read_csv(tmp_path / "report" / "configured_solver_variants.csv")
+    assert list(variants.columns) == ["id", "solver", "timeout_seconds", "settings"]
+
 
 # --- the diagnostic tables read a row as verification does ---
 
