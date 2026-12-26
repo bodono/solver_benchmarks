@@ -7,18 +7,24 @@ import os
 import shlex
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from solver_benchmarks.core.atomic import atomic_write_text
 from solver_benchmarks.core.config import (
     EnvironmentConfig,
     EnvironmentRunConfig,
+    RunConfig,
     resolve_data_roots,
     resolve_output_dir,
 )
 from solver_benchmarks.core.runner import (
+    RunDirLock,
     harness_import_roots,
     harness_pythonpath,
+    refuse_to_change_warmup,
     refuse_to_rerun_into,
 )
 from solver_benchmarks.core.storage import ResultStore, make_run_id
@@ -58,12 +64,22 @@ def run_environment_matrix(
         named_config = replace(combined_config, name=env_name)
         run_dir = combined_config.output_dir / make_run_id(named_config)
     run_dir = Path(run_dir).resolve()
-    if not combined_config.resume:
-        refuse_to_rerun_into(run_dir, combined_config)
     run_dir.mkdir(parents=True, exist_ok=True)
-    store = ResultStore.create(combined_config, run_dir=run_dir)
-    if source_config_path is not None:
-        store.copy_source_config(source_config_path, name="environment_config")
+    previous_manifest_path = run_dir / PREVIOUS_MANIFEST_NAME
+    with _locked(run_dir):
+        # As in _run_benchmark, before ResultStore.create rewrites the manifest.
+        if not combined_config.resume:
+            refuse_to_rerun_into(run_dir, combined_config)
+        previous_manifest = ResultStore.read_manifest(run_dir)
+        refuse_to_change_warmup(run_dir, combined_config, previous_manifest)
+        if previous_manifest is None:
+            previous_manifest_path.unlink(missing_ok=True)
+        else:
+            atomic_write_text(previous_manifest_path, json.dumps(previous_manifest, indent=2))
+        store = ResultStore.create(combined_config, run_dir=run_dir)
+        store.results_parquet_path.unlink(missing_ok=True)
+        if source_config_path is not None:
+            store.copy_source_config(source_config_path, name="environment_config")
 
     if not harness_import_roots():
         print(
@@ -125,7 +141,7 @@ def run_environment_matrix(
         if stream_output:
             print(f"[bench env] running {environment.id}: {' '.join(cmd)}", file=sys.stderr)
         try:
-            _run_child(cmd, cwd=repo_root)
+            _run_child(cmd, cwd=repo_root, env={PREVIOUS_MANIFEST_ENV: str(previous_manifest_path)})
         except (subprocess.CalledProcessError, OSError) as exc:
             # OSError: a mistyped `python:` or a venv that does not exist yet.
             error = _describe_failure(exc)
@@ -140,7 +156,11 @@ def run_environment_matrix(
             print(f"[bench env] {message}", file=sys.stderr)
             failures.append((environment.id, "run"))
         finally:
-            store.write_manifest(combined_config)
+            _write_combined_manifest(
+                store,
+                combined_config,
+                complete=not failures and environment is config.environments[-1],
+            )
     if failures:
         # Surface any per-environment failures as a single error after
         # the matrix has finished, so the partial results are still
@@ -150,15 +170,48 @@ def run_environment_matrix(
     return run_dir
 
 
+@contextmanager
+def _locked(run_dir: Path) -> Iterator[None]:
+    """Hold the run directory's lock. Each environment's `bench run` takes it
+    itself, so this process holds it only around its own writes."""
+    lock = RunDirLock()
+    lock.acquire(run_dir)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _write_combined_manifest(store: ResultStore, config: RunConfig, *, complete: bool) -> None:
+    """Put back the whole matrix's manifest after an environment's run wrote
+    its own, and remove its results.parquet unless the matrix is ``complete``:
+    the file marks a run whose every solve is done."""
+    try:
+        with _locked(store.run_dir):
+            store.write_manifest(config)
+            if not complete:
+                store.results_parquet_path.unlink(missing_ok=True)
+    except RuntimeError as exc:
+        # Another run took the directory between two environments: the
+        # manifest is that run's now.
+        print(f"[bench env] manifest not updated: {exc}", file=sys.stderr)
+
+
 # How long a child `bench run` gets to kill its workers after a SIGTERM
 # before it is killed itself.
 _CHILD_SHUTDOWN_SECONDS = 10.0
 # Tells a child `bench run` which matrix runner started it, so that it stops
 # when that runner dies (see cli.run_cmd).
 MATRIX_RUNNER_PID_ENV = "SOLVER_BENCHMARKS_MATRIX_RUNNER_PID"
+# The manifest as the matrix found it, saved because the environments' runs
+# start after it is rewritten and compare recorded rows with it; the variable
+# names the file for them. A variable, not an option: an environment may run
+# an older solver_benchmarks, which would refuse the option.
+PREVIOUS_MANIFEST_NAME = "previous_manifest.json"
+PREVIOUS_MANIFEST_ENV = "SOLVER_BENCHMARKS_PREVIOUS_MANIFEST"
 
 
-def _run_child(cmd: list[str], *, cwd: Path) -> None:
+def _run_child(cmd: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> None:
     """Run one environment's ``bench run`` like ``subprocess.run(check=True)``.
 
     If this process is interrupted (Ctrl+C, or the SIGTERM handler's
@@ -169,9 +222,9 @@ def _run_child(cmd: list[str], *, cwd: Path) -> None:
     time. The child also gets this process's pid in its environment, so that
     it stops the same way if this process is killed outright, and the
     directories this process imports the harness from first on its
-    PYTHONPATH (see runner.harness_pythonpath).
+    PYTHONPATH (see runner.harness_pythonpath), and the variables in ``env``.
     """
-    env = {**os.environ, MATRIX_RUNNER_PID_ENV: str(os.getpid())}
+    env = {**os.environ, **(env or {}), MATRIX_RUNNER_PID_ENV: str(os.getpid())}
     pythonpath = harness_pythonpath(os.environ.get("PYTHONPATH"))
     if pythonpath:
         env["PYTHONPATH"] = pythonpath

@@ -336,9 +336,9 @@ class ResultStore:
         return self.run_dir / "results.superseded.jsonl"
 
     @staticmethod
-    def read_manifest(run_dir: str | Path) -> dict[str, Any] | None:
+    def read_manifest(run_dir: str | Path, name: str = "manifest.json") -> dict[str, Any] | None:
         """The run's manifest, or None when it is missing, torn or not an object."""
-        path = Path(run_dir).resolve() / "manifest.json"
+        path = Path(run_dir).resolve() / name
         if not path.exists():
             return None
         try:

@@ -97,17 +97,22 @@ def run_benchmark(
     environment_metadata: dict | None = None,
     prepare_data_command: str | None = None,
     source_config_path: str | Path | None = None,
+    previous_manifest_path: Path | None = None,
 ) -> ResultStore:
     """Run every solve ``config`` plans into a run directory; return its store.
 
     A run directory has one writer at a time: the run holds an exclusive
     lock on ``<run_dir>/.bench.lock`` from start to finish, and a second run
-    on the same directory fails at once (see :class:`_RunDirLock`). When
+    on the same directory fails at once (see :class:`RunDirLock`). When
     planning fails (missing data, a solver that may not be skipped), a run
     directory this call created is removed again, so no directory holding
     only a manifest is left behind; one that existed before is kept.
+
+    ``previous_manifest_path`` is the manifest a resume compares the recorded
+    rows with, when the caller has already replaced the directory's own
+    (``bench env run``, for each of its environments).
     """
-    lock = _RunDirLock()
+    lock = RunDirLock()
     new_dir = _NewRunDir()
     try:
         return _run_benchmark(
@@ -122,6 +127,7 @@ def run_benchmark(
             environment_metadata=environment_metadata,
             prepare_data_command=prepare_data_command,
             source_config_path=source_config_path,
+            previous_manifest_path=previous_manifest_path,
         )
     except BaseException:  # Ctrl+C in planning too
         new_dir.remove_if_unplanned()
@@ -163,7 +169,7 @@ def _missing_dirs(path: Path) -> list[Path]:
 def _run_benchmark(
     config: RunConfig,
     *,
-    lock: _RunDirLock,
+    lock: RunDirLock,
     new_dir: _NewRunDir,
     run_dir: str | Path | None,
     repo_root: str | Path | None,
@@ -173,6 +179,7 @@ def _run_benchmark(
     environment_metadata: dict | None,
     prepare_data_command: str | None,
     source_config_path: str | Path | None,
+    previous_manifest_path: Path | None,
 ) -> ResultStore:
     repo_root = Path(repo_root).resolve() if repo_root else default_repo_root()
     config = resolve_output_dir(config, repo_root)
@@ -194,16 +201,17 @@ def _run_benchmark(
         if created:
             new_dir.path = run_dir
             new_dir.parents = missing[1:]
-    if run_dir is not None and not config.resume:
-        refuse_to_rerun_into(run_dir, config)
-    previous_manifest = (
-        ResultStore.read_manifest(run_dir)
-        if run_dir is not None and config.resume
-        else None
-    )
-    if run_dir is not None and config.resume:
+    previous_manifest = None
+    if run_dir is not None:
+        if not config.resume:
+            refuse_to_rerun_into(run_dir, config)
         # Before ResultStore.create rewrites the manifest with this config.
+        previous_manifest = ResultStore.read_manifest(run_dir)
         refuse_to_change_warmup(run_dir, config, previous_manifest)
+        if previous_manifest_path is not None:
+            previous_manifest = ResultStore.read_manifest(
+                previous_manifest_path.parent, previous_manifest_path.name
+            )
     available_solver_ids = {
         solver_config.id
         for solver_config in config.solvers
@@ -459,7 +467,7 @@ def _run_benchmark(
     return store
 
 
-class _RunDirLock:
+class RunDirLock:
     """An exclusive ``flock`` on ``<run_dir>/.bench.lock`` for one run.
 
     Two runs writing one directory would solve everything twice into the
@@ -2287,9 +2295,10 @@ def refuse_to_change_warmup(
 ) -> None:
     """Raise if ``run_dir`` has rows recorded with the other ``run.warmup``.
 
-    A resume keeps the rows already recorded, and ``run.warmup`` is not in
-    the resume signature (like ``parallelism``, it changes what the times
-    include, not the solve), so resuming with the switch changed would mix
+    A run into the directory keeps the rows already recorded (a resume those
+    of its own solvers, ``resume: false`` those of others), and ``run.warmup``
+    is not in the resume signature (like ``parallelism``, it changes what the
+    times include, not the solve), so running with the switch changed would mix
     rows timed with and without the warm-up, which time different things.
     The setting the rows were recorded with is the previous manifest's (one
     written before the warm-up existed has no ``warmup``: its rows are cold)
@@ -2326,9 +2335,9 @@ def refuse_to_change_warmup(
             f"{str(other.pop()).lower()}"
             + (" (its manifest predates the warm-up)" if isinstance(manifest_config, dict)
                and "warmup" not in manifest_config else "")
-            + f", and this run has run.warmup: {str(config.warmup).lower()}. Resuming would put rows "
-            "timed with and without the warm-up in one run, which time different things. Resume "
-            "with the same run.warmup, or use a new --run-dir."
+            + f", and this run has run.warmup: {str(config.warmup).lower()}. It would put rows "
+            "timed with and without the warm-up in one directory, which time different things. "
+            "Use the same run.warmup, or a new --run-dir."
         )
 
 

@@ -765,11 +765,12 @@ two time different things and must not be mixed: compare versions or solvers
 only within runs made with the warm-up, and do not combine new rows with
 archived ones (for instance the archived rows of other solvers on the docs
 benchmark pages) without re-running those. A row has
-`metadata.warmup.complete` true exactly when it was fully warmed. A resume
-with `run.warmup` changed is refused: when the run directory's manifest or rows
-were recorded with the other setting (a manifest written before the warm-up
-existed counts as `false`), `bench run` stops before solving or rewriting
-anything; resume with the same setting, or use a new run directory. The switch
+`metadata.warmup.complete` true exactly when it was fully warmed. A run into a
+directory with results recorded under the other `run.warmup` is refused, also
+with `resume: false`: when the directory's manifest or rows have the other
+setting (a manifest written before the warm-up existed counts as `false`),
+`bench run` and `bench env run` stop before solving or rewriting anything; use
+the same setting, or a new run directory. The switch
 is not part of the resume signature (like `run.parallelism`, it changes what
 the times include, not the solve).
 
@@ -839,7 +840,7 @@ as YAML 1.2 and JSON read them:
 | `run.timeout_seconds` | Default time limit per solve, in seconds; `0` or unset means none. The runner enforces it; it is not passed to the solver (set the solver's own time-limit setting for that). A worker still running after the limit plus a grace (equal to the limit, at least 5 s and at most 30 s), counted from the start of its solve, is killed: its time before the solve (start-up, loading the problem, the [warm-up](#warm-up)) does not count, while what the adapter does outside its own timer inside its solve (converting the problem, the residuals of the returned point) does, so an adapter whose untimed work takes longer than the grace can be killed before its solver's own limit. A worker that has not reached its solve by the limit plus the grace, counted from its launch, is killed then, so that a hang in loading or the warm-up is bounded. A killed worker's solve is recorded as `time_limit` with `run_time_seconds` equal to the limit, and with `info.killed_in_residuals` if the harness was computing residuals at that point (the solver had then returned, so a longer limit may turn the row into a result). A solve that returns an optimal, inaccurate or infeasibility status after the limit is recorded as `time_limit` too, with the solver's status kept in `info.status_before_timeout` and its objective moved to `info.objective_before_timeout`. Every result returned after the limit, whatever its status, carries `info.exceeded_time_limit`, and the KKT verification never promotes it. A solver stopped by its own time limit returns slightly after that limit, so when its limit equals `timeout_seconds` its time-limit stops are over the limit and are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. |
 | `run.auto_prepare_data` | If true, prepare the missing requested data before listing and solving: the problems `include` names, else those `dataset_options.subset` names (for the datasets whose subset takes problem names), else the dataset's small default subset. Problems already present are not requested again, and a failed preparation stops the run with an error naming the dataset. The details are under [Supported Datasets](#supported-datasets). |
 | `run.fail_on_unsupported` | If true, an unsupported solver/problem combination fails the run instead of being recorded as `skipped_unsupported`: a problem kind the solver does not take, a problem the adapter reports it cannot take (the row is written, then the run stops), and a solver that is not installed (the run stops before solving anything). See [Supported Solvers](#supported-solvers). Default false. |
-| `run.warmup` | If true (the default), each worker warms up before the solve's timed region: it imports the solver's modules, warms the GPU for a GPU solve and solves a tiny problem of the same form with the same settings, so `run_time_seconds` leaves out the one-time cost of a process's first solve (see [Warm-up](#warm-up)). Set it to false only to measure that cost; rows recorded without it are not comparable with rows recorded with it. Recorded in each row as `metadata.warmup.enabled`; a resume with it changed is refused. |
+| `run.warmup` | If true (the default), each worker warms up before the solve's timed region: it imports the solver's modules, warms the GPU for a GPU solve and solves a tiny problem of the same form with the same settings, so `run_time_seconds` leaves out the one-time cost of a process's first solve (see [Warm-up](#warm-up)). Set it to false only to measure that cost; rows recorded without it are not comparable with rows recorded with it. Recorded in each row as `metadata.warmup.enabled`; a run into a directory with results recorded under the other setting is refused. |
 | `run.worker_memory_limit_mb` | Optional cap, in MiB, on the data segment of each solve's worker process (`RLIMIT_DATA`, set in the worker before it loads the problem). Linux enforces it: heap and anonymous `mmap` allocations count against it, the libraries a solver loads included. Where the cap cannot be set it is not applied: macOS 26 refuses any value below the process's virtual size (hundreds of GiB), and Windows has no `resource` module. The worker then writes one warning line to stderr and solves without it. Each row a worker ran records the outcome in `metadata.memory_limit`: `requested_mb`, `applied` (`null` if the worker left no record) and, when not applied, the `reason`. At the end of a run one warning (in `events.jsonl` and on the terminal) counts the run's solves without `applied: true`. A solve that exceeds the limit is normally recorded as `worker_error` (a solver that catches the failed allocation itself may report its own error status instead), so set the limit well above the largest problem's needs. Integer >= 1 and below 2^43; unset or null means no limit. |
 | `solvers[].id` | Unique label for this solver variant. Used in output paths, so two ids may not differ only in letter case. |
 | `solvers[].solver` | Solver adapter ID, e.g. `scs`, `qtqp`, `pdlp`. |
@@ -1268,8 +1269,9 @@ rows under that run id, not under the directory's new name. Without a readable
 manifest the directory's name is the run id.
 
 A run directory has one writer at a time: a run holds a lock on
-`<run_dir>/.bench.lock` until it ends, and a second `bench run` on the same
-directory fails at once, naming the process that holds it.
+`<run_dir>/.bench.lock` until it ends, and a second `bench run` or
+`bench env run` on the same directory fails at once, naming the process that
+holds it.
 
 A run that fails or is interrupted while planning its solves (a dataset
 without local data, a solver `run.fail_on_unsupported` does not let it skip,
@@ -1590,11 +1592,12 @@ Files:
 | File | Purpose |
 |---|---|
 | `manifest.json` | Run metadata, normalized config (an infinite setting is written as `Infinity`, which Python's `json` reads), config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
+| `previous_manifest.json` | Only after a `bench env run` into an existing run directory: the manifest it found there, with which its environments' runs compare rows that have no resume signature. |
 | `run_config.yaml` / `run_config.json` | Exact source config file passed to `bench run`, copied into the run directory before solving. |
 | `events.jsonl` | Structured warnings/events, including unavailable solvers and unsupported combinations. |
 | `results.jsonl` | One JSON record per completed or skipped solve. Human-readable and append-friendly. |
 | `results.superseded.jsonl` | Rows a resume replaced because they were solved under other settings (see [Running Benchmarks](#running-benchmarks)). Only present after such a resume; analysis ignores it. |
-| `results.parquet` | Flattened results table for pandas/Arrow analysis, written when a run finishes; its presence marks a completed run. Columns whose values mix types across adapters (e.g. `info.raw_status`, an integer in Gurobi and CPLEX rows recorded by older versions, a string elsewhere) are stored as text. If it cannot be written, the error is logged to `events.jsonl` and `results.jsonl` remains the complete record. |
+| `results.parquet` | Flattened results table for pandas/Arrow analysis, written when a run finishes; its presence marks a completed run (for `bench env run`, one in which no environment failed). Columns whose values mix types across adapters (e.g. `info.raw_status`, an integer in Gurobi and CPLEX rows recorded by older versions, a string elsewhere) are stored as text. If it cannot be written, the error is logged to `events.jsonl` and `results.jsonl` remains the complete record. |
 | `payload.json` | Exact payload passed to the subprocess worker. |
 | `stdout.log` | Everything emitted to subprocess stdout during a solve. |
 | `stderr.log` | Everything emitted to subprocess stderr during a solve. For a solve killed at its deadline it includes the worker's Python stack just before. |

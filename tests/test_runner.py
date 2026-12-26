@@ -1598,6 +1598,7 @@ def test_environment_matrix_runs_current_python_and_preserves_manifest(tmp_path:
     df = load_results(run_dir, verify=False)
     manifest = json.loads((run_dir / "manifest.json").read_text())
 
+    assert (run_dir / "results.parquet").exists()
     assert set(df["solver_id"]) == {"scs_current_a", "scs_current_b"}
     assert set(df["metadata.environment_id"]) == {"current_a", "current_b"}
     assert set(df["status"]) == {"optimal"}
@@ -1749,7 +1750,7 @@ def test_environment_matrix_without_a_run_dir_makes_one_under_output_dir(
     from solver_benchmarks.core import env_runner
 
     commands = []
-    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, cwd: commands.append(cmd))
+    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, **_: commands.append(cmd))
     run_dir = run_environment_matrix(
         _one_environment_config(tmp_path, name="mx"), repo_root=repo_root, stream_output=False
     )
@@ -1767,7 +1768,7 @@ def test_environment_matrix_with_resume_false_refuses_a_run_dir_with_results(
     from solver_benchmarks.core import env_runner
 
     commands = []
-    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, cwd: commands.append(cmd))
+    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, **_: commands.append(cmd))
     run_dir = tmp_path / "matrix"
     run_dir.mkdir()
     (run_dir / "results.jsonl").write_text(

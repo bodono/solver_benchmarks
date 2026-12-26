@@ -18,7 +18,11 @@ import pytest
 
 from solver_benchmarks.analysis.load import load_results
 from solver_benchmarks.core import runner as runner_module
-from solver_benchmarks.core.config import parse_run_config, solve_signature
+from solver_benchmarks.core.config import (
+    parse_environment_run_config,
+    parse_run_config,
+    solve_signature,
+)
 from solver_benchmarks.core.problem import QP, ProblemSpec
 from solver_benchmarks.core.result import ProblemResult
 from solver_benchmarks.core.runner import run_benchmark
@@ -565,6 +569,158 @@ def test_resume_false_still_adds_other_solvers_to_a_shared_run_directory(
     )
     run_benchmark(other, run_dir=store.run_dir, repo_root=repo_root)
     assert [row["solver_id"] for row in _rows(store.results_jsonl_path)] == ["s", "s", "other", "other"]
+
+
+def test_resume_false_may_not_change_the_warm_up_switch(fake_worker, tmp_path: Path, repo_root: Path):
+    """The rows of the directory's other solvers stay, so theirs must agree."""
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    manifest = store.manifest_path.read_bytes()
+    other = parse_run_config(
+        {
+            "run": {"dataset": "resume_fixture", "resume": False, "warmup": False},
+            "solvers": [{"id": "other", "solver": "toggle"}],
+        }
+    )
+    with pytest.raises(RuntimeError, match="recorded with run.warmup: true"):
+        run_benchmark(other, run_dir=store.run_dir, repo_root=repo_root)
+    assert store.manifest_path.read_bytes() == manifest
+    assert len(fake_worker.calls) == 2
+
+
+@pytest.fixture
+def matrix_children(fake_worker, monkeypatch):
+    """Run the `bench run` of a matrix's environments in this process; one
+    whose python is ``missing`` cannot start. Returns the environments run."""
+    from solver_benchmarks import cli
+    from solver_benchmarks.core import env_runner
+
+    ran = []
+
+    def run_child(cmd, *, cwd, env=None):
+        if cmd[0] == "missing":
+            raise FileNotFoundError(cmd[0])
+        ran.append(cmd[cmd.index("--environment-id") + 1])
+        for name, value in (env or {}).items():
+            monkeypatch.setenv(name, value)
+        cli.main(cmd[cmd.index("run"):], standalone_mode=False)
+
+    monkeypatch.setattr(env_runner, "_run_child", run_child)
+    return ran
+
+
+def _matrix(solvers: dict[str, dict], *, missing=()):
+    """One environment per solver id, with that solver's settings."""
+    return parse_environment_run_config(
+        {
+            "run": {"dataset": "resume_fixture"},
+            "environments": [
+                {
+                    "id": f"env_{solver_id}",
+                    "python": "missing" if solver_id in missing else "python",
+                    "solvers": [{"id": solver_id, "solver": "toggle", "settings": settings}],
+                }
+                for solver_id, settings in solvers.items()
+            ],
+        }
+    )
+
+
+def _files(run_dir: Path) -> dict[str, bytes]:
+    return {
+        path.name: path.read_bytes()
+        for path in run_dir.iterdir() if path.is_file() and path.name != ".bench.lock"
+    }
+
+
+def test_an_environment_matrix_may_not_change_the_warm_up_switch(
+    fake_worker, matrix_children, tmp_path: Path, repo_root: Path
+):
+    """Rows from before the warm-up have no record of it: only the manifest,
+    which the matrix rewrites before its environments run, says they are cold."""
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    fake_worker.outcome["metadata"] = {}
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    manifest = json.loads(store.manifest_path.read_text())
+    del manifest["config"]["warmup"]
+    store.manifest_path.write_text(json.dumps(manifest))
+    before = _files(store.run_dir)
+
+    with pytest.raises(RuntimeError, match="its manifest predates the warm-up"):
+        run_environment_matrix(
+            _matrix({"s": {}, "other": {}}), run_dir=store.run_dir, repo_root=repo_root,
+            stream_output=False,
+        )
+    assert matrix_children == []
+    assert _files(store.run_dir) == before
+
+
+def test_an_environment_matrix_leaves_a_directory_in_use_alone(
+    matrix_children, tmp_path: Path, repo_root: Path
+):
+    pytest.importorskip("fcntl")
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    before = _files(store.run_dir)
+    lock = runner_module.RunDirLock()
+    lock.acquire(store.run_dir)
+    try:
+        with pytest.raises(RuntimeError, match="in use by another bench run"):
+            run_environment_matrix(
+                _matrix({"other": {}}), run_dir=store.run_dir, repo_root=repo_root,
+                stream_output=False,
+            )
+    finally:
+        lock.release()
+    assert matrix_children == []
+    assert _files(store.run_dir) == before
+
+
+def test_an_environment_matrix_compares_unsigned_rows_with_the_manifest_it_found(
+    fake_worker, matrix_children, tmp_path: Path, repo_root: Path
+):
+    """Rows of early releases have no resume signature: the settings they
+    were solved with are in the manifest the matrix replaces."""
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    first = {"a": {"eps": 1e-4}, "b": {"eps": 1e-4}}
+    run_dir = run_environment_matrix(
+        _matrix(first), run_dir=tmp_path / "run", repo_root=repo_root, stream_output=False
+    )
+    rows = _rows(run_dir / "results.jsonl")
+    for row in rows:
+        del row["metadata"]["resume_signature"]
+    (run_dir / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    fake_worker.calls.clear()
+
+    changed = {"a": {"eps": 1e-4}, "b": {"eps": 1e-8}}
+    run_environment_matrix(_matrix(changed), run_dir=run_dir, repo_root=repo_root, stream_output=False)
+    assert [(call["solver"]["id"], call["problem"]) for call in fake_worker.calls] == [
+        ("b", "p1"), ("b", "p2")
+    ]
+
+
+@pytest.mark.parametrize("missing", ["a", "b"])
+def test_results_parquet_is_absent_when_an_environment_failed(
+    matrix_children, tmp_path: Path, repo_root: Path, missing: str
+):
+    """Its presence marks a completed run, whichever environment failed."""
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    solvers = {"a": {}, "b": {}}
+    with pytest.raises(RuntimeError, match=f"env_{missing} \\(run\\)"):
+        run_environment_matrix(
+            _matrix(solvers, missing=[missing]), run_dir=tmp_path / "run", repo_root=repo_root,
+            stream_output=False,
+        )
+    assert len(matrix_children) == 1
+    assert not (tmp_path / "run" / "results.parquet").exists()
+
+    run_environment_matrix(
+        _matrix(solvers), run_dir=tmp_path / "run", repo_root=repo_root, stream_output=False
+    )
+    assert (tmp_path / "run" / "results.parquet").exists()
 
 
 def test_append_after_a_torn_line_starts_a_new_line(fake_worker, tmp_path: Path):

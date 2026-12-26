@@ -877,7 +877,7 @@ def test_bench_env_run_says_when_it_hands_over_no_harness(monkeypatch, tmp_path:
 
     monkeypatch.setattr(runner, "_harness_import_roots", lambda: ())
     children = []
-    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, cwd: children.append(cmd))
+    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, **_: children.append(cmd))
     config = parse_environment_run_config(
         {"run": {"dataset": "synthetic_qp", "include": ["one_variable_eq"],
                  "output_dir": str(tmp_path / "runs")},
@@ -898,7 +898,7 @@ def test_bench_env_run_is_quiet_about_a_handed_over_harness(monkeypatch, tmp_pat
     from solver_benchmarks.core import env_runner
     from solver_benchmarks.core.config import parse_environment_run_config
 
-    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, cwd: None)
+    monkeypatch.setattr(env_runner, "_run_child", lambda cmd, **_: None)
     config = parse_environment_run_config(
         {"run": {"dataset": "synthetic_qp", "include": ["one_variable_eq"],
                  "output_dir": str(tmp_path / "runs")},

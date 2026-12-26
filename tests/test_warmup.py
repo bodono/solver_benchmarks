@@ -1088,7 +1088,7 @@ def test_a_refused_resume_leaves_the_run_directory_as_it_was(fake, tmp_path, rep
         "solvers": [{"id": "fake", "solver": "warmup_fake"}],
     })
 
-    with pytest.raises(RuntimeError, match="Resume with the same run.warmup, or use a new --run-dir"):
+    with pytest.raises(RuntimeError, match="Use the same run.warmup, or a new --run-dir"):
         run_benchmark(config, run_dir=run_dir, repo_root=repo_root)
 
     after = {path.name: path.read_bytes() for path in run_dir.iterdir() if path.name != ".bench.lock"}
