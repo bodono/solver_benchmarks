@@ -1351,10 +1351,10 @@ def test_the_certificate_rule_takes_the_tighter_value_in_each_knobs_direction(ma
 
 def test_highs_runs_at_its_defaults_once_for_every_tag_from_1e_7_up(make_campaign, tmp_path, monkeypatch):
     """HiGHS's feasibility tolerances are its certificate test and its
-    solution tolerances, and its other tolerances stay at their 1e-7
-    default: at the 1e-4 and 1e-6 tags it runs at its defaults, one
-    highs_1e-7 shard per dataset (as the SCS 3.4.0 baseline ran it), and
-    below 1e-7 with its feasibility tolerances at the tag."""
+    solution tolerances: at the 1e-4 and 1e-6 tags it runs at its default
+    tolerances, one highs_1e-7 shard per dataset (as the SCS 3.4.0 baseline
+    ran it), and below 1e-7 with every tolerance at the tag, so that its
+    rows are verified at 10 x the tag like the other solvers'."""
     out_dir = tmp_path / "campaign"
     families = ("qp", "lp", "lpbig", "infeas")
     monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", ",".join(families),
@@ -1368,20 +1368,72 @@ def test_highs_runs_at_its_defaults_once_for_every_tag_from_1e_7_up(make_campaig
     datasets = [(family, dataset["id"]) for family in families for dataset in make_campaign.FAMILIES[family]]
     assert highs == sorted((family, dataset, sid, tol) for family, dataset in datasets
                            for sid, tol in (("highs_1e-7", 1e-7), ("highs_1e-8", 1e-8)))
+    knobs = {1e-7: ["primal_feasibility_tolerance", "dual_feasibility_tolerance"]}
+    knobs[1e-8] = [*knobs[1e-7], "primal_residual_tolerance", "dual_residual_tolerance", "optimality_tolerance"]
     for shard in shards:
         if shard["solver_id"].startswith("highs"):
             (solver,) = load_run_config(shard["config"]).solvers
-            assert solver.settings == {"primal_feasibility_tolerance": shard["tol"],
-                                       "dual_feasibility_tolerance": shard["tol"],
+            assert solver.settings == {**dict.fromkeys(knobs[shard["tol"]], shard["tol"]), "threads": 4,
                                        "time_limit": _family_timeout(make_campaign, shard["family"])}, shard["name"]
+
+
+@pytest.mark.parametrize("argv, threads", [([], 4), (["--threads", "2"], 2)])
+def test_a_campaign_runs_every_solver_with_a_thread_setting_on_the_same_count(
+        make_campaign, bench_modal, tmp_path, monkeypatch, argv, threads):
+    """PDLP included; the solvers threaded through OpenMP or a BLAS get the
+    default count from bench_modal, the cores of its CPU containers."""
+    out_dir = tmp_path / "campaign"
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", ",".join(make_campaign.FAMILIES),
+                                      "--tols", "1e-4", *argv])
+    make_campaign.main()
+
+    given = {}
+    for shard in json.loads((out_dir / "campaign.json").read_text()):
+        (solver,) = load_run_config(shard["config"]).solvers
+        given.setdefault((solver.solver, shard["gpu"]), set()).add(solver.settings.get("threads"))
+    assert {solver for (solver, _), counts in given.items() if counts == {threads}} == {
+        "clarabel", "highs", "piqp", "pdlp", "sdpa", "cpo3"}
+    assert {key for key, counts in given.items() if counts == {None}} == {
+        ("scs", False), ("scs", True), ("osqp", False), ("proxqp", False), ("cvxopt", False), ("cuopt", True),
+        ("qtqp", False), ("qtqp", True)}
+    assert {bench_modal.CPUS[kind] for kind in bench_modal.CPU_KINDS} == {make_campaign.DEFAULT_THREADS}
+
+
+def test_make_campaign_refuses_a_thread_count_below_one(make_campaign, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(tmp_path / "campaign"), "--threads", "0"])
+    with pytest.raises(SystemExit):
+        make_campaign.main()
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_a_campaign_leaves_out_only_the_instances_measured_to_take_the_container_down(
+        make_campaign, tmp_path, monkeypatch):
+    """Each instance left out is charged to the solver as a failure. Clarabel
+    ran out of 64 GB on these four; it solves several others with a PSD block
+    as large, so they run, in containers of that size."""
+    out_dir = tmp_path / "campaign"
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", ",".join(make_campaign.FAMILIES),
+                                      "--tols", "1e-4"])
+    make_campaign.main()
+
+    excluded = {}
+    for shard in json.loads((out_dir / "campaign.json").read_text()):
+        config = load_run_config(shard["config"])
+        (dataset,) = config.datasets
+        if dataset.exclude or config.exclude:
+            excluded[shard["solver_id"], shard["dataset"]] = sorted([*dataset.exclude, *config.exclude])
+        if shard["solver_id"].startswith("clarabel"):
+            assert shard["runner"] == ("cpu_big" if shard["family"] == "sdp" else "cpu"), shard["name"]
+    assert excluded == {("clarabel_1e-4", "sdplib"): ["equalG11", "equalG51", "maxG55"],
+                        ("clarabel_1e-4", "mittelmann_sdp"): ["G40mc"]}
 
 
 def test_two_different_shards_with_one_name_are_refused(make_campaign, tmp_path, monkeypatch):
     real = make_campaign.solver_variants
 
-    def clashing(family, tol, timeout):
+    def clashing(family, tol, timeout, threads):
         return [{**v, "id": "clash_1e-7", "settings": {**v["settings"], "tol_feas": tol}}
-                for v in real(family, tol, timeout) if v["solver"] == "clarabel"]
+                for v in real(family, tol, timeout, threads) if v["solver"] == "clarabel"]
 
     monkeypatch.setattr(make_campaign, "solver_variants", clashing)
     monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(tmp_path / "campaign"), "--families", "qp",
@@ -1434,10 +1486,14 @@ def _general_settings(make_campaign, variant: dict, tol: float, timeout: float) 
     """``variant``'s settings with its tolerance tag written ``TAG``, its
     certificate knobs ``RULE(TAG)`` (checked to be the certificate rule's
     values at the tag) and its time limit ``LIMIT`` (checked to be the
-    family's budget)."""
+    family's budget). HiGHS's other tolerances, which a tag below their
+    default sets, are left out (checked to be the tag)."""
     certificate = make_campaign.certificate_settings(variant["solver"], tol)
     general = {}
     for key, value in variant["settings"].items():
+        if variant["solver"] == "highs" and key in make_campaign.HIGHS_SOLUTION_TOLERANCES:
+            assert value == tol < make_campaign.HIGHS_SOLUTION_TOLERANCES[key], (variant["id"], key)
+            continue
         if key in CAMPAIGN_TIME_LIMIT_KEYS:
             assert value == timeout, (variant["id"], key)
             value = "LIMIT"
@@ -2247,6 +2303,10 @@ def test_campaign_solver_settings_are_accepted_by_the_installed_adapters(make_ca
         out.mkdir()
         result = solver_cls(dict(variant["settings"])).solve(problem, out)
         assert result.status == status.OPTIMAL, (variant["id"], result.status, result.info)
+        # The campaign's thread count goes to the adapters that can set it, and to no other.
+        threads = variant["settings"].get("threads")
+        assert result.info.get("threads") == threads, (variant["id"], result.info)
+        assert "threads_ignored" not in result.info, (variant["id"], result.info)
         ran.append(variant["id"])
     if not ran:
         pytest.skip(f"no CPU solver of the {family} campaign is installed")

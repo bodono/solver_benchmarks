@@ -1789,7 +1789,7 @@ fail at its `1e-8`. So the infeasibility knobs (SCS's `eps_infeas`, OSQP's
 verified, whatever a run sets them to. Campaigns instead ask each solver for
 its certificates no more loosely than the tag of its solutions: every variant
 `tools/make_campaign.py` writes requests exactly its tolerance tag in its
-solution knobs (HiGHS excepted, below), and sets every infeasibility knob
+solution knobs (`highs_1e-7` excepted, below), and sets every infeasibility knob
 its solver has to the tighter of the tag and the solver's own default, knob
 by knob (`CERTIFICATE_RULE` there; the last column of the table below); and
 a campaign's solutions and certificates are both verified at ten times the
@@ -1807,13 +1807,12 @@ they take the smaller, which keeps the residual part, the one verification
 checks, no looser than their `1e-4` default (they are the tag at every tag
 up to `1e-4`). HiGHS has no certificate knob of its own: its infeasibility
 verdicts use its primal and dual feasibility tolerances, which are also its
-solution tolerances, and its other tolerances stay at their `1e-7` default.
-So from the `1e-7` tag up HiGHS runs at its defaults, as one variant,
+solution tolerances.
+So from the `1e-7` tag up HiGHS runs at its default tolerances, as one variant,
 `highs_1e-7`, whatever the tag (one shard per dataset;
 `make_figures --use-run highs=1e-7` shows it in the other tolerances'
 figures, verified at ten times each figure's tolerance), and below `1e-7`
-as `highs_<tag>` with its feasibility tolerances at the tag (it then
-requests `1e-7`, its residual tolerances' default). CVXOPT's `feastol` is
+as `highs_<tag>` with every tolerance at the tag. CVXOPT's `feastol` is
 its certificate test and one of its solution tolerances: it is the tighter
 of the tag and its `1e-7` default, and `abstol` and `reltol` stay at the
 tag. SDPA has no such knob the adapter can set.
@@ -2308,8 +2307,12 @@ as the adapter now does unless configured; earlier campaigns, `scs33_2026-09`
 among them, ran cuOpt with it off. A family picks which solvers run by
 problem class (ProxQP on the QP family, CVXOPT and SDPA on the SDP family),
 never by feasibility: the infeasible LPs run the LP family's solvers with the
-LP family's settings. `tests/test_tools.py` checks all of this on the
-generated settings.
+LP family's settings. Every CPU solver with a thread setting (Clarabel, HiGHS,
+PIQP, PDLP, SDPA and cpo3) runs on `--threads` threads, 4 by default: the count
+`tools/bench_modal.py` gives the solvers that OpenMP, MKL or a BLAS threads (SCS,
+QTQP and CVXOPT, where their builds are threaded). To run a campaign without it,
+export `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` with the
+same count. `tests/test_tools.py` checks all of this on the generated settings.
 
 Figures are drawn by `tools/make_figures.py OUT_DIR FAMILY=RUN_DIR ...`, for the families `qp`, `lp`,
 `sdp`, `lpbig` (the Mittelmann LP set), `infeas` (the infeasible Netlib LPs) and `infsdp` (SDPLIB's
