@@ -327,6 +327,10 @@ class CuOptSolverAdapter(SolverAdapter):
             if key in stats:
                 iterations = _maybe_int(stats[key])
                 break
+        if iterations is not None and iterations < 0:
+            # cuOpt's -1 is "not set": no solver ran. An infeasible or
+            # unbounded LP was then settled in presolve, in 0 iterations.
+            iterations = 0 if mapped in status.ANY_INFEASIBLE else None
         return SolverResult(
             status=mapped,
             objective_value=reported_objective(mapped, info["primal_objective"]),

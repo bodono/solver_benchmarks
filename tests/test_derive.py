@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from solver_benchmarks.analysis.derive import kkt_verify, merge_runs
 
 
@@ -97,8 +99,6 @@ def _write_run_at(path, rows, config=None):
 
 
 def test_output_overlapping_a_source_is_refused(tmp_path):
-    import pytest
-
     from solver_benchmarks.analysis.derive import kkt_verify, merge_runs
     run = tmp_path / "run"
     _write_run_at(run, [{"dataset": "d", "problem": "p", "solver_id": "s", "status": "optimal",
@@ -378,8 +378,6 @@ def test_torn_final_line_is_skipped_by_verify_and_merge(tmp_path):
 
 
 def test_failed_derivation_leaves_no_output_and_keeps_an_existing_one(tmp_path, monkeypatch):
-    import pytest
-
     from solver_benchmarks.analysis import derive
 
     src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=None)])
@@ -671,7 +669,6 @@ def test_derive_commands_report_user_errors_without_a_traceback(tmp_path):
 
 
 def test_a_directory_that_is_not_a_run_is_refused(tmp_path):
-    import pytest
     from click.testing import CliRunner
 
     from solver_benchmarks.cli import main
@@ -861,8 +858,6 @@ def test_promoted_limit_row_agrees_with_an_optimal_row_of_another_solver(tmp_pat
     accurate point, of a problem with a constant term and of maximisation
     problems, is promoted with the objective another solver reports as
     optimal, and enters the cross-solver objective comparison."""
-    import pytest
-
     from solver_benchmarks.analysis.load import load_results
     from solver_benchmarks.analysis.tables import objective_spreads
     from solver_benchmarks.core import status as status_module
@@ -913,8 +908,6 @@ def test_recorded_point_objective_matches_the_reported_objective_of_every_adapte
     """For every installed adapter, kkt.primal_obj_reported equals
     objective_value on optimal rows (constant term and maximisation
     included), and is absent when the record has no primal objective."""
-    import pytest
-
     from solver_benchmarks.core.problem import CONE, QP
     from solver_benchmarks.solvers import get_solver, list_solvers
 
@@ -942,6 +935,31 @@ def test_recorded_point_objective_matches_the_reported_objective_of_every_adapte
     assert {"clarabel", "scs"} <= compared[CONE]
 
 
+@pytest.mark.parametrize("missed, recorded", [(0.0, None), (1e-7, None), (1e-3, 1e-3), (-160.0, 160.0)])
+def test_an_objective_that_is_not_the_points_is_recorded(tmp_path, monkeypatch, missed, recorded):
+    """objective_value is the solver's own number; the row says so when the
+    returned point has another objective (cuOpt reported 240.8 on seymour at
+    a point with 403.8)."""
+    _require_solvers("clarabel")
+    from solver_benchmarks.solvers.clarabel_adapter import ClarabelSolverAdapter
+
+    _fake_dataset(monkeypatch, _offset_problems())
+    solve = ClarabelSolverAdapter.solve
+
+    def reports_another_objective(self, problem, artifacts_dir):
+        result = solve(self, problem, artifacts_dir)
+        result.objective_value += missed
+        return result
+
+    monkeypatch.setattr(ClarabelSolverAdapter, "solve", reports_another_objective)
+    row = _solve_with_worker(tmp_path, "qp_offset", "clarabel", "clarabel", {"eps": 1e-6})
+    point = row["kkt"]["primal_obj_reported"]
+    assert row["status"] == "optimal"
+    assert row["objective_value"] == pytest.approx(point + missed, abs=1e-6)
+    expected = None if recorded is None else pytest.approx(recorded / (1.0 + abs(point)), rel=1e-2)
+    assert row["info"].get("objective_difference_rel") == expected
+
+
 def test_worker_records_no_point_objective_without_a_finite_primal_objective():
     import numpy as np
 
@@ -959,7 +977,6 @@ def test_worker_records_no_point_objective_without_a_finite_primal_objective():
 def test_overwrite_replaces_only_an_empty_directory_or_a_derived_run(tmp_path):
     """--output-dir is the run directory itself, and --overwrite must never
     delete a base run or a directory of unrelated files put there by mistake."""
-    import pytest
     from click.testing import CliRunner
 
     from solver_benchmarks.analysis.derive import DeriveInputError

@@ -71,6 +71,17 @@ def test_qp_objective_is_passed_as_half_of_p(fake_cuopt, tmp_path: Path):
     assert result.kkt["dual_res_rel"] == pytest.approx(0.0, abs=1e-12)
 
 
+@pytest.mark.parametrize("termination, expected", [("PrimalInfeasible", 0), ("UnboundedOrInfeasible", 0), ("TimeLimit", None)])
+def test_an_unset_iteration_count_is_not_a_count(fake_cuopt, tmp_path: Path, termination, expected):
+    # cuOpt reports -1 when presolve settles the LP; a negative metric is
+    # charged as a failure (HiGHS records 0 for the same LPs).
+    fake_cuopt.returns(termination, x=[1.0], y=[1.0], objective=1.0, iterations=-1)
+    problem = _problem(np.zeros((1, 1)), [1.0], np.eye(1), [1.0], [10.0])
+    result = CuOptSolverAdapter({"verbose": False}).solve(problem, tmp_path)
+    assert result.iterations == expected
+    assert result.info["lp_stats"]["nb_iterations"] == -1
+
+
 def test_lp_sends_no_quadratic_objective(fake_cuopt, tmp_path: Path):
     fake = fake_cuopt.returns("Optimal", x=[1.0], y=[1.0], objective=1.0)
     problem = _problem(np.zeros((1, 1)), [1.0], np.eye(1), [1.0], [10.0])

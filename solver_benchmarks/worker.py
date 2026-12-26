@@ -145,6 +145,10 @@ def run_payload(payload: dict) -> ProblemResult:
         point_objective = _point_objective(problem, kkt)
         if point_objective is not None and kkt is not None:
             kkt["primal_obj_reported"] = point_objective
+        info = to_jsonable(solver_result.info)
+        difference = _objective_difference(objective, point_objective, metadata["requested_tolerance"])
+        if difference is not None:
+            info["objective_difference_rel"] = difference
         return ProblemResult(
             run_id=payload["run_id"],
             dataset=payload["dataset"],
@@ -161,7 +165,7 @@ def run_payload(payload: dict) -> ProblemResult:
             error=error,
             artifact_dir=str(artifacts_dir),
             metadata=metadata,
-            info=to_jsonable(solver_result.info),
+            info=info,
             kkt=kkt,
         )
     except Exception as exc:
@@ -248,6 +252,21 @@ def _point_objective(problem, kkt):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return _reported_objective(problem, value)
+
+
+def _objective_difference(objective, point_objective, requested_tolerance) -> float | None:
+    """``|objective_value - kkt.primal_obj_reported|`` relative to the latter,
+    or None unless it exceeds the tolerance the solve was asked for.
+
+    ``objective_value`` stays what the solver reported: cuOpt's concurrent mode
+    reports, on some LPs, one that misses a constant (240.8 for MIPLIB
+    ``seymour``'s relaxation, where the returned point has the right 403.8).
+    """
+    tolerance = requested_tolerance.get("optimality")
+    if objective is None or point_objective is None or tolerance is None or not math.isfinite(objective):
+        return None
+    difference = abs(objective - point_objective) / (1.0 + abs(point_objective))
+    return difference if difference > tolerance else None
 
 
 def _problem_dimensions(problem):
