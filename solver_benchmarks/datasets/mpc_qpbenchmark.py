@@ -276,13 +276,12 @@ def _symmetric_hessian(p: sp.csc_matrix, path: Path) -> sp.csc_matrix:
     coordinate Hessian routines return one). Adapters read ``P``
     differently (some its upper triangle, some its lower, some all of it),
     so a triangle passed on as it is would be a different problem for each
-    of them. A triangle is mirrored, as the QPLIB loader mirrors the
-    triangle QPLIB stores. A matrix that is symmetric to 1e-12 is kept as
-    stored, and one whose asymmetry is rounding-sized (at most 1e-8 of its
-    largest entry, as a numerically computed export can carry) is replaced
-    by its symmetric part (P + P')/2, which defines the same objective. One
-    that is neither symmetric nor triangular does not say which problem it
-    means, and is rejected.
+    of them. A triangle is mirrored. A matrix that is symmetric to 1e-12 is
+    kept as stored, and one whose asymmetry is rounding-sized (at most 1e-8
+    of its largest entry, as a numerically computed export can carry) is
+    replaced by its symmetric part (P + P')/2, which defines the same
+    objective. One that is neither symmetric nor triangular does not say
+    which problem it means, and is rejected.
     """
     if p.shape[0] != p.shape[1]:
         raise ValueError(f"{path.name}: P must be square, got shape {p.shape}")

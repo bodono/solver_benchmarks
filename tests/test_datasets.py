@@ -21,6 +21,7 @@ from solver_benchmarks.datasets import qplib as qplib_module
 from solver_benchmarks.datasets import registry as dataset_registry
 from solver_benchmarks.datasets.dc_opf import MATPOWER_REVISION
 from solver_benchmarks.solvers import get_solver, list_solvers
+from solver_benchmarks.solvers.qp_split import split_variable_bounds
 
 _TINY_MPS = """\
 NAME          TINY
@@ -570,7 +571,19 @@ def test_bundled_netlib_greenbea_infeasible_variant_is_infeasible(
     assert infeasible_payload != feasible_payload
 
     dataset = get_dataset("netlib")(repo_root=repo_root, subset="infeasible")
-    problem = dataset.load_problem("greenbea")
+    with pytest.warns(UserWarning, match="greenbea.*not BOUNDS 85BOUND"):
+        problem = dataset.load_problem("greenbea")
+    # The file's second bound set, 85BOUND, bounds four columns above that
+    # the first leaves without an upper bound.
+    import highspy
+
+    (tmp_path / "greenbea.mps").write_bytes(infeasible_payload)
+    model = highspy.Highs()
+    model.silent()
+    model.readModel(str(tmp_path / "greenbea.mps"))
+    names = list(model.getLp().col_names_)
+    columns = [names.index(name) for name in ("DFY...VE", "PGL5DNAN", "PGL5DNAW", "PGL5DNPG")]
+    assert np.isposinf(split_variable_bounds(problem.qp).upper[columns]).all()
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     result = get_solver("highs")({"verbose": False}).solve(problem, artifacts)
@@ -920,7 +933,7 @@ def _write_minimal_qplib(path: Path, *, direction: str = "minimize") -> None:
     body = "\n".join(
         [
             "TINY",
-            "QCB",
+            "CCB",
             direction,
             "1 variables",
             "0 constraints",
@@ -1037,7 +1050,7 @@ def test_qplib_loader_with_constraints_assembles_a_and_bounds(tmp_path: Path):
     body = "\n".join(
         [
             "TINY_WITH_CON",
-            "QCB",
+            "LCL",
             "minimize",
             "1 variables",
             "1 constraints",  # m = 1
@@ -1092,7 +1105,7 @@ def test_qplib_loader_tolerates_blank_lines(tmp_path: Path):
     body = "\n".join(
         [
             "TINY_BLANK",
-            "QCB",
+            "LCB",
             "",  # spurious blank line before direction
             "minimize",
             "1 variables",

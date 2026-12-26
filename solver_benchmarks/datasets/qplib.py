@@ -6,8 +6,9 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
-from problem_classes.qplib import QPLIB
+from problem_classes.qplib import QPLIB, UnsupportedQPLIBProblem
 from solver_benchmarks.core.problem import QP, ProblemData, ProblemSpec
 
 from .base import Dataset, atomic_write_bytes, normalize_name_subset
@@ -46,6 +47,18 @@ class QPLIBDataset(Dataset):
     subset_lists_problems = True
     option_names = frozenset({"subset"})
     selection_options = frozenset({"subset"})
+
+    @classmethod
+    def signature_options(cls, options: dict[str, Any]) -> dict[str, Any]:
+        """Results recorded before the objective was read as qplib.zib.de
+        defines it are not resumed.
+
+        Until then each listed off-diagonal entry counted twice, so 8 of the
+        convex instances were other problems. The marker makes the signatures
+        differ, so a run directory from before the change solves its QPLIB
+        problems again instead of keeping those rows.
+        """
+        return {**options, "objective": 2}
 
     @property
     def folder(self) -> Path:
@@ -193,6 +206,8 @@ def _validate_qplib_payload(content: bytes, problem_id: str) -> None:
         path.write_bytes(content)
         try:
             QPLIB(str(path), problem_id)
+        except UnsupportedQPLIBProblem as exc:
+            raise RuntimeError(f"{exc}; the download was not kept") from exc
         except (ValueError, IndexError, KeyError) as exc:
             raise RuntimeError(
                 f"QPLIB problem {problem_id} did not download as a readable QPLIB file: {exc}"

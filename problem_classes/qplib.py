@@ -19,6 +19,10 @@ import numpy as np
 import scipy.sparse as spa
 
 
+class UnsupportedQPLIBProblem(ValueError):
+    """A QPLIB problem of a type that is not a convex, continuous QP."""
+
+
 class QPLIB:
     """QPLIB problem loaded from a ``.qplib`` text file."""
 
@@ -30,8 +34,8 @@ class QPLIB:
     def _load_qplib_problem(self, filename: str) -> None:
         cursor = _Cursor(filename)
 
-        # Header lines 1-2 are problem name / type code; we skip them.
-        cursor.skip_lines(2)
+        cursor.next_line()  # The problem's name.
+        self._check_type(cursor.next_line())
 
         # min / max
         # The sense is the first word of the line, in any case; the rest
@@ -162,6 +166,35 @@ class QPLIB:
             self.r = -self.r
         self.obj_type = "min"
 
+    def _check_type(self, line: str) -> None:
+        """Refuse a problem this reader would misread, or no solver here solves.
+
+        The type is three letters: the objective (linear, diagonal convex,
+        convex or, as Q, any other quadratic), the variables (continuous or
+        with integers) and the constraints (none, box, linear or with
+        quadratic ones). Integer variables would load as their relaxation,
+        and quadratic constraints as linear ones with every later section
+        read from the wrong lines. Of a nonconvex objective any stationary
+        point passes the KKT check as an optimum.
+        """
+        words = line.split()
+        code = words[0].upper() if words else ""
+        if len(code) != 3:
+            raise ValueError(f"QPLIB problem {self.prob_name}: {line!r} is not a problem type such as CCL")
+        objective, variables, constraints = code
+        reasons = []
+        if objective not in "LDC":
+            reasons.append("a nonconvex objective")
+        if variables != "C":
+            reasons.append("integer variables")
+        if constraints not in "NBL":
+            reasons.append("quadratic constraints")
+        if reasons:
+            raise UnsupportedQPLIBProblem(
+                f"QPLIB problem {self.prob_name} is of type {code}, with {' and '.join(reasons)}; "
+                "only convex QPs with continuous variables and linear constraints are supported"
+            )
+
     @staticmethod
     def name() -> str:
         return "QPLIB"
@@ -194,9 +227,6 @@ class _Cursor:
             # sections later.
             self._lines = [line.rstrip("\n") for line in handle if line.strip()]
         self._idx = 0
-
-    def skip_lines(self, count: int) -> None:
-        self._idx = min(self._idx + count, len(self._lines))
 
     def _peek(self) -> str | None:
         if self._idx >= len(self._lines):

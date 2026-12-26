@@ -150,6 +150,13 @@ NETLIB_SUBSETS = ("feasible", "infeasible")
 NETLIB_INFEASIBLE_OUTCOMES = {"cplex1": status.EXPECT_PRIMAL_AND_DUAL_INFEASIBLE}
 
 
+def _netlib_subset(options: dict[str, Any]) -> str:
+    subset = options.get("subset")
+    if subset is None:
+        subset = "infeasible" if options.get("infeasible", False) else "feasible"
+    return str(subset)
+
+
 class NetlibDataset(MPSLPDataset):
     dataset_id = "netlib"
     description = "NETLIB LP dataset."
@@ -168,12 +175,23 @@ class NetlibDataset(MPSLPDataset):
                 f"Unknown NETLIB subset {subset!r}; expected one of {', '.join(NETLIB_SUBSETS)}"
             )
 
+    @classmethod
+    def signature_options(cls, options: dict[str, Any]) -> dict[str, Any]:
+        """Results recorded on the infeasible subset before a file's first
+        bound set was used alone are not resumed.
+
+        ``greenbea`` states two, which were merged. The marker is for the
+        whole subset, since a signature covers a dataset's options and not
+        one problem; the feasible subset, whose problems have not changed,
+        keeps its signatures.
+        """
+        if _netlib_subset(options) == "infeasible":
+            return {**options, "bound_sets": "first"}
+        return dict(options)
+
     @property
     def folder(self) -> Path:
-        subset = self.options.get("subset")
-        if subset is None:
-            subset = "infeasible" if self.options.get("infeasible", False) else "feasible"
-        return self.problem_classes_dir / "netlib_data" / str(subset)
+        return self.problem_classes_dir / "netlib_data" / _netlib_subset(self.options)
 
     def expected_metadata(self) -> dict:
         if self.folder.name == "infeasible":

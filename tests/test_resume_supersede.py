@@ -740,6 +740,24 @@ def test_selection_options_leave_the_signature_but_netlib_subset_does_not():
     assert signature("libsvm_qp", {"C": 10.0}) != signature("libsvm_qp", {})
 
 
+@pytest.mark.parametrize("dataset, changed, unchanged", [
+    # The objective of 8 QPLIB instances, and the bounds of the infeasible
+    # ``greenbea``, were read otherwise before; DIMACS and SDPLIB have their
+    # own tests.
+    ("qplib", [{}, {"subset": "ccb"}], []),
+    ("netlib", [{"subset": "infeasible"}, {"infeasible": True}], [{}, {"subset": "feasible"}]),
+])
+def test_results_on_problems_read_otherwise_before_are_not_resumed(dataset, changed, unchanged):
+    from solver_benchmarks.core.config import _signature_dataset_options
+
+    # Signatures recorded before hashed the options as given.
+    for options in changed:
+        assert _signature_dataset_options(dataset, options, legacy_selection=True) != options
+        assert _signature_dataset_options(dataset, options) not in (options, {})
+    for options in unchanged:
+        assert _signature_dataset_options(dataset, options) == options
+
+
 def test_a_row_in_the_form_that_hashed_the_subset_counts_without_a_manifest_mapping(
     subset_dataset, tmp_path: Path, repo_root: Path
 ):

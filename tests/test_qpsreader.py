@@ -339,6 +339,97 @@ def test_negative_upper_bound_in_a_compressed_file(tmp_path: Path):
     assert l.tolist() == [-10.0, -np.inf, 0.0]
 
 
+_TWO_SETS = """\
+NAME          SETS
+ROWS
+ N  COST
+ L  R1
+ G  R2
+COLUMNS
+    X         COST      1.0        R1        1.0
+    Y         COST      1.0        R1        1.0
+    Y         R2        1.0
+RHS
+{rhs}RANGES
+{ranges}BOUNDS
+{bounds}ENDATA
+"""
+_FIRST_SETS = {
+    "rhs": "    A         R1        10.0       R2        2.0\n",
+    "ranges": "    A         R1        4.0\n",
+    "bounds": " LO A         X         1.0\n FR A         Y\n",
+}
+_SECOND_SETS = {
+    "rhs": "    B         R1        99.0\n    B         COST      -5.0\n",
+    "ranges": "    B         R2        3.0\n",
+    "bounds": " UP B         X         7.0\n UP B         Y         8.0\n",
+}
+
+
+@pytest.mark.parametrize("suffix", ["", ".gz"])
+def test_the_first_set_of_each_section_is_used(tmp_path: Path, suffix, recwarn):
+    """HiGHS merges the sets of a section, whatever their names: X would get
+    the upper bound 7 of the second set beside the first's lower bound."""
+
+    def read(name: str, sets: dict[str, str]):
+        body = _TWO_SETS.format(**sets).encode()
+        path = tmp_path / f"{name}.mps{suffix}"
+        path.write_bytes(gzip.compress(body) if suffix else body)
+        return qpsreader.readMpsProblem(str(path))
+
+    one = read("one", _FIRST_SETS)
+    assert not recwarn.list
+    assert one.l.tolist() == [6.0, 2.0, 1.0] and one.u.tolist() == [10.0, np.inf, np.inf]
+    two = read("two", {key: _FIRST_SETS[key] + _SECOND_SETS[key] for key in _FIRST_SETS})
+    assert [str(w.message) for w in recwarn.list] == [
+        f"two.mps{suffix}: only the first set of each section is used, not RHS B, RANGES B, BOUNDS B"
+    ]
+    assert two.l.tolist() == one.l.tolist() and two.u.tolist() == one.u.tolist()
+    assert two.offset == one.offset == 0.0
+    assert (two.mat != one.mat).nnz == 0
+
+
+def test_lines_that_name_no_set_are_all_kept(tmp_path: Path, recwarn):
+    # Without set names the first word of a line is a row or a column.
+    sets = {
+        "rhs": "              R1        10.0\n              R2        2.0\n",
+        "ranges": _FIRST_SETS["ranges"],
+        "bounds": " UP           X         7.0\n UP           Y         8.0\n",
+    }
+    path = _write(tmp_path / "unnamed.mps", _TWO_SETS.format(**sets))
+    problem = qpsreader.readMpsProblem(str(path))
+    assert problem.l.tolist() == [6.0, 2.0, 0.0, 0.0]
+    assert problem.u.tolist() == [10.0, np.inf, 7.0, 8.0]
+    assert not recwarn.list
+
+
+def test_sets_are_told_from_names_with_spaces(tmp_path: Path):
+    # Fixed-format names may contain spaces (NETLIB forplan's do), and a set
+    # may have the name of a column.
+    body = """\
+ROWS
+ N  COST
+ L  R 1
+RHS
+    A         R 1       10.0
+    R 1       10.0
+    B         R 1       99.0
+BOUNDS
+ UP Y         X 1       1.0
+ MI X 1
+ FR Y         X 1
+ UP Z         X 1       2.0
+ BV Z         Y
+ LO Y         0.0
+ENDATA
+"""
+    path = _write(tmp_path / "spaces.mps", body)
+    later, sets = qpsreader._lines_of_later_sets(str(path), types.SimpleNamespace(col_names_=["X  1", "Y"]))
+    lines = body.splitlines()
+    assert [lines[index].split()[:2] for index in sorted(later)] == [["B", "R"], ["UP", "Z"], ["BV", "Z"]]
+    assert sets == ["RHS B", "BOUNDS Z"]
+
+
 def test_compressed_file_is_decompressed_in_pieces(tmp_path: Path, monkeypatch):
     """A compressed file was read whole into memory (twice, with the text
     scan for quadratic sections) before HiGHS saw it."""

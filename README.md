@@ -128,7 +128,7 @@ Current maintained adapters:
 | Kennington | `kennington` | LP as QP | Standard NETLIB Kennington subset (16 instances). Bundled in the repo as decoded MPS — NETLIB hosts these in EMPS (compressed-MPS) format, which HiGHS cannot read, so the prepare path copies from the bundled checkout instead of fetching from the network (the EMPS decoder in `transforms/emps.py`, used for Mittelmann's EMPS files, would also decode the NETLIB originals). |
 | Liu-Pataki | `liu_pataki` | Cone/SDP | Bundled infeasible and weakly infeasible SeDuMi `.mat` SDP instances; converted to canonical PSD triangle cones. |
 | MIPLIB root LP relaxation | `miplib` or `miplib_lp_relaxation` | LP as QP | Integrality is ignored; root-node LP relaxation only; downloads official MIPLIB 2017 benchmark `.mps.gz` files on request. |
-| QPLIB | `qplib` | QP | Uses QPLIB parser without CVXPY; supports category filters such as `subset: ccb` (categories come from `list_convex_qps.txt` in the data folder, else from the one bundled in the checkout, so they also work with another `data_root`). A download is parsed before it is cached, and only a transport failure (not an HTTP error such as a 404) is retried over plain HTTP. The objective is read as on qplib.zib.de: 1/2 x'Q0 x with Q0 the listed lower triangle, so each listed off-diagonal entry counts once (rows recorded before this convention for 8515, 8559, 8567, 8790, 8792, 8845, 8906 and 8991 are for other problems). |
+| QPLIB | `qplib` | QP | Uses QPLIB parser without CVXPY; supports category filters such as `subset: ccb` (categories come from `list_convex_qps.txt` in the data folder, else from the one bundled in the checkout, so they also work with another `data_root`). A download is parsed before it is cached, and only a transport failure (not an HTTP error such as a 404) is retried over plain HTTP. The objective is read as on qplib.zib.de: 1/2 x'Q0 x with Q0 the listed lower triangle, so each listed off-diagonal entry counts once (rows recorded before this convention for 8515, 8559, 8567, 8790, 8792, 8845, 8906 and 8991 are for other problems, and a resume solves QPLIB again). An instance with integer variables, quadratic constraints or a nonconvex objective, by the type code in its file, is refused. |
 | Mittelmann | `mittelmann` | LP as QP | External ASU lptestset downloads; default prepare downloads `qap15`. |
 | Mittelmann SDP | `mittelmann_sdp` | Cone/SDP | Mittelmann's SDP test set in SDPA-S sparse format; downloads from `plato.asu.edu`. The default subset is truss topology design (`trto3`, `buck3`), `rose13`, `cnhil8`, `biggs` and one maxcut relaxation (`G40mc`, a PSD block of order 2000); some take a minute or more. Each file's problem `min c'x` s.t. `sum_k x_k F_k - F_0` PSD is posed, as for SDPLIB. A plain `.dat-s` is preferred to a `.dat-s.gz` of the same name. |
 | SDPLIB | `sdplib` | Cone/SDP | Reads converted `.jld2` files (or original `.dat-s` files placed beside the archive); requires `h5py`. Problems are posed with the block structure the original SDPLIB files declare (several semidefinite blocks, and diagonal blocks as nonnegative rows); the converted files store each constraint as one matrix and record the structure apart, as `blockvec`. `dataset_options.subset: feasible` (default), `infeasible` (the four instances `infd1`, `infd2`, `infp1`, `infp2`) or `all`. `dataset_options.blocks: merged` poses each problem read from the archive as one semidefinite block of the full order instead, as results from before the loader gave the block-diagonal problems their declared blocks were produced (an original `.dat-s` file has no merged form). |
@@ -161,8 +161,12 @@ and it becomes the problem's `P` (none of the bundled files has one). A column
 whose only bound is an `UP` bound below zero is taken as free below, as CPLEX,
 Gurobi and lp_solve read it, with a warning; HiGHS alone keeps the default
 lower bound 0, which makes the problem infeasible. A lower bound the file
-states is kept. Compressed files are decompressed in pieces to a temporary
-file for HiGHS, never whole in memory.
+states is kept. Of several sets in an RHS, RANGES or BOUNDS section the first is
+used, as the MPS convention has it, with a warning; HiGHS alone merges them. Of
+the bundled files only the infeasible NETLIB `greenbea` has a second set: rows
+recorded before are for a merged problem, also infeasible, so a resume solves
+the infeasible subset again. Compressed files are decompressed in pieces to a
+temporary file for HiGHS, never whole in memory.
 
 Check local dataset availability:
 
@@ -1214,7 +1218,12 @@ problems are listed: `subset` of `qplib`, `cblib`, `mpc_qpbenchmark`,
 filters. Widening a subset therefore solves only the problems it adds. NETLIB's
 `subset` stays in the signature (its two folders share problem names for
 different problems), as do the options that change the problem posed, such as
-`libsvm_qp`'s `kind` or `sdplib`'s `blocks`. Rows written by earlier releases,
+`libsvm_qp`'s `kind` or `sdplib`'s `blocks`. A correction to a loader that
+changed the problems it poses is in the signature of `dimacs`, `sdplib`, `qplib`
+and `netlib`'s infeasible subset, whose earlier rows are therefore solved again.
+It is not for `cblib`'s exponential cones (corrected 2026-11-09) and
+`mittelmann_sdp` (2026-09-16): use a new run directory for those; one that old
+is refused anyway unless `run.warmup` is `false`. Rows written by earlier releases,
 which also hashed the location options or the selection options, still count
 when everything else matches, also after those options change: the first resume
 in such a directory works out, from the manifest the earlier release left,
@@ -2445,6 +2454,10 @@ subject to  l <= A x <= u
 A loader that writes bounds on variables as rows of `A` declares them in
 `variable_bounds`, two index arrays: row `rows[k]` of `A` is a single 1 in
 column `columns[k]` (`ProblemData` refuses a declaration that is not so).
+
+When a loader changes so that it poses another problem under the same name, give
+its class a `signature_options` that says so (see `DIMACSDataset`), or a resume
+keeps the rows of the old problem.
 
 Cone convention:
 
