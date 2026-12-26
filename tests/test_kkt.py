@@ -141,6 +141,31 @@ def _both_forms(q, A, b, x, y):
     )
 
 
+def test_a_separate_quadratic_dual_point_gives_a_valid_bound():
+    # min 0.5 |R x|^2 - x1 s.t. x1 + x2 <= 1, x >= 0, with P = R'R singular.
+    R = np.array([[1.0, 2.0]])
+    P, q = R.T @ R, np.array([-1.0, 0.0])
+    A = np.array([[1.0, 1.0], [1.0, 0.0], [0.0, 1.0]])
+    l, u = np.array([-np.inf, 0.0, 0.0]), np.array([1.0, np.inf, np.inf])
+    x_opt = np.array([1.0, 0.0])
+    # At v = R x the record is that of x itself.
+    y = np.array([0.0, 0.0, -2.0])
+    plain = kkt.qp_residuals(P, q, A, l, u, x_opt, y)
+    record = kkt.qp_residuals(P, q, A, l, u, x_opt, y, quad_dual=(R, R @ x_opt))
+    assert record.pop("quad_dual") is True and record == pytest.approx(plain)
+    assert plain["dual_res"] == 0.0 and plain["duality_gap"] == pytest.approx(0.0)
+    # Any v whose stationarity condition holds bounds the optimum (-0.5) from
+    # below: here R'v + q + A'y = 0 with y1 = 1 - v and y3 = -(1 + v).
+    for v in (-1.0, 0.0, 0.5, 1.0):
+        y = np.array([1.0 - v, 0.0, -(1.0 + v)])
+        record = kkt.qp_residuals(P, q, A, l, u, x_opt, y, quad_dual=(R, [v]))
+        assert record["dual_res"] == 0.0 and record["dual_bound_res"] == 0.0
+        assert record["dual_obj"] == pytest.approx(-0.5 * v**2 - (1.0 - v))
+        assert record["dual_obj"] <= -0.5 + 1e-12
+    # A v that does not fit y is a dual residual, not a bound.
+    assert kkt.qp_residuals(P, q, A, l, u, x_opt, y, quad_dual=(R, [3.0]))["dual_res"] == pytest.approx(4.0)
+
+
 def test_relative_duality_gap_is_a_magnitude_in_both_forms():
     # min -x s.t. x <= 4 at the feasible x = 1 with the optimal multiplier 1:
     # primal objective -1, dual objective -4, gap 3 over 1 + 1 + 4.

@@ -106,11 +106,22 @@ def qp_residuals(
     u,
     x,
     y,
+    *,
+    quad_dual=None,
 ) -> dict[str, Any]:
     """KKT residuals for ``min ½ x'Px + q'x  s.t.  l ≤ Ax ≤ u``.
 
     ``y`` follows the sign convention ``y = λ_u − λ_l`` with
     ``λ_u, λ_l ≥ 0`` (i.e. positive on upper bound, negative on lower).
+
+    The QP's dual has a point of its own for the quadratic term: it maximizes
+    ``−½ w'Pw − (u'y⁺ − l'y⁻)`` subject to ``Pw + q + A'y = 0``, and every
+    ``w`` and ``y`` that satisfy this bound the optimum from below. Solvers of
+    the QP itself return no ``w``, so ``x`` is used. One that solves it as a
+    cone problem with ``P = R'R`` returns a multiplier of ``Rx`` instead;
+    given as ``quad_dual = (R, v)``, ``R'v`` stands for ``Pw`` and ``v'v`` for
+    ``w'Pw`` (``½ |Rx|² ≥ v'Rx − ½ v'v`` for every ``x``, so the bound is as
+    valid), and the record says so under ``quad_dual``.
     """
     x = _as_dense(x)
     y = _as_dense(y)
@@ -123,12 +134,18 @@ def qp_residuals(
     Ax = A @ x
     Px = P @ x
     Aty = A.T @ y
+    if quad_dual is None:
+        Pw, wPw = Px, x @ Px
+    else:
+        factor, v = quad_dual
+        v = _as_dense(v)
+        Pw, wPw = factor.T @ v, v @ v
 
     primal_violation = np.maximum(l - Ax, 0.0) + np.maximum(Ax - u, 0.0)
     r_pri = float(np.linalg.norm(primal_violation, ord=np.inf))
     r_pri_l2 = float(np.linalg.norm(primal_violation))
 
-    stationarity = Px + q + Aty
+    stationarity = Pw + q + Aty
     r_dual = float(np.linalg.norm(stationarity, ord=np.inf))
     r_dual_l2 = float(np.linalg.norm(stationarity))
 
@@ -146,7 +163,7 @@ def qp_residuals(
 
     primal_obj = float(0.5 * x @ Px + q @ x)
     dual_obj = float(
-        -0.5 * x @ Px
+        -0.5 * wPw
         + np.where(finite_l, l, 0.0) @ y_neg
         - np.where(finite_u, u, 0.0) @ y_pos
     )
@@ -161,10 +178,11 @@ def qp_residuals(
         _inf_norm(np.where(finite_l, l, 0.0)),
         _inf_norm(np.where(finite_u, u, 0.0)),
     )
-    norm_dual = 1.0 + max(_inf_norm(Px), _inf_norm(Aty), _inf_norm(q))
+    norm_dual = 1.0 + max(_inf_norm(Pw), _inf_norm(Aty), _inf_norm(q))
 
     return {
         "form": "qp",
+        **({} if quad_dual is None else {"quad_dual": True}),
         "primal_res": r_pri,
         "primal_res_l2": r_pri_l2,
         "primal_res_rel": r_pri / norm_pri,
