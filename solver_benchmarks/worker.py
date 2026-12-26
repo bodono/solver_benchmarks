@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import math
 import os
 import signal
 import sys
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from solver_benchmarks.core import memory_limit, solve_start, status, warmup
@@ -84,6 +87,31 @@ def _limit_memory(limit_mb: int, artifacts_dir: Path) -> None:
     warmup.write_state(artifacts_dir / memory_limit.STATE_FILE, memory_limit.apply(limit_mb))
 
 
+# How long before the runner's deadline the worker writes its stack.
+_STACK_LEAD_SECONDS = 0.5
+
+
+@contextmanager
+def _stack_before_the_kill(kill_after: float | None) -> Iterator[None]:
+    """Write the Python stack to stderr shortly before the runner kills this
+    worker, ``kill_after`` seconds from now, unless the solve ends first.
+
+    The stack tells the runner whether the harness was computing residuals
+    (``runner._RESIDUALS_FRAME``), and a reader of stderr.log where the solve
+    was. ``faulthandler`` writes it from a thread of its own, so also during a
+    long call of a solver or of LAPACK. A handler of the runner's SIGTERM
+    would not do: run in the interrupted thread, it dies of SIGILL inside
+    Accelerate's ``eigh`` on an Apple M4."""
+    if kill_after is None or kill_after <= _STACK_LEAD_SECONDS:
+        yield
+        return
+    faulthandler.dump_traceback_later(kill_after - _STACK_LEAD_SECONDS, file=sys.stderr)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
 def run_payload(payload: dict) -> ProblemResult:
     artifacts_dir = Path(payload["artifacts_dir"])
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -106,7 +134,8 @@ def run_payload(payload: dict) -> ProblemResult:
         # The runner's deadline counts from here (core/solve_start.py).
         solve_start.mark(artifacts_dir / solve_start.STATE_FILE)
         try:
-            solver_result = solver.solve(problem, artifacts_dir)
+            with _stack_before_the_kill(payload.get("kill_after_seconds")):
+                solver_result = solver.solve(problem, artifacts_dir)
         finally:
             # Modules first imported during the adapter's whole ``solve`` call
             # (its timed region and its own post-processing): what the

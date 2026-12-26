@@ -433,6 +433,23 @@ def test_success_after_the_time_limit_is_recorded_as_time_limit(
         assert "status_before_timeout" not in row["info"]
 
 
+def test_a_late_result_of_a_worker_killed_while_exiting_is_still_late(
+    monkeypatch, tmp_path: Path, repo_root: Path
+):
+    from types import SimpleNamespace
+
+    def worker(timeout):
+        return (
+            SimpleNamespace(returncode=-15, timed_out=True),
+            {"status": "optimal", "run_time_seconds": 5.9},
+        )
+
+    row, _, _ = _timeout_run(monkeypatch, tmp_path, repo_root, timeout=1.0, worker=worker)
+    assert (row["status"], row["run_time_seconds"]) == ("time_limit", 5.9)
+    assert row["info"]["status_before_timeout"] == "optimal"
+    assert row["info"]["exceeded_time_limit"] is True
+
+
 @pytest.mark.parametrize(
     "reported_status, run_time, expected, exceeded",
     [

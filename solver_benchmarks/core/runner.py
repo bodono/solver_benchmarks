@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 import site
@@ -1312,7 +1313,7 @@ def _run_one(
         dataset_config.id, problem.name, solver_config.id
     )
     resume_signature = solve_signature(config, dataset_config, solver_config)
-    payload = {
+    payload: dict[str, Any] = {
         "run_id": store.run_id,
         "dataset": dataset_config.id,
         "dataset_name": dataset_config.name,
@@ -1349,6 +1350,7 @@ def _run_one(
         else None
     )
     subprocess_timeout = _subprocess_timeout(time_limit)
+    payload["kill_after_seconds"] = subprocess_timeout
     # -P: the working directory (the data root) is not put on sys.path; the
     # worker imports this harness through harness_pythonpath().
     cmd = [
@@ -1364,12 +1366,16 @@ def _run_one(
     # The worker writes here whether it applied run.worker_memory_limit_mb
     # (core/memory_limit.py); every row of the solve records it.
     memory_limit_state = artifacts_dir / memory_limit.STATE_FILE
+    worker_result_path = artifacts_dir / "worker_result.json"
 
     def launch():
         atomic_write_text(payload_path, json.dumps(payload, indent=2, default=str))
         warmup_state.unlink(missing_ok=True)
         solve_state.unlink(missing_ok=True)
         memory_limit_state.unlink(missing_ok=True)
+        # An earlier attempt whose result never became a row leaves its file;
+        # from here on the file is there only if this worker wrote it.
+        worker_result_path.unlink(missing_ok=True)
         _emit_progress(stream_output, f"starting {problem.name} with {solver_config.id}")
         launched_at = time.time()
         return _run_subprocess(
@@ -1383,7 +1389,6 @@ def _run_one(
             extra_time=lambda: solve_start.seconds_before(solve_state, launched_at, subprocess_timeout),
         )
 
-    worker_result_path = artifacts_dir / "worker_result.json"
     completed = launch()
     warmup_failure = (
         _warmup_failure(completed, warmup_state, worker_result_path) if config.warmup else None
@@ -1432,9 +1437,38 @@ def _run_one(
             metadata["warmup"] = warmup.off_record()
         return with_memory_limit(metadata)
 
+    if worker_result_path.exists():
+        # The worker's last act, in one step: the solve finished and its
+        # result is whole, however the process ended after it (a library that
+        # crashes or hangs at interpreter exit). Whether it was in time is
+        # _apply_time_limit's to say.
+        result = _load_worker_result(
+            worker_result_path,
+            store=store,
+            dataset_config=dataset_config,
+            problem=problem,
+            solver_config=solver_config,
+            artifacts_dir=artifacts_dir,
+            environment_id=environment_id,
+            environment_metadata=environment_metadata,
+            resume_signature=resume_signature,
+        )
+        with_memory_limit(result.metadata)
+        _apply_time_limit(result, time_limit)
+        unclean_exit = _unclean_exit(completed)
+        if unclean_exit is not None:
+            result.info = {**(result.info or {}), "unclean_exit": unclean_exit}
+        _emit_progress(
+            stream_output,
+            f"finished {problem.name} with {solver_config.id}: {result.status}"
+            + _solver_error_reason(result)
+            + (f"; after its result: {unclean_exit}" if unclean_exit is not None else ""),
+        )
+        return result
     if completed.timed_out:
         _emit_progress(stream_output, f"timeout {problem.name} with {solver_config.id}")
         extra = getattr(completed, "extra_seconds", 0.0)
+        in_residuals = _RESIDUALS_FRAME.search(getattr(completed, "stderr", None) or "") is not None
         return ProblemResult(
             run_id=store.run_id,
             dataset=dataset_config.id,
@@ -1452,31 +1486,13 @@ def _run_one(
                 + (f" plus the {extra:g} s before its solve started" if extra else "")
                 if subprocess_timeout is not None and time_limit is not None
                 else "Worker killed after the subprocess timeout"
-            ),
+            )
+            + ("; the harness was computing residuals" if in_residuals else ""),
             artifact_dir=str(artifacts_dir),
             metadata=metadata_with_warmup(),
+            info={"killed_in_residuals": True} if in_residuals else {},
         )
 
-    if completed.returncode == 0 and worker_result_path.exists():
-        result = _load_worker_result(
-            worker_result_path,
-            store=store,
-            dataset_config=dataset_config,
-            problem=problem,
-            solver_config=solver_config,
-            artifacts_dir=artifacts_dir,
-            environment_id=environment_id,
-            environment_metadata=environment_metadata,
-            resume_signature=resume_signature,
-        )
-        with_memory_limit(result.metadata)
-        _apply_time_limit(result, time_limit)
-        _emit_progress(
-            stream_output,
-            f"finished {problem.name} with {solver_config.id}: {result.status}"
-            + _solver_error_reason(result),
-        )
-        return result
     if not _WORKERS.aborting():
         # A worker the runner killed itself while stopping is not an error
         # of its own, and its result is not recorded.
@@ -1522,7 +1538,7 @@ def _warmup_failure(completed, warmup_state: Path, worker_result_path: Path) -> 
     The worker's state file (core/warmup.py) says whether the warm-up was
     still running and in which part.
     """
-    if not completed.timed_out and completed.returncode == 0 and worker_result_path.exists():
+    if worker_result_path.exists():
         return None
     state = warmup.read_state(warmup_state)
     if state is None or state.get("state") != warmup.RUNNING:
@@ -1540,6 +1556,21 @@ def _warmup_failure(completed, warmup_state: Path, worker_result_path: Path) -> 
 _CONCLUSIVE_STATUSES = frozenset(
     {status.OPTIMAL, status.OPTIMAL_INACCURATE, *status.ANY_INFEASIBLE}
 )
+
+
+# A frame of the residual computation in the stack a worker writes to stderr
+# just before its deadline (worker._stack_before_the_kill). A Python traceback
+# has a comma after the line number, and does not match.
+_RESIDUALS_FRAME = re.compile(r'File ".*solver_benchmarks[/\\]analysis[/\\]kkt\.py", line \d+ in ')
+
+
+def _unclean_exit(completed) -> str | None:
+    """How the process of a worker that had written its result ended, if not normally."""
+    if completed.timed_out:
+        return "Worker still exiting at its deadline, and killed"
+    if completed.returncode:
+        return _worker_exit_message(completed.returncode, None)
+    return None
 
 
 def _worker_exit_message(returncode: int | None, stderr: str | None) -> str:

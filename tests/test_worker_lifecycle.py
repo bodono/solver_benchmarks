@@ -561,28 +561,34 @@ _ENVPROBE = textwrap.dedent(
 )
 
 
-@pytest.fixture
-def envprobe(tmp_path: Path, monkeypatch):
-    """Register ``envprobe`` here and in every worker this test starts."""
+def _register_solver(tmp_path: Path, monkeypatch, name: str, source: str) -> Path:
+    """Run ``source``, which registers the solver ``name``, here and in every
+    worker this test starts; return the directory that makes workers do so."""
     import importlib.util
 
     site = tmp_path / "probe_site"
     site.mkdir()
-    (site / "bench_envprobe.py").write_text(_ENVPROBE)
+    (site / f"bench_{name}.py").write_text(source)
     (site / "sitecustomize.py").write_text(
-        "import os\nif os.environ.get('BENCH_TEST_ENVPROBE'):\n    import bench_envprobe\n"
+        f"import os\nif os.environ.get('BENCH_TEST_SOLVER') == {name!r}:\n    import bench_{name}\n"
     )
     from solver_benchmarks.solvers import registry
 
-    # Loading the module registers envprobe; undone at teardown.
-    monkeypatch.setitem(registry.SOLVERS, "envprobe", None)
-    spec = importlib.util.spec_from_file_location("bench_envprobe_parent", site / "bench_envprobe.py")
+    # Loading the module registers the solver; undone at teardown.
+    monkeypatch.setitem(registry.SOLVERS, name, None)
+    spec = importlib.util.spec_from_file_location(f"bench_{name}_parent", site / f"bench_{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setitem(registry.SOLVERS, "envprobe", module.EnvProbe)
     path = os.environ.get("PYTHONPATH")
     monkeypatch.setenv("PYTHONPATH", str(site) + (os.pathsep + path if path else ""))
-    monkeypatch.setenv("BENCH_TEST_ENVPROBE", "1")
+    monkeypatch.setenv("BENCH_TEST_SOLVER", name)
+    return site
+
+
+@pytest.fixture
+def envprobe(tmp_path: Path, monkeypatch):
+    """Register ``envprobe`` here and in every worker this test starts."""
+    site = _register_solver(tmp_path, monkeypatch, "envprobe", _ENVPROBE)
     for name in _THREAD_VARS:
         monkeypatch.delenv(name, raising=False)
     return site
@@ -943,3 +949,79 @@ def test_a_separator_only_pythonpath_is_not_handed_to_a_matrix_child(
     seen = tmp_path / "seen"
     env_runner._run_child([sys.executable, "-c", _SHOW_PYTHONPATH, str(seen)], cwd=tmp_path)
     assert seen.read_text() == "None"
+
+
+# --- how the worker's process ends, next to the result it wrote ----------------------
+
+# A solver whose solve finishes, after which the process dies at interpreter
+# exit ("crash"), hangs there ("hang"), or never gets through the residuals of
+# the returned point ("residuals").
+_BAD_ENDINGS = textwrap.dedent(
+    """
+    import atexit, os, signal, time
+    from solver_benchmarks.analysis import kkt
+    from solver_benchmarks.core.result import SolverResult
+    from solver_benchmarks.solvers import registry
+    from solver_benchmarks.solvers.base import SolverAdapter
+
+    class Unread:
+        def __getattr__(self, name):
+            time.sleep(600)
+
+    class BadEnding(SolverAdapter):
+        solver_name = "badending"
+        supported_problem_kinds = {"qp", "cone"}
+
+        def solve(self, problem, artifacts_dir):
+            ending = self.settings["ending"]
+            if ending == "crash":
+                atexit.register(lambda: os.kill(os.getpid(), signal.SIGSEGV))
+            elif ending == "hang":
+                atexit.register(lambda: time.sleep(600))
+            else:
+                kkt.qp_residuals(Unread(), *[Unread()] * 6)
+            return SolverResult(status="optimal", objective_value=1.5, iterations=1, run_time_seconds=0.01)
+
+    registry.SOLVERS["badending"] = BadEnding
+    """
+)
+
+
+def _run_bad_ending(tmp_path: Path, monkeypatch, ending: str) -> dict:
+    from solver_benchmarks.core import runner
+    from solver_benchmarks.core.config import parse_run_config
+
+    _register_solver(tmp_path, monkeypatch, "badending", _BAD_ENDINGS)
+    # Only so that the test does not take the 5 s.
+    monkeypatch.setattr(runner, "SUBPROCESS_TIMEOUT_MIN_GRACE_SECONDS", 1.0)
+    config = parse_run_config({
+        "run": {
+            "dataset": "synthetic_qp", "include": ["one_variable_eq"], "warmup": False,
+            "timeout_seconds": 60 if ending == "crash" else 2,
+        },
+        "solvers": [{"id": "s", "solver": "badending", "settings": {"ending": ending}}],
+    })
+    (row,) = _rows(runner.run_benchmark(config, run_dir=tmp_path / "run"))
+    return row
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="signals")
+@pytest.mark.parametrize(
+    "ending, unclean_exit",
+    [("crash", "Worker killed by SIGSEGV"), ("hang", "Worker still exiting at its deadline, and killed")],
+)
+def test_a_result_written_before_an_unclean_exit_is_kept(tmp_path: Path, monkeypatch, ending, unclean_exit):
+    row = _run_bad_ending(tmp_path, monkeypatch, ending)
+    assert (row["status"], row["objective_value"], row["run_time_seconds"]) == ("optimal", 1.5, 0.01)
+    assert row["info"]["unclean_exit"] == unclean_exit
+    assert row["error"] is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no faulthandler.register")
+def test_a_solve_killed_in_the_harness_residuals_says_so(tmp_path: Path, monkeypatch):
+    """The residuals of the returned point count against the grace. A kill
+    during them loses a finished solve, which the row must not hide."""
+    row = _run_bad_ending(tmp_path, monkeypatch, "residuals")
+    assert (row["status"], row["run_time_seconds"]) == ("time_limit", 2.0)
+    assert row["info"] == {"killed_in_residuals": True}
+    assert row["error"].endswith("; the harness was computing residuals")

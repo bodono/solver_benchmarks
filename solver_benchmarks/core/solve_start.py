@@ -23,7 +23,8 @@ What the adapter does outside its own timer but inside ``solve``
 (converting the problem to the solver's form; the residuals of the point it
 returns) stays on the clock and counts against the limit and the grace. An
 adapter whose untimed work there takes longer than the grace can still be
-killed before its solver's own limit.
+killed before its solver's own limit; the row of a worker killed while it
+computed residuals says so (``info["killed_in_residuals"]``).
 """
 
 from __future__ import annotations

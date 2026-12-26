@@ -776,6 +776,27 @@ def test_a_new_worker_does_not_see_the_last_ones_solve_start(fake, tmp_path, rep
     assert seen == [False, False]
 
 
+@pytest.mark.parametrize("steps", [
+    [{"returncode": 0}],
+    [{"state": RUNNING_TINY, "returncode": 0}, {"returncode": 0}],
+])
+def test_a_result_an_earlier_attempt_left_is_not_this_solves(fake, tmp_path, repo_root, monkeypatch, steps):
+    """A result that never became a row (the runner was killed first, or the
+    solver id was stopped) stays in the directory the next attempt uses. A
+    worker that then ends with status 0 and no result has none."""
+    worker = _ScriptedWorker([{"result": True}])
+    left = _run_one(tmp_path, repo_root, worker, monkeypatch)
+    assert left.status == status.OPTIMAL
+
+    worker = _ScriptedWorker(steps)
+    result = _run_one(tmp_path, repo_root, worker, monkeypatch)
+
+    assert result.artifact_dir == left.artifact_dir
+    assert worker.steps == []
+    assert result.status == status.WORKER_ERROR
+    assert result.error.startswith("Worker exited with code 0 without writing worker_result.json")
+
+
 def test_a_run_without_the_warm_up_tells_the_worker(fake, tmp_path, repo_root, monkeypatch):
     worker = _ScriptedWorker([{"state": RUNNING_TINY, "returncode": -11}])
 
