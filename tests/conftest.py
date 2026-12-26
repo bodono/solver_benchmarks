@@ -10,7 +10,9 @@ from collections.abc import Collection
 from pathlib import Path
 
 import matplotlib
+import numpy as np
 import pytest
+import scipy.sparse as sp
 
 matplotlib.use("Agg")
 
@@ -173,6 +175,27 @@ def with_passing_kkt(row: dict) -> dict:
     metadata = dict(row["metadata"]) if isinstance(row.get("metadata"), dict) else {}
     metadata.setdefault("requested_tolerance", dict(PASSING_REQUESTED_TOLERANCE))
     return {**row, "kkt": dict(PASSING_KKT), "metadata": metadata}
+
+
+# --- a QP with known multipliers ----------------------------------------------
+
+
+def qp_with_multipliers_of_both_signs() -> tuple[dict, np.ndarray, np.ndarray]:
+    """A QP with its solution ``x`` and multipliers ``y``, in the harness's
+    sign: row 0 is at its upper bound (2), row 1 at its lower (-1), row 2 at
+    neither, and row 3 is an equality (0.5)."""
+    p = np.array([[2.0, 1.0], [1.0, 4.0]])
+    a = np.array([[1.0, 0.0], [1.0, 1.0], [1.0, -1.0], [0.0, 3.0]])
+    x = np.array([1.0, 2.0])
+    y = np.array([2.0, -1.0, 0.0, 0.5])
+    qp = {
+        "P": sp.csc_matrix(p),
+        "q": -(p @ x + a.T @ y),
+        "A": sp.csc_matrix(a),
+        "l": np.array([-5.0, 3.0, -4.0, 6.0]),
+        "u": np.array([1.0, 9.0, 4.0, 6.0]),
+    }
+    return qp, x, y
 
 
 # --- a stand-in for the worker subprocess -------------------------------------

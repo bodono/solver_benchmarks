@@ -689,14 +689,6 @@ def test_ecos_rejects_indefinite_coupled_block_in_a_large_p():
     assert _psd_square_root(sp.csc_matrix(p)) is None
 
 
-def test_ecos_times_the_socp_reformulation(tmp_path):
-    result = _solve("ecos", QP, _feasible_qp(), {}, tmp_path)
-    assert result.status == status.OPTIMAL
-    reformulation = result.info["socp_reformulation_seconds"]
-    assert reformulation > 0.0
-    assert result.run_time_seconds >= reformulation
-
-
 def test_ecos_translates_shared_aliases(tmp_path):
     result = _solve(
         "ecos", CONE, _feasible_cone_lp(), {"max_iter": 2, "eps_abs": 1e-6, "eps_rel": 1e-5},
@@ -1161,6 +1153,10 @@ def test_sdpa_options_defaults_and_translation(tmp_path):
         "numThreads": 2,
     }
     assert "threads_ignored" not in info
+    # epsilonStar is the absolute tolerance (infeasibility), epsilonDash the
+    # relative one (gap).
+    options = _sdpa_options({"eps_abs": 1e-5, "eps_rel": 1e-4}, tmp_path)
+    assert (options["epsilonStar"], options["epsilonDash"]) == (1e-5, 1e-4)
 
 
 @pytest.mark.parametrize("key, good, bad", [

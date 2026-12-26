@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from conftest import qp_with_multipliers_of_both_signs
 
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import CONE, QP, ProblemData
@@ -262,6 +263,7 @@ class _CplexModel:
         )
         self.variables = types.SimpleNamespace(add=self._add_variables)
         self.coefficients = []
+        self.quadratic_entries = []
         self.cones = []
         self.linear_constraints = types.SimpleNamespace(
             add=self._add_rows, set_coefficients=self._set_coefficients
@@ -299,6 +301,7 @@ class _CplexModel:
 
     def _set_quadratic(self, entries):
         self.quadratic = True
+        self.quadratic_entries.extend(entries)
 
     def _set_coefficients(self, entries):
         entries = list(entries)
@@ -310,12 +313,14 @@ class _CplexModel:
             self.slack_bounds = lb
             return
         self.n = len(obj)
+        self.linear = list(obj)
         self.var_bounds = (list(lb), list(ub))
 
     def _add_rows(self, senses, rhs, lin_expr=None, names=None, **options):
         if names is None:
             names = [None] * len(rhs)
         self.rows = list(zip(senses, rhs, names))
+        self.row_expressions = lin_expr
         self.range_values = options.get("range_values")
 
     def set_results_stream(self, stream):
@@ -392,6 +397,87 @@ def _solve(adapter_name, qp, tmp_path: Path, settings=None):
 
 
 _OPTIMAL_POINT = {"X": [-1.0, -1.0], "Pi": [0.0, 0.0]}
+
+
+# ---------------------------------------------------------------------------
+# the model sent and the multipliers read back
+
+
+def _dense_rows(expressions, n):
+    a = np.zeros((len(expressions), n))
+    for row, (indices, values) in enumerate(expressions):
+        a[row, indices] = values
+    return a
+
+
+def _assert_solved_with_these_multipliers(result):
+    assert result.status == status.OPTIMAL
+    for residual in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"):
+        assert abs(result.kkt[residual]) < 1e-12, residual
+    # The metric of every table covers the call that solves (0.05 s here).
+    assert result.run_time_seconds >= 0.05
+
+
+def test_gurobi_gets_the_problem_and_its_multipliers_are_negated(monkeypatch, tmp_path):
+    qp, x, y = qp_with_multipliers_of_both_signs()
+    models, _ = _install_fake_gurobipy(
+        monkeypatch,
+        # Pi is the change of the objective per unit of right-hand side: at
+        # most zero on an upper bound of a minimization.
+        [{"Status": _GRB.OPTIMAL, "values": {"X": x, "Pi": -y}, "sleep": 0.05}],
+    )
+    result = _solve("gurobi", qp, tmp_path)
+
+    (model,) = models
+    hessian, linear = np.zeros((2, 2)), np.zeros(2)
+    for term in model.objective.terms:
+        if isinstance(term, _LinExpr):
+            np.add.at(linear, term.indices, term.coeffs)
+        else:  # coef * x_i * x_j
+            i, j = (variable.index for variable in term.variables)
+            hessian[i, j] += term.coef
+            hessian[j, i] += term.coef
+    assert hessian.tolist() == qp["P"].toarray().tolist()
+    assert linear.tolist() == qp["q"].tolist()
+    assert all((lb, ub) == (-_GRB.INFINITY, _GRB.INFINITY) for _, lb, ub in model.vars)
+    assert _dense_rows([c[1:3] for c in model.constrs], 2).tolist() == qp["A"].toarray().tolist()
+    assert [(c[0], c[3]) for c in model.constrs] == [
+        ("range", (-5.0, 1.0)), ("range", (3.0, 9.0)), ("range", (-4.0, 4.0)), ("==", 6.0),
+    ]
+    _assert_solved_with_these_multipliers(result)
+
+
+@pytest.mark.parametrize("ranged", [False, True])
+def test_cplex_gets_the_problem_and_its_multipliers_are_negated(monkeypatch, tmp_path, ranged):
+    qp, x, y = qp_with_multipliers_of_both_signs()
+    if ranged:
+        rows = [("R", -5.0, 0), ("R", 3.0, 1), ("R", -4.0, 2), ("E", 6.0, 3)]
+        duals = -y
+    else:
+        rows = [("G", -5.0, 0), ("L", 1.0, 0), ("G", 3.0, 1), ("L", 9.0, 1), ("G", -4.0, 2),
+                ("L", 4.0, 2), ("E", 6.0, 3)]
+        # Each side has its own row, the inactive one with multiplier zero.
+        duals = [0.0, -y[0], -y[1], 0.0, 0.0, 0.0, -y[3]]
+    models, _ = _install_fake_cplex(
+        monkeypatch,
+        [{"status": _CplexStatus.optimal, "x": x, "objective": 0.0, "duals": duals, "sleep": 0.05}],
+    )
+    result = _solve("cplex", qp, tmp_path, {"use_ranged_rows": ranged})
+
+    (model,) = models
+    hessian = np.zeros((2, 2))
+    for i, j, value in model.quadratic_entries:  # Q of 0.5 x'Qx; sets both triangles
+        hessian[i, j] = hessian[j, i] = value
+    assert hessian.tolist() == qp["P"].toarray().tolist()
+    assert model.linear == qp["q"].tolist()
+    assert model.var_bounds == ([-1e20] * 2, [1e20] * 2)
+    assert [(sense, rhs) for sense, rhs, _ in model.rows] == [row[:2] for row in rows]
+    assert _dense_rows(model.row_expressions, 2).tolist() == (
+        qp["A"].toarray()[[row[2] for row in rows]].tolist()
+    )
+    if ranged:
+        assert model.range_values == [6.0, 6.0, 8.0, 0.0]
+    _assert_solved_with_these_multipliers(result)
 
 
 # ---------------------------------------------------------------------------

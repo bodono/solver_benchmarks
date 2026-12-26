@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import enum
 import sys
+import time
 import types
 from pathlib import Path
 
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from conftest import qp_with_multipliers_of_both_signs
 
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import CONE, QP, ProblemData
@@ -108,6 +110,15 @@ def _fake_mosek(
 
         def getsolsta(self, soltype):
             return solsta
+
+        def putclist(self, columns, values):
+            record["c"] = (columns, values)
+
+        def putaijlist(self, rows, cols, values):
+            record["A"] = (rows, cols, values)
+
+        def putqobj(self, rows, cols, values):
+            record["Q"] = (rows, cols, values)
 
         def getxx(self, soltype):
             return list(x)
@@ -229,6 +240,33 @@ def test_mosek_optimal_reports_objective(monkeypatch, tmp_path):
     assert result.status == status.OPTIMAL
     assert result.objective_value == -1.0
     assert result.kkt is not None
+
+
+def test_mosek_gets_the_problem_and_its_multipliers_are_negated(monkeypatch, tmp_path):
+    qp, x, y = qp_with_multipliers_of_both_signs()
+    record: dict = {}
+
+    def optimize():
+        time.sleep(0.05)
+        return _Rescode.ok
+
+    # MOSEK's y is s_l^c - s_u^c: at most zero on an upper bound.
+    result = _solve_with(monkeypatch, _fake_mosek(optimize=optimize, x=x, y=-y, record=record), tmp_path, {}, qp)
+
+    columns, values = record["c"]
+    assert np.asarray(values)[np.argsort(columns)].tolist() == qp["q"].tolist()
+    rows, columns, values = record["A"]
+    assert sp.coo_matrix((values, (rows, columns)), shape=(4, 2)).toarray().tolist() == qp["A"].toarray().tolist()
+    # Q of 0.5 x'Qx by its lower triangle; MOSEK refuses an upper entry.
+    rows, columns, values = record["Q"]
+    assert sp.coo_matrix((values, (rows, columns)), shape=(2, 2)).toarray().tolist() == np.tril(
+        qp["P"].toarray()
+    ).tolist()
+    assert record["bounds"] == [("ra", -5.0, 1.0), ("ra", 3.0, 9.0), ("ra", -4.0, 4.0), ("fx", 6.0, 6.0)]
+    assert result.status == status.OPTIMAL
+    for residual in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"):
+        assert abs(result.kkt[residual]) < 1e-12, residual
+    assert result.run_time_seconds >= 0.05
 
 
 @pytest.mark.parametrize(

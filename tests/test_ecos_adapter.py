@@ -375,9 +375,13 @@ def test_ecos_psd_square_root_keeps_curvature_of_a_wide_spectrum():
 
     p, _ = _wide_spectrum_p([1e14, 50.0, 1.0, 0.0])
     r = _psd_square_root(sp.csc_matrix(p))
-    assert r.shape == (3, 4)  # rank 3: only the zero eigenvalue goes
+    # Rounding leaves the zero eigenvalue slightly below or above zero, by
+    # the BLAS: it is dropped, or P has a Cholesky factor.
+    assert r.shape in ((3, 4), (4, 4))
+    # Ten times the rounding unit: seeds other than this one reach 3, and the
+    # old cut-off 500.
     n = p.shape[0]
-    assert np.abs((r.T @ r).toarray() - p).max() <= n * np.finfo(float).eps * np.abs(p).max()
+    assert np.abs((r.T @ r).toarray() - p).max() <= 10 * n * np.finfo(float).eps * np.abs(p).max()
 
 
 def test_ecos_psd_square_root_keeps_small_diagonal_only_rows():
