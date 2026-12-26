@@ -1034,12 +1034,13 @@ def _run_tasks_in_parallel(
     """
     prefix = f"bench-pool-{next(_POOL_IDS)}"
     executor = ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix=prefix)
-    futures = [
-        executor.submit(run_task, dataset_config, problem, solver_config)
-        for dataset_config, problem, solver_config in tasks
-    ]
+    futures: list[Future] = []
     written: set[Future] = set()
     try:
+        # Inside the try: an interrupt while the solves are being queued
+        # stops the ones already queued too.
+        for task in tasks:
+            futures.append(executor.submit(run_task, *task))
         for future in as_completed(futures):
             result = future.result()
             if result is None or (discard_result is not None and discard_result(result)):
