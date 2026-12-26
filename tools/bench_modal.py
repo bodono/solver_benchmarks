@@ -99,6 +99,7 @@ them is set by environment variables on the launching machine:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -785,7 +786,12 @@ def _unavailable_solver(results: Path) -> str:
     failure, but a shard has only the solver it was started for."""
     if not results.exists():
         return ""
-    rows = [json.loads(line) for line in results.read_text().splitlines() if line.strip()]
+    rows = []
+    for line in results.read_text().splitlines():
+        # A container lost while it wrote a row leaves a torn line, which
+        # `bench run` skips and solves again.
+        with contextlib.suppress(json.JSONDecodeError):
+            rows.append(json.loads(line))
     skips = [row for row in rows if (row.get("metadata") or {}).get("skip_reason") == "solver_unavailable"]
     return f"{len(skips)} of {len(rows)} solves skipped: {str(skips[0].get('error'))[:200]}" if skips else ""
 
