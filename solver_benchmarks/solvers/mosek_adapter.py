@@ -337,7 +337,8 @@ def _mosek_bound(lower: float, upper: float, mosek):
     l_val = float(lower)
     u_val = float(upper)
     if abs(l_val - u_val) <= 1.0e-10:
-        return mosek.boundkey.fx, l_val, u_val
+        # MOSEK refuses a fixed bound given as two different values.
+        return mosek.boundkey.fx, u_val, u_val
     if l_val == -np.inf and u_val == np.inf:
         return mosek.boundkey.fr, l_val, u_val
     if l_val == -np.inf:

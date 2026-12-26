@@ -15,7 +15,7 @@ Settings are the one-shot function's keywords, with their meaning there
 ``default_H_eigenvalue_estimate`` go to ``init``, the last as its
 ``manual_minimal_H_eigenvalue``), and any other field of
 ``proxqp.Settings``; ``sparse_backend`` only with the sparse backend. A
-setting given as None is left at ProxQP's default. ``run_time_seconds``
+setting given as None counts as not given. ``run_time_seconds``
 covers building the QP object, ``init`` and ``solve``, the work the one-shot
 call did.
 """
@@ -215,8 +215,8 @@ def _duality_gap_settings(settings: dict, proxsuite) -> dict:
     ``eps_rel`` 0, ``eps_abs`` is therefore also the gap's relative tolerance.
     Returns what was used, for ``info``.
     """
-    check = bool(settings.setdefault("check_duality_gap", True))
-    if not check:
+    settings["check_duality_gap"] = _given(settings, "check_duality_gap", True)
+    if not settings["check_duality_gap"]:
         return {"check_duality_gap": False}
     settings_class = getattr(proxsuite.proxqp, "Settings", None)
     defaults = settings_class() if settings_class is not None else None
@@ -224,8 +224,8 @@ def _duality_gap_settings(settings: dict, proxsuite) -> dict:
     default_rel = getattr(defaults, "eps_rel", _PROXQP_DEFAULT_EPS_REL)
     eps_abs = float(_given(settings, "eps_abs", default_abs))
     eps_rel = float(_given(settings, "eps_rel", default_rel))
-    settings.setdefault("eps_duality_gap_abs", eps_abs)
-    settings.setdefault("eps_duality_gap_rel", eps_rel if eps_rel > 0 else eps_abs)
+    settings["eps_duality_gap_abs"] = _given(settings, "eps_duality_gap_abs", eps_abs)
+    settings["eps_duality_gap_rel"] = _given(settings, "eps_duality_gap_rel", eps_rel if eps_rel > 0 else eps_abs)
     return {
         "check_duality_gap": True,
         "eps_duality_gap_abs": float(settings["eps_duality_gap_abs"]),

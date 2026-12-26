@@ -1331,18 +1331,20 @@ def test_clarabel_accepts_a_single_zero_gap_or_infeasibility_tolerance(settings,
     assert result.status == status.OPTIMAL
 
 
-def test_clarabel_backend_missing_on_this_host_is_unavailable(tmp_path):
-    # "Bad settings: Problem with mkl solver (not available)": a valid backend
-    # whose library is missing is a broken environment, not a typo that
-    # would stop the solver.
+@pytest.mark.parametrize("backend", ["mkl", "panua"])
+def test_clarabel_backend_missing_on_this_host_is_unavailable(backend, tmp_path):
+    # A documented backend that is not on this host is a broken environment,
+    # not a typo that would stop the solver. Clarabel says "Problem with mkl
+    # solver (not available)" if the wheel supports it, and what it says of a
+    # typo ("Bad value for field") if the wheel was built without it.
     from solver_benchmarks.solvers.base import SolverUnavailable
 
     try:
-        result = _solve("clarabel", CONE, _feasible_cone_lp(), {"direct_solve_method": "mkl"}, tmp_path)
+        result = _solve("clarabel", CONE, _feasible_cone_lp(), {"direct_solve_method": backend}, tmp_path)
     except SolverUnavailable as exc:
-        assert "not available" in str(exc)
+        assert f"{backend!r} is not available" in str(exc)
     else:
-        pytest.skip(f"MKL loads on this host ({result.status})")
+        pytest.skip(f"{backend} loads on this host ({result.status})")
 
 
 def test_clarabel_enum_setting_typo_is_a_config_error(tmp_path):

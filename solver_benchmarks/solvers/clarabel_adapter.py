@@ -68,6 +68,8 @@ from .cone_layout import qp_kkt_from_cone
 # Clarabel's defaults (DefaultSettings, checked on clarabel 0.11.1): feasibility
 # and absolute and relative gap tolerances.
 CLARABEL_DEFAULT_TOLERANCES = {"tol_feas": 1e-8, "tol_gap_abs": 1e-8, "tol_gap_rel": 1e-8}
+# ``direct_solve_method`` values Clarabel documents but not every wheel has.
+_OPTIONAL_BACKENDS = ("mkl", "panua")
 
 
 class ClarabelSolverAdapter(SolverAdapter):
@@ -164,13 +166,16 @@ class ClarabelSolverAdapter(SolverAdapter):
             solver = clarabel.DefaultSolver(p, q, sp.csc_matrix(a), b, cones, settings)
         except Exception as exc:
             # Clarabel checks enum-valued settings (direct_solve_method, ...)
-            # when the solver is built and raises a bare Exception. A valid
-            # backend whose library is not on this host ("Problem with mkl
-            # solver (not available)") is a broken environment, not a typo.
+            # when the solver is built and raises a bare Exception. An
+            # optional backend that is not on this host is a broken
+            # environment, not a typo: "Problem with panua solver (not
+            # available)" if the wheel supports it, and the same "Bad value for
+            # field "direct_solve_method"" as a typo if it was built without.
             text = str(exc)
-            if text.startswith("Bad settings") and "(not available)" in text:
-                raise SolverUnavailable(f"Clarabel backend not available: {exc}") from exc
             if text.startswith("Bad settings"):
+                backend = getattr(settings, "direct_solve_method", None)
+                if "(not available)" in text or ("direct_solve_method" in text and backend in _OPTIONAL_BACKENDS):
+                    raise SolverUnavailable(f"Clarabel backend {backend!r} is not available: {exc}") from exc
                 raise SolverConfigError(f"Clarabel rejected a setting: {exc}") from exc
             raise
         solution = solver.solve()

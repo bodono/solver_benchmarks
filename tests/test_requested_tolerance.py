@@ -244,6 +244,9 @@ def test_proxqp_duality_gap_check():
     # the adapter turns the gap check on and fills it from eps_abs / eps_rel
     assert _requested("proxqp", {"eps_abs": 1e-6, "eps_rel": 0.0}).optimality == pytest.approx(1e-6)
     assert _requested("proxqp", {"eps_abs": 1e-6, "eps_duality_gap_abs": 1e-3}).optimality == pytest.approx(1e-3)
+    # null counts as not given
+    nulls = {"check_duality_gap": None, "eps_duality_gap_abs": None, "eps_duality_gap_rel": None}
+    assert _requested("proxqp", {"eps_abs": 1e-6, **nulls}) == _requested("proxqp", {"eps_abs": 1e-6})
     # with the check off, the gap tolerances are not requested
     off = {"eps_abs": 1e-6, "check_duality_gap": False, "eps_duality_gap_abs": 1e-3}
     assert _requested("proxqp", off).optimality == pytest.approx(1e-6)

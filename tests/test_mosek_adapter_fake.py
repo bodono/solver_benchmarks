@@ -30,6 +30,7 @@ class _Rescode(enum.Enum):
     err_license_max = 1016
     err_flexlm = 1014
     err_space = 1051
+    err_fixed_bound_values = 1420
 
 
 class _Solsta(enum.Enum):
@@ -98,6 +99,8 @@ def _fake_mosek(
         putnadouparam = putnastrparam = putnaintparam
 
         def putconbound(self, row, key, lower, upper):
+            if key == "fx" and lower != upper:
+                raise _Error(_Rescode.err_fixed_bound_values, "The lower and upper bound of a fixed row differ.")
             record["bounds"].append((key, lower, upper))
 
         def solutiondef(self, soltype):
@@ -323,6 +326,16 @@ def test_mosek_uses_the_shared_infinity_cutoff(monkeypatch, tmp_path):
     qp = dict(qp, l=np.array([-9.999999999999998e19, -5.0]), u=np.array([5.0, 9.999999999999998e19]))
     _solve_with(monkeypatch, fake, tmp_path, {}, qp)
     assert [key for key, _, _ in record["bounds"]] == ["up", "lo"]
+
+
+def test_mosek_equality_with_rounded_sides_is_one_fixed_value(monkeypatch, tmp_path):
+    # MOSEK refuses a fixed bound whose two values differ (error 1420).
+    record: dict = {}
+    fake = _fake_mosek(optimize=lambda: _Rescode.ok, record=record)
+    qp = dict(_small_qp().data, l=np.array([0.3, -5.0]), u=np.array([0.1 + 0.2, 5.0]))
+    assert qp["l"][0] != qp["u"][0]
+    _solve_with(monkeypatch, fake, tmp_path, {}, qp)
+    assert record["bounds"] == [("fx", 0.1 + 0.2, 0.1 + 0.2), ("ra", -5.0, 5.0)]
 
 
 @pytest.mark.parametrize("solsta", [_Solsta.prim_illposed_cer, _Solsta.dual_illposed_cer])
