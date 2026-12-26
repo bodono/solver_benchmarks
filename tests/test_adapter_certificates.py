@@ -433,8 +433,8 @@ PROXQP_SETTINGS = {"verbose": False}
 
 @pytest.mark.parametrize("corrupt", [None, *CORRUPTIONS.values()], ids=["as returned", *CORRUPTIONS])
 def test_proxqp_certificate_is_verified(corrupt, monkeypatch, tmp_path):
-    # ProxSuite writes its certificate (the last step of its iterates) into
-    # x, y and z (proxqp/sparse/solver.hpp, "certificate of infeasibility").
+    # ProxSuite writes its certificate (its last Newton step) into x, y and z
+    # (proxqp/sparse/solver.hpp, "certificate of infeasibility").
     # It detects no unbounded problem here, so only a Farkas certificate is
     # checked.
     adapter = _adapter("proxqp", PROXQP_SETTINGS)
@@ -474,6 +474,17 @@ def test_proxqp_certificate_is_verified(corrupt, monkeypatch, tmp_path):
         assert (verdict.verdict, verdict.status) == ("kept", status.PRIMAL_INFEASIBLE), verdict.reason
     else:
         assert (verdict.verdict, verdict.status) == ("demoted", status.PRIMAL_INFEASIBLE_INACCURATE)
+
+
+def test_proxqp_certificate_of_a_badly_scaled_problem_without_the_preconditioner(tmp_path):
+    # 100 x1 + 100 x2 = -100, x >= 0. ProxSuite 0.7.3 unscales its certificate
+    # twice (cert_res 98 here with its preconditioner on, the default);
+    # compute_preconditioner: false, which the README names, avoids it.
+    lp = _qp(None, [1.0, 1.0], [[100, 100], [1, 0], [0, 1]], [-100, 0, 0], [-100, INF, INF])
+    result = _adapter("proxqp", {**PROXQP_SETTINGS, "compute_preconditioner": False}).solve(_problem(lp), tmp_path)
+    assert result.status == status.PRIMAL_INFEASIBLE
+    assert result.kkt["valid"]
+    assert result.kkt["cert_res"] < 1e-4
 
 
 def _cone(q, a, b, cone) -> ProblemData:

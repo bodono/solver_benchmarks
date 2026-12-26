@@ -716,17 +716,24 @@ def _netlib_problem(subset: str, name: str):
     return get_dataset("netlib")(repo_root=repo_root, subset=subset).load_problem(name)
 
 
-def test_proxqp_false_infeasibility_claim_fails_the_certificate_check(tmp_path):
-    # ProxQP calls 17 of the 30 smallest feasible NETLIB LPs primal infeasible
-    # (afiro after 3 iterations); with kkt None the claims carried no check.
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("dataset, name", [("netlib", "afiro"), ("maros_meszaros", "QRECIPE")])
+def test_proxqp_solves_feasible_problems_with_upper_bounds_alone(dataset, name, dense, tmp_path):
+    """A sign error in ProxSuite's infeasibility test calls both of these
+    primal infeasible (afiro after 3 iterations) when their rows without a
+    lower bound are passed as they are. Restated as lower bounds they solve,
+    and the KKT check, which reads the multipliers of the rows as posed,
+    accepts the solution."""
+    from solver_benchmarks.datasets import get_dataset
+
     if not get_solver("proxqp").is_available():
         pytest.skip("proxqp not installed")
-    adapter = get_solver("proxqp")(SOLVER_SETTINGS["proxqp"] | {"eps_abs": 1e-5, "eps_rel": 0.0})
-    result = adapter.solve(_netlib_problem("feasible", "afiro"), tmp_path)
-    if result.status != status.PRIMAL_INFEASIBLE:
-        pytest.skip(f"this ProxSuite build solves afiro ({result.status})")
-    assert result.kkt["certificate"] == status.PRIMAL_INFEASIBLE
-    assert result.kkt["valid"] is False
+    problem = get_dataset(dataset)(repo_root=Path(__file__).resolve().parent.parent).load_problem(name)
+    adapter = get_solver("proxqp")({"verbose": False, "eps_abs": 1e-6, "eps_rel": 1e-6, "dense": dense})
+    result = adapter.solve(problem, tmp_path)
+    assert result.status == status.OPTIMAL
+    for field in ("primal_res_rel", "dual_res_rel", "duality_gap_rel", "dual_bound_res_rel"):
+        assert result.kkt[field] < 1e-4
 
 
 def test_proxqp_invalid_certificate_is_not_a_success_on_an_infeasible_problem(tmp_path):

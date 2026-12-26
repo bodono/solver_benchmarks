@@ -170,7 +170,9 @@ def split_qp_kkt(mapped: str, qp: dict, x, y):
     ``x`` and the combined dual ``y``: solution residuals for a status that
     may carry a point, the certificate checks for infeasibility claims (``y``
     a Farkas certificate, ``x`` an unbounded ray: these solvers return their
-    certificate in these vectors), None if the vector is not finite."""
+    certificate in these vectors, though ProxSuite 0.7.3 distorts it when its
+    preconditioner is on, by unscaling it twice), None if the vector is not
+    finite."""
     if mapped in status.ANY_FEASIBLE:
         if not finite_point(x, y):
             return None

@@ -322,11 +322,13 @@ def test_proxqp_object_api_solves_as_the_one_shot_solve_did(settings, one_shot, 
     one-shot solve; a setting the one-shot solve takes gives the same solve,
     to the last bit of its iterates' residuals and objective."""
     proxsuite = pytest.importorskip("proxsuite")
+    from solver_benchmarks.solvers.proxqp_adapter import _one_sided_rows_as_lower_bounds
     from solver_benchmarks.solvers.qp_split import split_qp_for_range_constraints
 
     qp = _proxqp_test_qp()
     result = _solve("proxqp", settings, tmp_path, qp)
     p, q, aeq, b, g, h_l, h_u, _, _ = split_qp_for_range_constraints(qp)
+    g, h_l, h_u, _ = _one_sided_rows_as_lower_bounds(g, h_l, h_u)
     if settings.get("dense"):
         reference = proxsuite.proxqp.dense.solve(p.toarray(), q, aeq.toarray(), b, g.toarray(), h_l, h_u,
                                                  verbose=False, compute_timings=True, **one_shot)

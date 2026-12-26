@@ -96,6 +96,7 @@ class ProxQPSolverAdapter(SolverAdapter):
 
         qp = problem.qp
         p, q, aeq, b, g, h_l, h_u, eq_idx, ineq_idx = split_qp_for_range_constraints(qp)
+        g, h_l, h_u, row_sign = _one_sided_rows_as_lower_bounds(g, h_l, h_u)
         settings = settings_with_defaults(self.settings)
         use_dense = dense_backend_requested(settings, "ProxQP")
         # ProxQP has no native time-limit / threads knobs; record the
@@ -163,7 +164,7 @@ class ProxQPSolverAdapter(SolverAdapter):
             eq_idx,
             getattr(result, "y", None),
             ineq_idx,
-            getattr(result, "z", None),
+            None if row_sign is None else row_sign * np.asarray(result.z, dtype=float).reshape(-1),
         )
         # Before a solve ProxQP's vectors are only where it would have started.
         not_run = getattr(proxsuite.proxqp, "PROXQP_NOT_RUN", None)
@@ -189,6 +190,31 @@ class ProxQPSolverAdapter(SolverAdapter):
             info=info,
             kkt=kkt_dict,
         )
+
+
+def _one_sided_rows_as_lower_bounds(g, h_l, h_u):
+    """``(g, h_l, h_u, row_sign)`` with every ``g_i x <= u_i`` given as ``-g_i x >= -u_i``.
+
+    ProxSuite's primal infeasibility test (``global_primal_residual_infeasibility``
+    in 0.7.3, sparse and dense) subtracts ``l_i min(dz_i, 0)`` where a
+    certificate needs it added. For a row without a lower bound ``l_i`` is
+    -1e20, so any negative ``dz_i`` of a dual step makes the test's objective
+    condition hold, and feasible problems came back primal infeasible. As a
+    lower bound alone, a row has ``l_i = -u_i`` there instead, or 0 for a bound
+    of zero. The two forms are the same constraint. ``row_sign`` times
+    ProxQP's multipliers gives those of the rows as they were; rows with both
+    bounds are not changed.
+    """
+    if g is None:
+        return None, None, None, None
+    upper_only = np.isneginf(h_l)
+    row_sign = np.where(upper_only, -1.0, 1.0)
+    return (
+        sp.csc_matrix(sp.diags(row_sign) @ g),
+        np.where(upper_only, -h_u, h_l),
+        np.where(upper_only, np.inf, h_u),
+        row_sign,
+    )
 
 
 # ProxSuite's documented defaults, used if its Settings class is unavailable.
