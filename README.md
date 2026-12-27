@@ -990,9 +990,9 @@ rows of `A`. The solvers with bounds on variables (HiGHS, PDLP, PIQP, cuOpt,
 Gurobi, CPLEX and MOSEK) get those rows as bounds, and the multipliers of the
 bounds go back to the rows, so every solver is checked on the same problem; `info.variable_bounds` counts them. Only rows the loader declares
 (`variable_bounds`, see [Adding a New Dataset](#adding-a-new-dataset)) are
-passed so: the bounds of the MPS datasets, QPLIB, the MPC and CUTEst `lb` /
-`ub`, the LIBSVM QPs and DC OPF. `A` is never searched for others, and
-Maros-Meszaros declares none, its files having rows alone. PIQP keeps a fixed
+passed so: the bounds of the MPS datasets, Maros-Meszaros (whose files end in
+one row per variable), QPLIB, the MPC and CUTEst `lb` / `ub`, the LIBSVM QPs and
+DC OPF. `A` is never searched for others. PIQP keeps a fixed
 variable as an equality, and Gurobi, CPLEX and MOSEK a lower bound above the
 upper one as a row. The remaining solvers take every bound as a row.
 

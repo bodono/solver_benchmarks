@@ -381,6 +381,32 @@ def test_maros_meszaros_loader_normalizes_sentinel_bounds(tmp_path: Path):
     assert instance.u.tolist() == [np.inf, 2.0]
 
 
+def test_maros_meszaros_loader_declares_the_last_rows_as_bounds(tmp_path: Path):
+    # The files hold the constraints, then one row per variable. A constraint
+    # on one variable among the first rows stays a constraint.
+    import scipy.sparse
+
+    folder = tmp_path / "maros_meszaros_data"
+    folder.mkdir()
+
+    def save(name, a):
+        scipy.io.savemat(folder / f"{name}.mat", {
+            "P": scipy.sparse.eye(2, format="csc"), "q": np.ones(2), "r": 0.0,
+            "A": scipy.sparse.csc_matrix(np.array(a, dtype=float)),
+            "l": np.array([0.0, 1.0, 0.0, -1.0e20]), "u": np.array([1.0e20, 1.0, 2.0, 1.0e20]), "n": 2, "m": 4,
+        })
+
+    save("TOY", [[1, 0], [1, 1], [1, 0], [0, 1]])
+    save("OTHER", [[1, 0], [0, 1], [1, 0], [1, 1]])
+    dataset = get_dataset("maros_meszaros")(data_root=tmp_path)
+
+    declared = dataset.load_problem("TOY").qp["variable_bounds"]
+    assert declared["rows"].tolist() == [2, 3]
+    assert declared["columns"].tolist() == [0, 1]
+    with pytest.raises(ValueError, match="OTHER"):
+        dataset.load_problem("OTHER")
+
+
 def test_mpc_prepare_uses_default_small_subset(monkeypatch, tmp_path: Path):
     calls = []
 
