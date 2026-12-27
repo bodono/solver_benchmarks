@@ -966,7 +966,8 @@ def probe_gpu() -> str:
 @app.function(image=cuopt_image, gpu="A100-80GB", cpu=8.0, timeout=900)
 def probe_cuopt() -> str:
     """Check the cuOpt API on the installed version: parameter names, the
-    termination enum, the QP objective convention and the dual sign."""
+    termination enum, the QP objective convention and the signs of the duals
+    and of the reduced costs."""
     import importlib.metadata as md
 
     import numpy as np
@@ -1045,6 +1046,14 @@ def probe_cuopt() -> str:
     r_plus = kkt.qp_residuals(sp.csc_matrix((1,1)), np.array([1.0]), sp.csc_matrix(A), np.array([1.0]), np.array([10.0]), x, y)
     r_minus = kkt.qp_residuals(sp.csc_matrix((1,1)), np.array([1.0]), sp.csc_matrix(A), np.array([1.0]), np.array([10.0]), x, -y)
     out.append(f"LP x={x.tolist()} y={y.tolist()} dual_res(+y)={r_plus['dual_res_rel']:.2e} dual_res(-y)={r_minus['dual_res_rel']:.2e}")
+    # The same LP with x >= 1 as a bound on the variable and x <= 10 as a row: the
+    # bound's multiplier is the reduced cost, in the sign of the duals.
+    m.set_constraint_lower_bounds(np.array([-np.inf]))
+    m.set_variable_lower_bounds(np.array([1.0]))
+    bounded = solver.Solve(m, s)
+    out.append(f"LP with a bound: x={np.asarray(bounded.get_primal_solution()).tolist()} "
+               f"y={np.asarray(bounded.get_dual_solution()).tolist()} "
+               f"reduced cost={np.asarray(bounded.get_reduced_cost()).tolist()} (the adapter expects 1, as y above)")
     out.append("termination type: " + str(type(sol.get_termination_status())) + " dir: " + ", ".join(a for a in dir(sol.get_termination_status()) if not a.startswith('_'))[:300])
     return "\n".join(out)
 
