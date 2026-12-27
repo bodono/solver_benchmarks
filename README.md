@@ -1592,7 +1592,10 @@ Every command that reads a run refuses a directory with none of
 `results.jsonl`, `results.parquet` and `manifest.json`. A run left with only its
 `results.parquet` can still be analysed, but `bench merge`, `bench kkt-verify`
 and `bench run --run-dir` refuse it: they need its `results.jsonl`. `bench merge` also warns when its inputs
-gave one solver id different settings or time limits, whose rows it pools.
+gave one solver id different settings or time limits, whose rows it pools. It
+does not notice a corrected loader unless the number of rows changed, so do not
+merge results from before a correction (the eight QPLIB instances named under
+[Supported Datasets](#supported-datasets), for example) with later ones.
 
 Common metrics for `profile` and `geomean` are `run_time_seconds`,
 `solve_time_seconds`, `setup_time_seconds`, and `iterations`, depending on what

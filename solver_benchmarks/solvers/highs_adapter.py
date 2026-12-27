@@ -147,7 +147,7 @@ class HighsSolverAdapter(SolverAdapter):
         # Free rows can trigger heap corruption in HiPO 1.15.1.
         free = free_row_mask(l, u)
         keep = bounds.general & ~free
-        if bounds.rows.size and not p.nnz and not a[keep].nnz:
+        if bounds.rows.size and not p.count_nonzero() and not a[keep].count_nonzero():
             # HiGHS gives no ray for an LP whose rows have no entry.
             bounds = split_variable_bounds({**qp, "variable_bounds": None})
             keep = ~free
