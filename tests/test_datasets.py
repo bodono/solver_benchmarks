@@ -1172,6 +1172,7 @@ def test_bundled_data_without_a_root_is_a_clear_error(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="no bundled data") as excinfo:
         netlib.data_status()
     assert "pip install -e" in str(excinfo.value) and "--data-root" in str(excinfo.value)
+    assert "--option data_root=PATH for bench list and bench data" in str(excinfo.value)
 
     config = tmp_path / "netlib.yaml"
     config.write_text(
@@ -1215,6 +1216,11 @@ def test_data_root_works_without_a_checkout_or_a_repo_root(tmp_path, monkeypatch
 
     netlib = get_dataset("netlib")(data_root=str(data_root))
     assert netlib.data_status().available
+    # The commands that work on one dataset take it as an option of the dataset.
+    for command in (["list", "problems"], ["data", "status"]):
+        listed = CliRunner().invoke(main, [*command, "netlib", "--option", f"data_root={data_root}"])
+        assert listed.exit_code == 0, listed.output
+        assert str(data_root) in listed.output
 
     config = tmp_path / "netlib.yaml"
     config.write_text(

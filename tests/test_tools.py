@@ -15,6 +15,8 @@ import importlib
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -478,6 +480,199 @@ def test_bench_modal_threads_are_the_flag_or_the_reserved_cores(bench_modal, tmp
     assert host[-1].startswith("=== container end ") and host[-1].endswith("exit=0 rows_after=0")
 
 
+def _shard_child(bench_modal, tmp_path, monkeypatch, run):
+    """Run _run against tmp_path; its `bench run` is ``run(run_dir)``, called when it is started."""
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    popen = bench_modal.subprocess.Popen
+
+    def start(cmd, **kwargs):
+        run(Path(cmd[cmd.index("--run-dir") + 1]))
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(bench_modal.subprocess, "Popen", start)
+
+
+class _FakeVolume:
+    """A Modal volume mounted at ``view`` in one container, which sees it as it was when the container
+    started until it reloads; a commit writes the container's files over the volume's."""
+
+    def __init__(self, path: Path, view: Path):
+        self.path, self.view = path, view
+        self.reload()
+
+    def reload(self):
+        shutil.copytree(self.path, self.view, dirs_exist_ok=True)
+
+    def commit(self):
+        shutil.copytree(self.view, self.path, dirs_exist_ok=True)
+
+
+def test_bench_modal_a_reused_container_resumes_what_a_lost_one_committed(bench_modal, tmp_path, monkeypatch):
+    solved = []
+
+    def bench_run(run_dir):
+        # Like `bench run`: solve the problems without a row, and append their rows.
+        results = run_dir / "results.jsonl"
+        rows = results.read_text().splitlines() if results.exists() else []
+        have = {json.loads(row)["problem"] for row in rows}
+        new = [json.dumps({"problem": p}) for p in ("a", "b", "c", "d") if p not in have]
+        solved.extend(new)
+        results.write_text("".join(f"{row}\n" for row in rows + new))
+
+    _shard_child(bench_modal, tmp_path, monkeypatch, bench_run)
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    monkeypatch.setattr(bench_modal, "results_vol", _FakeVolume(volume, tmp_path / "results"))
+    # While this container was busy with another shard, one that took this shard committed three rows and was lost.
+    shard = volume / "camp" / "shard"
+    shard.mkdir(parents=True)
+    (shard / "results.jsonl").write_text("".join(f'{{"problem": "{p}"}}\n' for p in "abc"))
+    (shard / "host.txt").write_text(_started("12:00:00"))
+
+    result = bench_modal._run("camp", "shard", "run: {}\n")
+
+    assert solved == ['{"problem": "d"}'] and result["rows"] == 4
+    assert len((shard / "results.jsonl").read_text().splitlines()) == 4
+    assert (shard / "host.txt").read_text().count("=== container start ") == 2
+
+
+def test_bench_modal_a_failed_reload_fails_the_shard_before_anything_runs(bench_modal, tmp_path, monkeypatch):
+    calls = _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+
+    def reload():
+        raise RuntimeError("volume busy")
+
+    monkeypatch.setattr(bench_modal.results_vol, "reload", reload)
+    with pytest.raises(RuntimeError, match="volume busy"):
+        bench_modal._run("camp", "shard", "run: {}\n")
+    assert calls == []
+
+
+def test_bench_modal_a_failed_periodic_commit_is_tried_again(bench_modal, tmp_path, monkeypatch, capsys):
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    waits = iter([None, None, 0])  # two commits are due before the shard ends
+
+    def wait(self, timeout=None):
+        if next(waits) is None:
+            raise bench_modal.subprocess.TimeoutExpired("bench", timeout)
+        return 0
+
+    monkeypatch.setattr(bench_modal.subprocess.Popen, "wait", wait)
+    commits = []
+
+    def commit():
+        commits.append(1)
+        if len(commits) in failing:
+            raise RuntimeError("commit refused")
+
+    monkeypatch.setattr(bench_modal.results_vol, "commit", commit)
+    failing = {1}
+    assert bench_modal._run("camp", "shard", "run: {}\n")["exit"] == 0
+    assert len(commits) == 3
+    assert "volume commit failed" in capsys.readouterr().out
+
+    # The last commit is what makes the results the volume's: without it the shard is not done.
+    waits, commits[:], failing = iter([0]), [], {1}
+    with pytest.raises(RuntimeError, match="commit refused"):
+        bench_modal._run("camp", "shard", "run: {}\n")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("ignores_sigterm", [False, True])
+def test_bench_modal_a_cancelled_shard_does_not_leave_its_run_solving(bench_modal, tmp_path, monkeypatch,
+                                                                      ignores_sigterm):
+    import signal
+
+    class InputCancellation(BaseException):
+        """What Modal raises in a container when its call is cancelled; the container takes other shards after."""
+
+    children = []
+
+    class Child(subprocess.Popen):
+        def __init__(self, cmd, **kwargs):
+            # An ignored signal stays ignored in the child, which is so from its first instruction.
+            previous = signal.signal(signal.SIGTERM, signal.SIG_IGN) if ignores_sigterm else None
+            try:
+                super().__init__([sys.executable, "-c", "import time; time.sleep(600)"], **{**kwargs, "cwd": tmp_path})
+            finally:
+                if ignores_sigterm:
+                    signal.signal(signal.SIGTERM, previous)
+            children.append(self)
+            self.cancelled = False
+
+        def wait(self, timeout=None):
+            if not self.cancelled:
+                self.cancelled = True
+                raise InputCancellation
+            return super().wait(timeout)
+
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    monkeypatch.setattr(bench_modal.subprocess, "Popen", Child)
+    if ignores_sigterm:
+        monkeypatch.setattr(bench_modal, "CHILD_SHUTDOWN_SECONDS", 0.2)
+    try:
+        with pytest.raises(InputCancellation):
+            bench_modal._run("camp", "shard", "run: {}\n")
+        (child,) = children
+        assert child.poll() == -(signal.SIGKILL if ignores_sigterm else signal.SIGTERM)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+
+
+@pytest.mark.parametrize("skip_reason, exit_status", [("solver_unavailable", 69), (None, 0)])
+def test_bench_modal_a_shard_whose_solver_cannot_be_loaded_fails(bench_modal, tmp_path, monkeypatch, skip_reason,
+                                                                 exit_status):
+    from solver_benchmarks.core.storage import SKIP_SOLVER_UNAVAILABLE
+
+    assert SKIP_SOLVER_UNAVAILABLE == "solver_unavailable"
+    # A problem the solver cannot take is skipped too, and is a result like any other.
+    metadata = {"skip_reason": skip_reason} if skip_reason else {}
+    row = {"problem": "a", "status": status.SKIPPED_UNSUPPORTED, "metadata": metadata,
+           "error": "Solver highs is unavailable; skipping dataset"}
+    # The line a lost container was writing does not hide the shard's result.
+    _shard_child(bench_modal, tmp_path, monkeypatch,
+                 lambda run_dir: (run_dir / "results.jsonl").write_text('{"problem": "a", "sta\n' + json.dumps(row) + "\n"))
+
+    result = bench_modal._run("camp", "shard", "run: {}\n")
+
+    assert result["exit"] == exit_status
+    if exit_status:
+        assert result["error"] == "1 of 1 solves skipped: Solver highs is unavailable; skipping dataset"
+
+
+def test_bench_modal_records_the_harness_commit(bench_modal, tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    monkeypatch.setattr(bench_modal, "REPO", repo)
+    monkeypatch.setattr(bench_modal, "_command_output",
+                        lambda args: subprocess.run(args, capture_output=True, text=True, check=False).stdout)
+    assert bench_modal._harness_commit() == ""  # not a checkout
+    git("init", "-q")
+    (repo / "code.py").write_text("1\n")
+    git("add", "code.py")
+    git("commit", "-q", "-m", "code")
+    (repo / "campaign.json").write_text("[]")  # an untracked file, such as a campaign's configs
+    commit = git("rev-parse", "HEAD")
+    assert bench_modal._harness_commit() == commit
+    (repo / "code.py").write_text("2\n")
+    assert bench_modal._harness_commit() == f"{commit} (modified)"
+
+    monkeypatch.setattr(bench_modal, "_command_output", lambda args: "")
+    (shard,) = bench_modal._prepare_shards([{"name": "s", "gpu": False}], harness=commit)
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+    bench_modal._run_kind("cpu", "camp", "shard", "run: {}\n", json.dumps(shard["controls"]))
+    host = (tmp_path / "results" / "camp" / "shard" / "host.txt").read_text().splitlines()
+    assert f"harness {commit}" in host
+
+
 def test_bench_modal_wrong_host_does_nothing_and_stops_taking_inputs(bench_modal, monkeypatch):
     from unittest import mock
 
@@ -599,8 +794,11 @@ class _FakeRunner:
         return call
 
 
-def _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, **kwargs):
-    monkeypatch.setattr(bench_modal.time, "sleep", lambda seconds: None)
+def _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, *, clock=None, **kwargs):
+    if clock is None:
+        monkeypatch.setattr(bench_modal.time, "sleep", lambda seconds: None)
+    else:
+        monkeypatch.setattr(bench_modal, "time", clock)
     for shard in shards:
         shard.setdefault("config", str(tmp_path / f"{shard['name']}.yaml"))
         Path(shard["config"]).write_text("run: {}\n")
@@ -631,6 +829,21 @@ def test_bench_modal_wrong_host_shards_are_queued_again_per_distinct_container(b
     assert [n for _, n, _ in spawned].count("b") == 3  # gives up after three distinct containers
     assert {c for c, n, _ in spawned if n == "b"} == {"other"}  # a shard's own campaign
     assert all(controls["require_cpu"] == "25/1" for _, _, controls in spawned)
+
+
+def test_bench_modal_same_named_shards_of_two_campaigns_have_their_own_tries(bench_modal, tmp_path, monkeypatch,
+                                                                              capsys):
+    shards = bench_modal._prepare_shards([{"name": "lp_x", "gpu": False, "campaign": c} for c in ("c1", "c2")],
+                                         require_cpu="25/1")
+    # In turn: each shard is refused twice, then accepted.
+    wrong = [{"name": "lp_x", "exit": 75, "rows": 0, "wrong_host": "25/17", "task": f"t{i}"} for i in range(4)]
+    scripts = {"lp_x": [*wrong, {"name": "lp_x", "exit": 0, "rows": 3}]}
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, scripts, max_host_tries=3)
+
+    assert summary["done"] == 2 and summary["failed"] == 0
+    out = capsys.readouterr().out
+    assert "c1/lp_x: host 25/17" in out and "\nc2/lp_x " in out
 
 
 def test_bench_modal_a_container_that_keeps_taking_the_shard_cannot_loop(bench_modal, tmp_path, monkeypatch):
@@ -815,16 +1028,16 @@ def test_bench_modal_gpu_kinds_together_stay_within_the_gpu_limit(bench_modal, t
 
 
 class _FakeClock:
-    """bench_modal's ``time``: each poll interval (``sleep``) moves the clock an hour on."""
+    """bench_modal's ``time``: each poll interval (``sleep``) moves the clock an hour (or ``hours``) on."""
 
-    def __init__(self):
-        self.now = 0.0
+    def __init__(self, hours=1.0):
+        self.now, self.hours = 0.0, hours
 
     def time(self):
         return self.now
 
     def sleep(self, seconds):
-        self.now += 3600.0
+        self.now += 3600.0 * self.hours
 
     def strftime(self, fmt):
         return "00:00"
@@ -843,15 +1056,33 @@ def test_bench_modal_shards_cancelled_at_the_budget_are_counted_and_billed(bench
     runners = {kind: _FakeRunner({}, active, peak) for kind in bench_modal.CPUS}
     rate = bench_modal.RATES_PER_HOUR["cpu"]
 
-    # Both shards start (each fits an hour of the budget), neither has finished at the next poll
-    # an hour later, when the projected spend (two container-hours) is over the budget.
-    summary = bench_modal._orchestrate(shards, runners, campaign="camp", budget_usd=1.5 * rate,
+    def still_running(self, timeout=None):
+        raise TimeoutError
+
+    monkeypatch.setattr(_FakeCall, "get", still_running)
+
+    # Both shards start (the budget affords an hour of each), and neither has finished two hours
+    # later, when the projected spend (four container-hours) is over the budget.
+    summary = bench_modal._orchestrate(shards, runners, campaign="camp", budget_usd=2.5 * rate,
                                        caps=bench_modal.MAX_IN_FLIGHT)
 
-    assert summary == {"done": 0, "failed": 0, "pending": 0, "cancelled": 2, "spent": pytest.approx(2 * rate)}
+    assert summary == {"done": 0, "failed": 0, "pending": 0, "cancelled": 2, "spent": pytest.approx(4 * rate)}
     assert not active  # both calls were cancelled
-    assert f"finished: done=0 failed=0 pending=0 cancelled=2 spent~${2 * rate:.2f}" in capsys.readouterr().out
+    assert f"finished: done=0 failed=0 pending=0 cancelled=2 spent~${4 * rate:.2f}" in capsys.readouterr().out
     assert bench_modal._exit_status(summary) == 1
+
+
+def test_bench_modal_a_small_budget_starts_only_the_shards_it_can_finish(bench_modal, tmp_path, monkeypatch):
+    # 16 half-hour shards and money for four and a half shard-hours. Tested one by one against the
+    # money spent so far, all 16 would start at once and all be cancelled 17 minutes later.
+    rate = bench_modal.RATES_PER_HOUR["cpu"]
+    shards = bench_modal._prepare_shards([{"name": f"s{i}", "gpu": False} for i in range(16)])
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, {}, clock=_FakeClock(hours=0.5),
+                                 budget_usd=4.5 * rate)
+
+    # Four at a time at most: 4, 2, 1 and 1, each batch once the last one's unused half hours are free again.
+    assert summary == {"done": 8, "failed": 0, "pending": 8, "cancelled": 0, "spent": pytest.approx(4 * rate)}
 
 
 @pytest.mark.parametrize("scripts, budget, want", [
@@ -867,6 +1098,91 @@ def test_bench_modal_exit_status_is_zero_only_when_every_shard_finished(bench_mo
 
     assert {k: summary[k] for k in want} == want
     assert bench_modal._exit_status(summary) == (0 if want["done"] == 2 else 1)
+
+
+class ServiceError(Exception):
+    """As the Modal client's: the call may or may not have reached the server."""
+
+
+@pytest.mark.parametrize("errors, want", [
+    (2, {"done": 3, "pending": 0}),  # a short outage: every shard still runs
+    (100, {"done": 1, "pending": 2}),  # a long one: the running shard finishes and the rest are given up
+])
+def test_bench_modal_a_failure_to_start_a_shard_does_not_end_the_running_ones(bench_modal, tmp_path, monkeypatch,
+                                                                              errors, want):
+    real_spawn, attempts = _FakeRunner.spawn, []
+
+    def spawn(self, campaign, name, *args):
+        attempts.append(name)
+        if 1 < len(attempts) <= 1 + errors:
+            raise ServiceError("unavailable")
+        return real_spawn(self, campaign, name, *args)
+
+    monkeypatch.setattr(_FakeRunner, "spawn", spawn)
+    shards = bench_modal._prepare_shards([{"name": n, "gpu": False} for n in "abc"])
+    rate = bench_modal.RATES_PER_HOUR["cpu"]
+
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, {}, clock=_FakeClock(hours=0.5))
+
+    assert {k: summary[k] for k in want} == want and summary["failed"] == summary["cancelled"] == 0
+    # A call whose answer was lost may be running unseen: each costs an hour of the budget.
+    failed_calls = min(errors, bench_modal.MAX_SPAWN_ERRORS)
+    assert len(attempts) == want["done"] + failed_calls
+    assert summary["spent"] == pytest.approx((want["done"] * 0.5 + failed_calls) * rate)
+
+
+def test_bench_modal_gives_up_starting_shards_only_after_errors_in_a_row(bench_modal, tmp_path, monkeypatch):
+    real_spawn, attempts = _FakeRunner.spawn, []
+
+    def spawn(self, campaign, name, *args):
+        attempts.append(name)
+        if len(attempts) % 2:
+            raise ServiceError("unavailable")
+        return real_spawn(self, campaign, name, *args)
+
+    monkeypatch.setattr(_FakeRunner, "spawn", spawn)
+    names = [f"s{i}" for i in range(bench_modal.MAX_SPAWN_ERRORS + 2)]
+    shards = bench_modal._prepare_shards([{"name": name, "gpu": False} for name in names])
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, {})
+    assert summary["done"] == len(names) and summary["pending"] == 0
+
+
+def test_bench_modal_an_error_that_is_not_transient_still_ends_the_launch(bench_modal, tmp_path, monkeypatch):
+    def spawn(self, *args):
+        raise ValueError("bad config")
+
+    monkeypatch.setattr(_FakeRunner, "spawn", spawn)
+    with pytest.raises(ValueError, match="bad config"):
+        _orchestrate(bench_modal, tmp_path, monkeypatch, bench_modal._prepare_shards([{"name": "a", "gpu": False}]), {})
+
+
+@pytest.mark.parametrize("flags, selected", [
+    ({}, ["lp_a", "lp_b", "qp_a"]),
+    ({"names": "lp_a, qp_a", "big": "lp_b"}, ["lp_a", "qp_a"]),
+    ({"only": "lp_", "exclude": "_b"}, ["lp_a"]),
+    ({"names": "lp_a,lp_c"}, "--names: the spec has no shard named lp_c"),
+    ({"big": "lp_c"}, "--big: the spec has no shard named lp_c"),
+    ({"only": "sdp"}, "no shard of the spec matches"),
+    ({"names": "lp_a", "only": "qp_"}, "no shard of the spec matches"),
+])
+def test_bench_modal_runs_the_named_shards_or_refuses(bench_modal, tmp_path, monkeypatch, flags, selected):
+    main = bench_modal.app.local_entrypoint.return_value.call_args.args[0]
+    spec = tmp_path / "campaign.json"
+    spec.write_text(json.dumps([{"name": n, "gpu": False} for n in ("lp_a", "lp_b", "qp_a")]))
+    ran = []
+
+    def orchestrate(shards, runners, **kwargs):
+        ran.extend(s["name"] for s in shards)
+        return {"done": len(shards), "failed": 0, "pending": 0, "cancelled": 0, "spent": 0.0}
+
+    monkeypatch.setattr(bench_modal, "_orchestrate", orchestrate)
+    if isinstance(selected, str):
+        with pytest.raises(SystemExit, match=selected):
+            main(campaign="camp", spec=str(spec), **flags)
+        assert ran == []
+    else:
+        main(campaign="camp", spec=str(spec), **flags)
+        assert ran == selected
 
 
 @pytest.mark.parametrize("counts, status", [
@@ -1351,10 +1667,10 @@ def test_the_certificate_rule_takes_the_tighter_value_in_each_knobs_direction(ma
 
 def test_highs_runs_at_its_defaults_once_for_every_tag_from_1e_7_up(make_campaign, tmp_path, monkeypatch):
     """HiGHS's feasibility tolerances are its certificate test and its
-    solution tolerances, and its other tolerances stay at their 1e-7
-    default: at the 1e-4 and 1e-6 tags it runs at its defaults, one
-    highs_1e-7 shard per dataset (as the SCS 3.4.0 baseline ran it), and
-    below 1e-7 with its feasibility tolerances at the tag."""
+    solution tolerances: at the 1e-4 and 1e-6 tags it runs at its default
+    tolerances, one highs_1e-7 shard per dataset (as the SCS 3.4.0 baseline
+    ran it), and below 1e-7 with every tolerance at the tag, so that its
+    rows are verified at 10 x the tag like the other solvers'."""
     out_dir = tmp_path / "campaign"
     families = ("qp", "lp", "lpbig", "infeas")
     monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", ",".join(families),
@@ -1368,20 +1684,75 @@ def test_highs_runs_at_its_defaults_once_for_every_tag_from_1e_7_up(make_campaig
     datasets = [(family, dataset["id"]) for family in families for dataset in make_campaign.FAMILIES[family]]
     assert highs == sorted((family, dataset, sid, tol) for family, dataset in datasets
                            for sid, tol in (("highs_1e-7", 1e-7), ("highs_1e-8", 1e-8)))
+    knobs = {1e-7: ["primal_feasibility_tolerance", "dual_feasibility_tolerance"]}
+    knobs[1e-8] = [*knobs[1e-7], "primal_residual_tolerance", "dual_residual_tolerance", "optimality_tolerance"]
     for shard in shards:
         if shard["solver_id"].startswith("highs"):
             (solver,) = load_run_config(shard["config"]).solvers
-            assert solver.settings == {"primal_feasibility_tolerance": shard["tol"],
-                                       "dual_feasibility_tolerance": shard["tol"],
+            assert solver.settings == {**dict.fromkeys(knobs[shard["tol"]], shard["tol"]), "threads": 4,
                                        "time_limit": _family_timeout(make_campaign, shard["family"])}, shard["name"]
+    # Its interior-point tolerance is 1e-8 by default, so only a tag below that sets it.
+    (highs,) = [v for v in make_campaign.solver_variants("lp", 1e-9, 300.0) if v["solver"] == "highs"]
+    assert {highs["settings"][knob] for knob in (*knobs[1e-8], "ipm_optimality_tolerance")} == {1e-9}
+
+
+@pytest.mark.parametrize("argv, threads", [([], 4), (["--threads", "2"], 2)])
+def test_a_campaign_runs_every_solver_with_a_thread_setting_on_the_same_count(
+        make_campaign, bench_modal, tmp_path, monkeypatch, argv, threads):
+    """PDLP included; the solvers threaded through OpenMP or a BLAS get the
+    default count from bench_modal, the cores of its CPU containers."""
+    out_dir = tmp_path / "campaign"
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", ",".join(make_campaign.FAMILIES),
+                                      "--tols", "1e-4", *argv])
+    make_campaign.main()
+
+    given = {}
+    for shard in json.loads((out_dir / "campaign.json").read_text()):
+        (solver,) = load_run_config(shard["config"]).solvers
+        given.setdefault((solver.solver, shard["gpu"]), set()).add(solver.settings.get("threads"))
+    assert {solver for (solver, _), counts in given.items() if counts == {threads}} == {
+        "clarabel", "highs", "piqp", "pdlp", "sdpa", "cpo3"}
+    assert {key for key, counts in given.items() if counts == {None}} == {
+        ("scs", False), ("scs", True), ("osqp", False), ("proxqp", False), ("cvxopt", False), ("cuopt", True),
+        ("qtqp", False), ("qtqp", True)}
+    assert {bench_modal.CPUS[kind] for kind in bench_modal.CPU_KINDS} == {make_campaign.DEFAULT_THREADS}
+
+
+def test_make_campaign_refuses_a_thread_count_below_one(make_campaign, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(tmp_path / "campaign"), "--threads", "0"])
+    with pytest.raises(SystemExit):
+        make_campaign.main()
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_a_campaign_leaves_out_only_the_instances_measured_to_take_the_container_down(
+        make_campaign, tmp_path, monkeypatch):
+    """Each instance left out is charged to the solver as a failure. Clarabel
+    ran out of 64 GB on these four; it solves several others with a PSD block
+    as large, so they run, in containers of that size."""
+    out_dir = tmp_path / "campaign"
+    monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(out_dir), "--families", ",".join(make_campaign.FAMILIES),
+                                      "--tols", "1e-4"])
+    make_campaign.main()
+
+    excluded = {}
+    for shard in json.loads((out_dir / "campaign.json").read_text()):
+        config = load_run_config(shard["config"])
+        (dataset,) = config.datasets
+        if dataset.exclude or config.exclude:
+            excluded[shard["solver_id"], shard["dataset"]] = sorted([*dataset.exclude, *config.exclude])
+        if shard["solver_id"].startswith("clarabel"):
+            assert shard["runner"] == ("cpu_big" if shard["family"] == "sdp" else "cpu"), shard["name"]
+    assert excluded == {("clarabel_1e-4", "sdplib"): ["equalG11", "equalG51", "maxG55"],
+                        ("clarabel_1e-4", "mittelmann_sdp"): ["G40mc"]}
 
 
 def test_two_different_shards_with_one_name_are_refused(make_campaign, tmp_path, monkeypatch):
     real = make_campaign.solver_variants
 
-    def clashing(family, tol, timeout):
+    def clashing(family, tol, timeout, threads):
         return [{**v, "id": "clash_1e-7", "settings": {**v["settings"], "tol_feas": tol}}
-                for v in real(family, tol, timeout) if v["solver"] == "clarabel"]
+                for v in real(family, tol, timeout, threads) if v["solver"] == "clarabel"]
 
     monkeypatch.setattr(make_campaign, "solver_variants", clashing)
     monkeypatch.setattr(sys, "argv", ["make_campaign.py", str(tmp_path / "campaign"), "--families", "qp",
@@ -1434,10 +1805,14 @@ def _general_settings(make_campaign, variant: dict, tol: float, timeout: float) 
     """``variant``'s settings with its tolerance tag written ``TAG``, its
     certificate knobs ``RULE(TAG)`` (checked to be the certificate rule's
     values at the tag) and its time limit ``LIMIT`` (checked to be the
-    family's budget)."""
+    family's budget). HiGHS's other tolerances, which a tag below their
+    default sets, are left out (checked to be the tag)."""
     certificate = make_campaign.certificate_settings(variant["solver"], tol)
     general = {}
     for key, value in variant["settings"].items():
+        if variant["solver"] == "highs" and key in make_campaign.HIGHS_SOLUTION_TOLERANCES:
+            assert value == tol < make_campaign.HIGHS_SOLUTION_TOLERANCES[key], (variant["id"], key)
+            continue
         if key in CAMPAIGN_TIME_LIMIT_KEYS:
             assert value == timeout, (variant["id"], key)
             value = "LIMIT"
@@ -1633,6 +2008,131 @@ def test_make_figures_use_run_marks_the_substituted_run(make_figures, tmp_path, 
     assert rows.loc["clarabel_1e-4", "run_time_seconds"] == pytest.approx(1.0)
     assert rows.loc["highs_1e-4", "label"] == "HiGHS"
     assert rows.loc["highs_1e-4", "source_run"] == "1e-4"
+
+
+def _run_figures(make_figures, monkeypatch, out: Path, *args) -> pd.DataFrame:
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(out), *args, "--no-size-lookup"])
+    make_figures.main()
+    summary = pd.read_csv(out / "geomean_summary.csv", dtype={"tol": str, "source_run": str})
+    return summary[summary["subset"] == "all"].set_index(["family", "tol", "solver_id"])
+
+
+def test_make_figures_names_the_problems_a_shard_never_reached(make_figures, tmp_path, monkeypatch, capsys):
+    """Every problem without a row is a failure, for a deliberate exclusion
+    and for a shard that stopped early or never had it alike; only an
+    exclusion is not reported with its count and names."""
+    from solver_benchmarks.analysis.derive import merge_runs
+
+    problems = ["a", "b", "c", "d"]
+
+    def shard(name, solver_id, solver, solved, **dataset):
+        run_dir = _write_run(tmp_path / name, [
+            _sized({"dataset": "sdplib", "problem": problem, "solver_id": solver_id, "status": status.OPTIMAL,
+                    "run_time_seconds": 1.0}) for problem in solved])
+        (run_dir / "manifest.json").write_text(json.dumps({"run_id": name, "config": {
+            "datasets": [{"name": "sdplib", "id": "sdplib", **dataset}],
+            "solvers": [{"id": solver_id, "solver": solver, "settings": {}}]}}))
+        return run_dir
+
+    merged = tmp_path / "merged"
+    merge_runs([shard("cvxopt", "cvxopt_1e-4", "cvxopt", problems),
+                # c and d are excluded; d has a shard of its own, which wrote no row
+                shard("clarabel", "clarabel_1e-6", "clarabel", ["a", "b"], exclude=["c", "d"]),
+                shard("clarabel_d", "clarabel_1e-6", "clarabel", [], include=["d"]),
+                # stopped after its first problem
+                shard("scs", "scs_cpu_1e-4", "scs", ["a"]),
+                # never given d, so `bench missing` does not list it
+                shard("sdpa", "sdpa_1e-4", "sdpa", ["a", "b", "c"], include=["a", "b", "c"])], merged)
+
+    out = tmp_path / "figs"
+    rows = _run_figures(make_figures, monkeypatch, out, f"sdp={merged}", "--verify-tol", "1e-3", "--tol-tag", "1e-4",
+                        "--use-run", "clarabel=1e-6")
+
+    err = capsys.readouterr().err
+    assert "scs_cpu_1e-4 has no row for 3 of the 4 problems" in err
+    assert "sdplib/b, sdplib/c, sdplib/d" in err
+    assert "clarabel_1e-6 has no row for 1 of the 4 problems" in err
+    assert "manifest does not exclude them: sdplib/d." in err
+    assert "sdpa_1e-4 has no row for 1 of the 4 problems" in err
+    assert f"`bench missing {merged}` lists those a shard planned" in err
+    assert "cvxopt_1e-4 has no row" not in err
+    # The scoring is the same for both kinds: all four problems count for every solver.
+    assert rows["failure_count"].to_dict() == {("sdp", "1e-4", "cvxopt_1e-4"): 0, ("sdp", "1e-4", "clarabel_1e-4"): 2,
+                                               ("sdp", "1e-4", "scs_cpu_1e-4"): 3, ("sdp", "1e-4", "sdpa_1e-4"): 1}
+    missing = pd.read_csv(out / "verification_summary.csv").set_index("solver_id")["missing"]
+    assert missing["scs_cpu_1e-4"] == 3 and missing["cvxopt_1e-4"] == 0
+
+
+def test_make_figures_counts_the_missing_rows_of_a_series_in_the_figure_it_is_shown_in(make_figures, tmp_path,
+                                                                                         monkeypatch, capsys):
+    rows = [_sized({"dataset": "lp", "problem": problem, "solver_id": solver_id, "status": status.OPTIMAL,
+                    "run_time_seconds": 1.0, **_residuals(1e-9)})
+            for solver_id, problems in (("piqp_1e-4", "abc"), ("clarabel_1e-6", "a")) for problem in problems]
+    run_dir = _verified_run(tmp_path / "run", rows)
+    _run_figures(make_figures, monkeypatch, tmp_path / "figs", f"lp={run_dir}", "--use-run", "clarabel=1e-6")
+
+    table = pd.read_csv(tmp_path / "figs" / "verification_summary.csv", dtype={"figure": str})
+    missing = {(row.solver_id, row.figure): row.missing for row in table.fillna({"figure": ""}).itertuples()}
+    # In its own 1e-6 figure clarabel is alone, so nothing is missing there.
+    assert missing == {("piqp_1e-4", ""): 0, ("clarabel_1e-6", ""): 0, ("clarabel_1e-6", "1e-4"): 2}
+    err = capsys.readouterr().err
+    assert "lp 1e-4: clarabel_1e-6 has no row for 2 of the 3 problems" in err and "lp 1e-6" not in err
+
+
+def _two_family_runs(tmp_path: Path) -> list[str]:
+    def run(family, solver_ids):
+        return f"{family}=" + str(_write_run(tmp_path / family, [
+            _sized({"dataset": family, "problem": "a", "solver_id": solver_id, "status": status.OPTIMAL,
+                    "run_time_seconds": 1.0}) for solver_id in solver_ids]))
+
+    return [run("lp", ["scs_cpu_1e-4", "highs_1e-7", "highs_1e-3"]), run("sdp", ["scs_cpu_1e-4", "sdpa_1e-6"])]
+
+
+def test_make_figures_use_run_falls_back_to_the_tightest_run_there_is(make_figures, tmp_path, monkeypatch, capsys):
+    rows = _run_figures(make_figures, monkeypatch, tmp_path / "figs", *_two_family_runs(tmp_path), "--tol-tag", "1e-4",
+                        "--use-run", "highs=1e-6", "--use-run", "sdpa=1e-6", "--use-run", "sdp:highs=1e-8",
+                        "--use-run", "cvxopt=1e-6")
+
+    # A solver of one family only is fine in a command that plots both.
+    assert rows["source_run"].to_dict() == {("lp", "1e-4", "scs_cpu_1e-4"): "1e-4", ("lp", "1e-4", "highs_1e-4"): "1e-7",
+                                            ("sdp", "1e-4", "scs_cpu_1e-4"): "1e-4", ("sdp", "1e-4", "sdpa_1e-4"): "1e-6"}
+    err = capsys.readouterr().err
+    assert "no highs_1e-6 run for --use-run highs=1e-6; using highs_1e-7" in err
+    assert "--use-run cvxopt=1e-6: no cvxopt run in lp, sdp" in err
+    assert "sdpa" not in err
+
+
+@pytest.mark.parametrize("use_run", [["lp:highs=1e-3", "highs=1e-7"], ["highs=1e-7", "lp:highs=1e-3"]])
+def test_make_figures_use_run_of_one_family_wins_wherever_it_is_given(make_figures, tmp_path, monkeypatch, use_run):
+    rows = _run_figures(make_figures, monkeypatch, tmp_path / "figs", *_two_family_runs(tmp_path), "--tol-tag", "1e-4",
+                        *(arg for value in use_run for arg in ("--use-run", value)))
+    assert rows["source_run"][("lp", "1e-4", "highs_1e-4")] == "1e-3"
+
+
+@pytest.mark.parametrize("use_run, message", [
+    ("higs=1e-7", "--use-run higs=1e-7: no higs run in lp, sdp"),
+    ("lp:higs=1e-7", "--use-run lp:higs=1e-7: no higs run in lp"),
+])
+def test_make_figures_refuses_a_use_run_solver_nobody_knows(make_figures, tmp_path, monkeypatch, use_run, message):
+    runs = _two_family_runs(tmp_path)
+    for plot in ("plot_profile", "plot_pair", "plot_geomean"):
+        monkeypatch.setattr(make_figures, plot, lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(tmp_path / "figs"), *runs, "--no-size-lookup",
+                                      "--use-run", use_run])
+    with pytest.raises(SystemExit, match=f"^{message}$"):
+        make_figures.main()
+    # Excluded on the same command line, it is not expected.
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--exclude-solver", "higs"])
+    make_figures.main()
+
+
+@pytest.mark.parametrize("args", [["lps=run"], ["lp=run", "--use-run", "lps:highs=1e-7"]])
+def test_make_figures_refuses_an_unknown_family(make_figures, tmp_path, monkeypatch, capsys, args):
+    # Its rows would have no time limit, so none would be late.
+    monkeypatch.setattr(sys, "argv", ["make_figures.py", str(tmp_path / "figs"), *args])
+    with pytest.raises(SystemExit):
+        make_figures.main()
+    assert "unknown family lps" in capsys.readouterr().err
 
 
 def _bar_order_run(run_dir: Path, solver_ids=("clarabel_1e-4", "piqp_1e-4", "highs_1e-4")) -> Path:
@@ -2247,6 +2747,10 @@ def test_campaign_solver_settings_are_accepted_by_the_installed_adapters(make_ca
         out.mkdir()
         result = solver_cls(dict(variant["settings"])).solve(problem, out)
         assert result.status == status.OPTIMAL, (variant["id"], result.status, result.info)
+        # The campaign's thread count goes to the adapters that can set it, and to no other.
+        threads = variant["settings"].get("threads")
+        assert result.info.get("threads") == threads, (variant["id"], result.info)
+        assert "threads_ignored" not in result.info, (variant["id"], result.info)
         ran.append(variant["id"])
     if not ran:
         pytest.skip(f"no CPU solver of the {family} campaign is installed")

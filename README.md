@@ -133,7 +133,7 @@ Current maintained adapters:
 | Mittelmann SDP | `mittelmann_sdp` | Cone/SDP | Mittelmann's SDP test set in SDPA-S sparse format; downloads from `plato.asu.edu`. The default subset is truss topology design (`trto3`, `buck3`), `rose13`, `cnhil8`, `biggs` and one maxcut relaxation (`G40mc`, a PSD block of order 2000); some take a minute or more. Each file's problem `min c'x` s.t. `sum_k x_k F_k - F_0` PSD is posed, as for SDPLIB. A plain `.dat-s` is preferred to a `.dat-s.gz` of the same name. |
 | SDPLIB | `sdplib` | Cone/SDP | Reads converted `.jld2` files (or original `.dat-s` files placed beside the archive); requires `h5py`. Problems are posed with the block structure the original SDPLIB files declare (several semidefinite blocks, and diagonal blocks as nonnegative rows); the converted files store each constraint as one matrix and record the structure apart, as `blockvec`. `dataset_options.subset: feasible` (default), `infeasible` (the four instances `infd1`, `infd2`, `infp1`, `infp2`) or `all`. `dataset_options.blocks: merged` poses each problem read from the archive as one semidefinite block of the full order instead, as results from before the loader gave the block-diagonal problems their declared blocks were produced (an original `.dat-s` file has no merged form). |
 | TSPLIB MaxCut SDP | `tsplib_sdp` | Cone/SDP | Goemans-Williamson MaxCut SDP relaxations of TSPLIB instances; supports EUC_2D/3D, MAN/MAX, GEO, ATT, and EXPLICIT weight types. A download is parsed before it is cached. |
-| DIMACS | `dimacs` | Cone | Reads SeDuMi-format `.mat` and `.mat.gz` and poses the file's dual, `maximize b'y` subject to `c - A'y in K*`, as `minimize -b'y`: rows in SeDuMi's order (free, linear, second-order, PSD), each PSD block as the scaled lower triangle of its symmetric part. The recorded objective is `-max b'y` of the SeDuMi pair: minus the challenge's published value for the instances published as `min c'x` (`nb`, `nql*`, `qssp*`, `truss*`, `sched*`, ...), and equal to it for `hamming_*` and `torus*`, which are published as the theta number or max-cut bound, the value `-max b'y`. `filtinf1`, the library's infeasible variant of `filter48_socp`, is recorded as expected infeasible. Rotated Lorentz cones are not yet supported. |
+| DIMACS | `dimacs` | Cone | Reads SeDuMi-format `.mat` and `.mat.gz` and poses the file's dual, `maximize b'y` subject to `c - A'y in K*`, as `minimize -b'y`: rows in SeDuMi's order (free, linear, second-order, PSD), each PSD block as the scaled lower triangle of its symmetric part. The recorded objective is `-max b'y` of the SeDuMi pair: minus the challenge's published value for the instances published as `min c'x` (`nb`, `nql*`, `qssp*`, `truss*`, `sched*`, ...), and equal to it for `hamming_*` and `torus*`, which are published as the theta number or max-cut bound, the value `-max b'y`. `filtinf1`, the library's infeasible variant of `filter48_socp`, is recorded as `unbounded`: as posed here it is primal feasible and dual infeasible, so only a dual-infeasibility certificate solves it. Rotated Lorentz cones are not yet supported. |
 | CBLIB | `cblib` | Cone | Downloads CBF files; the parser handles continuous linear (`L=`/`L+`/`L-`/`F`), second-order (`Q` and rotated `QR`), and exponential (`EXP`/`EXP*`) cone instances. Instances using other cone kinds (PSD, integer, etc.) are *hidden* from `list_problems()` by default; pass `dataset_options.include_unsupported=true` to surface them with `metadata["supported"]=False`. Listing reads only each file's header (the sections before the first coordinate section); a file that cannot be read is skipped with a warning, and a plain `.cbf` is preferred to a `.cbf.gz` of the same name. A maximisation is posed as the minimisation of minus its objective, with `original_obj_type: max` in the metadata. |
 | MPC QP Benchmark | `mpc_qpbenchmark` | QP | Downloads structured MPC QPs from `qpsolvers/mpc_qpbenchmark`, at a pinned commit (`MPC_QPBENCHMARK_REVISION`). `.npz` files are read without unpickling: an object array is accepted only as a `None` placeholder for a missing array. `P` may be the whole symmetric Hessian or one triangle of it, which is mirrored; a `P` that is neither is rejected, and so is a file whose arrays do not fit together (`P` not `n x n` for `n = len(q)`, `G` or `A` without `n` columns, `G` without `h` or `A` without `b`, a right-hand side or `lb`/`ub` of the wrong length), with an error naming the file and the array. |
 | LIBSVM-derived QP | `libsvm_qp` | QP | SVM dual or Markowitz portfolio QPs built from LIBSVM datasets; produces realistic ML/finance-shaped QPs absent from classical test sets. Problems are named `<kind>_<data set>` (`svm_dual_heart`). Without `subset` the dataset lists its six default data sets; another one is selected by naming its data set in `subset` (`subset: a1a`), and `include: [svm_dual_a1a]` alone is an error that says so. Preparing a problem named that way (from `include`, once the subset selects it) downloads its data set. |
@@ -1834,7 +1834,7 @@ fail at its `1e-8`. So the infeasibility knobs (SCS's `eps_infeas`, OSQP's
 verified, whatever a run sets them to. Campaigns instead ask each solver for
 its certificates no more loosely than the tag of its solutions: every variant
 `tools/make_campaign.py` writes requests exactly its tolerance tag in its
-solution knobs (HiGHS excepted, below), and sets every infeasibility knob
+solution knobs (`highs_1e-7` excepted, below), and sets every infeasibility knob
 its solver has to the tighter of the tag and the solver's own default, knob
 by knob (`CERTIFICATE_RULE` there; the last column of the table below); and
 a campaign's solutions and certificates are both verified at ten times the
@@ -1852,13 +1852,12 @@ they take the smaller, which keeps the residual part, the one verification
 checks, no looser than their `1e-4` default (they are the tag at every tag
 up to `1e-4`). HiGHS has no certificate knob of its own: its infeasibility
 verdicts use its primal and dual feasibility tolerances, which are also its
-solution tolerances, and its other tolerances stay at their `1e-7` default.
-So from the `1e-7` tag up HiGHS runs at its defaults, as one variant,
+solution tolerances.
+So from the `1e-7` tag up HiGHS runs at its default tolerances, as one variant,
 `highs_1e-7`, whatever the tag (one shard per dataset;
 `make_figures --use-run highs=1e-7` shows it in the other tolerances'
 figures, verified at ten times each figure's tolerance), and below `1e-7`
-as `highs_<tag>` with its feasibility tolerances at the tag (it then
-requests `1e-7`, its residual tolerances' default). CVXOPT's `feastol` is
+as `highs_<tag>` with every tolerance at the tag. CVXOPT's `feastol` is
 its certificate test and one of its solution tolerances: it is the tighter
 of the tag and its `1e-7` default, and `abstol` and `reltol` stay at the
 tag. SDPA has no such knob the adapter can set.
@@ -1979,7 +1978,11 @@ without solver ids that carry no tolerance tag), so a solver it leaves out
 never needs a requested tolerance. Its 1 % late rule applies after
 verification, and `verification_summary.csv` is counted after it: `late`
 counts the claims verification kept or promoted that the late rule then made
-failures, and `kept`, `promoted` and `unverified` leave them out. A figure
+failures, and `kept`, `promoted` and `unverified` leave them out. A problem a
+solver has no row for counts as a failure of that solver. When the manifest
+does not exclude it, because a shard stopped early or none had it, a warning
+names the solver and the problems and `missing` counts them: solve them before
+using the figure (`bench missing` lists those a shard planned). A figure
 compares solvers at one accuracy, so a series `--use-run` takes from another
 tolerance's run (an interior-point solver at its `1e-6` run in the `1e-4`
 figures) is verified at ten times the figure's tolerance tag, as the
@@ -2368,14 +2371,26 @@ as the adapter now does unless configured; earlier campaigns, `scs33_2026-09`
 among them, ran cuOpt with it off. A family picks which solvers run by
 problem class (ProxQP on the QP family, CVXOPT and SDPA on the SDP family),
 never by feasibility: the infeasible LPs run the LP family's solvers with the
-LP family's settings. `tests/test_tools.py` checks all of this on the
-generated settings.
+LP family's settings. Every CPU solver with a thread setting (Clarabel, HiGHS,
+PIQP, PDLP, SDPA and cpo3) runs on `--threads` threads, 4 by default: the count
+`tools/bench_modal.py` gives the solvers that OpenMP, MKL or a BLAS threads (SCS,
+QTQP and CVXOPT, where their builds are threaded). To run a campaign without it,
+export `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` with the
+same count. `tests/test_tools.py` checks all of this on the generated settings.
 
 Figures are drawn by `tools/make_figures.py OUT_DIR FAMILY=RUN_DIR ...`, for the families `qp`, `lp`,
 `sdp`, `lpbig` (the Mittelmann LP set), `infeas` (the infeasible Netlib LPs) and `infsdp` (SDPLIB's
-infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit). Its
-defaults reproduce the figures of the campaigns before `scs340_2026-12`; four options change what a
-figure shows:
+infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit).
+**Score campaign runs with it.** `make_campaign` gives the solvers the family's limit but sets
+`run.timeout_seconds` 60 s higher, so `bench summary`, `report`, `geomean` and `profile` count a solve
+returned up to 60 s late, which a solver that keeps to its limit cannot use; `make_figures` counts
+none later than 1.01 times the limit.
+
+Its defaults keep the problem sets and the layout of the campaigns before `scs340_2026-12`, but not
+every number: those campaigns also counted solves up to 60 s late, so their figures drawn again have
+up to 3 solves fewer per series (the harness commit in a campaign's `MANIFEST.md` draws them exactly;
+`scs33_2026-09` needs `--verify-tol` or `--tol-from-solver-id`). Four options change what a figure
+shows:
 
 - `--bar-order rank` orders each bar chart by verified solves, most first, then by shifted geometric
   mean (the default, `sgm`, orders by shifted geometric mean alone). A solver that solves more is then
@@ -2394,8 +2409,8 @@ figure shows:
 - `--lp-all` keeps, in the `lp` family, the five MIPLIB instances on the first published MIPLIB 2017
   benchmark list (v1) that the current list (v2) does not have: `n9-3`, `neos-3754224-navua`,
   `neos-5075914-elvire`, `rococoC11-011100` and `toll-like`. By default they are left out, so the family
-  is exactly the current list's instances and the LP figures of the campaigns before `scs340_2026-12`
-  (349 problems) reproduce. The SCS 3.4.0 benchmarks page counts all 354.
+  has the current list's instances only (349 problems, as in the campaigns before `scs340_2026-12`).
+  The SCS 3.4.0 benchmarks page counts all 354.
 
 | Campaign | Content |
 |---|---|
@@ -2548,6 +2563,7 @@ from solver_benchmarks.solvers.base import (
     IMPORT_ERRORS,
     SolverAdapter,
     finite_point,
+    loosest_tolerance,
     module_available,
     reported_objective,
     solver_import_failed,
@@ -2561,6 +2577,11 @@ class MySolverAdapter(SolverAdapter):
     @classmethod
     def is_available(cls) -> bool:
         return module_available("my_solver")
+
+    @classmethod
+    def requested_tolerance(cls, settings, *, problem_kind=None, is_lp=None, versions=None):
+        # The feasibility and gap tolerances of the solver, with its defaults.
+        return loosest_tolerance(dict(settings or {}), {"eps_abs": 1e-6, "eps_rel": 1e-6})
 
     def solve(self, problem: ProblemData, artifacts_dir: Path) -> SolverResult:
         try:
@@ -2733,11 +2754,10 @@ pytest -m "not network"
 `-m "not network"` leaves out the tests marked `network`. They download from
 external dataset hosts and fail offline or behind a proxy, so CI runs them only
 on the weekly schedule (`pytest -m network tests/test_dataset_downloads.py`).
-The tests marked `slow` take from about ten seconds to minutes: two read every
-member of the SDPLIB archive, and one has Clarabel look for an improving
-direction of two DIMACS problems. For a quick run, use
-`pytest -m "not network and not slow"`, as the CI matrix jobs do; the coverage
-job runs the slow tests on every pull request.
+The tests marked `slow` take from about ten seconds to minutes each. For a
+quick run, use `pytest -m "not network and not slow"`, as the CI matrix jobs do
+(every supported Python on Linux, and one on macOS); the coverage job runs the
+slow tests on every pull request.
 
 Most tests that need a solver skip when it is not installed; some runner,
 worker and PDLP tests need OSQP, SCS or OR-Tools installed and fail without

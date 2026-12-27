@@ -6,7 +6,7 @@ the shards can fan out across as many machines as there are shards. The
 output is a JSON spec consumed by tools/bench_modal.py; the same YAML
 configs can be run locally with ``bench run``.
 
-Usage: python tools/make_campaign.py OUT_DIR [--families qp,lp,sdp] [--tols 1e-4,1e-6]
+Usage: python tools/make_campaign.py OUT_DIR [--families qp,lp,sdp] [--tols 1e-4,1e-6] [--threads 4]
 
 Families: qp, lp, sdp, lpbig (the Mittelmann LP set) and infeas (the
 infeasible NETLIB LPs, with the LP solvers). Solver ids end in the tolerance
@@ -14,6 +14,13 @@ tag (``clarabel_1e-4``, ``clarabel_5e-5``), which is how tools/make_figures.py
 tells the tolerances apart; HiGHS's ends in the tolerance it requests, which
 is 1e-7 at every tag from 1e-7 up (``highs_1e-7``, one shard per dataset
 however many such tags; see ``solver_variants``).
+
+``--threads`` is the thread count of every CPU solver with a thread setting
+(``THREADED_SOLVERS``). The default is what tools/bench_modal.py gives the
+solvers threaded through OpenMP or a BLAS (the 4 cores of its CPU containers;
+its own ``--threads`` changes that), so that all run on equal terms. For a
+run without it, export ``OMP_NUM_THREADS``, ``MKL_NUM_THREADS`` and
+``OPENBLAS_NUM_THREADS`` with the same count.
 """
 
 from __future__ import annotations
@@ -103,9 +110,25 @@ class CertificateKnob(NamedTuple):
 # solver's.
 SCS_EPS_INFEAS_DEFAULT = 1e-7
 
-# HiGHS's default primal and dual feasibility tolerances (and every other
-# tolerance of its, checked on highspy 1.15.1 and 1.16.1).
+# HiGHS's default primal and dual feasibility tolerances (and those of its
+# other tests, below; checked on highspy 1.15.1 and 1.16.1).
 HIGHS_DEFAULT_TOLERANCE = 1e-7
+# The other tolerances HiGHS stops at, with their defaults. No certificate
+# rests on them, so they are not in CERTIFICATE_RULE; a tag below a default
+# sets it to the tag, so that highs_<tag> asks for its tag in every test.
+HIGHS_SOLUTION_TOLERANCES = {
+    "primal_residual_tolerance": HIGHS_DEFAULT_TOLERANCE,
+    "dual_residual_tolerance": HIGHS_DEFAULT_TOLERANCE,
+    "optimality_tolerance": HIGHS_DEFAULT_TOLERANCE,
+    "ipm_optimality_tolerance": 1e-8,
+}
+
+# The CPU solvers whose adapter has a thread setting; their variants get
+# --threads. OSQP and ProxQP are single-threaded. SCS, QTQP's MKL Pardiso and
+# CVXOPT take the count of the OpenMP, MKL and BLAS they are built on, which
+# the environment sets (module docstring), so ``threads`` would not reach them.
+THREADED_SOLVERS = frozenset({"clarabel", "highs", "piqp", "pdlp", "sdpa", "cpo3"})
+DEFAULT_THREADS = 4
 
 # The infeasibility (certificate) tolerances of each campaign solver. Every
 # variant sets each of them to the tighter of the variant's tag and the
@@ -202,8 +225,9 @@ def with_certificate_settings(variant: dict, tol: float) -> dict:
     return variant
 
 
-def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
-    """Solver settings at a common nominal tolerance ``tol``.
+def solver_variants(family: str, tol: float, timeout: float, threads: int = DEFAULT_THREADS) -> list[dict]:
+    """Solver settings at a common nominal tolerance ``tol``, on ``threads``
+    threads for every CPU solver with a thread setting (``THREADED_SOLVERS``).
 
     Every solver runs the same general settings on every problem, and none
     is told whether a problem is feasible: a user cannot know that in
@@ -223,7 +247,7 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
     tools/make_figures.py) verifies each solve against the harness's
     independent KKT residuals at 10 x the tolerance its settings request,
     for its solutions and its infeasibility certificates alike, which is
-    ``tol`` for every variant but HiGHS's (below). Every variant also asks
+    ``tol`` for every variant but ``highs_1e-7`` (below). Every variant also asks
     its solver for certificates at the tighter of ``tol`` and the solver's
     own default, knob by knob (``certificate_settings``,
     ``CERTIFICATE_RULE``, in every family), so it never asks for them looser
@@ -232,14 +256,13 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
 
     HiGHS has no certificate knob of its own: its infeasibility verdicts use
     its primal and dual feasibility tolerances, which are also its solution
-    tolerances, and its other tolerances stay at their 1e-7 default. Under
-    the rule it runs at its defaults at every tag from 1e-7 up, so there its
-    variant is ``highs_1e-7`` whatever ``tol``: one run, which
-    ``make_figures --use-run highs=1e-7`` shows in the other tolerances'
-    figures, verified at 10 x each figure's tolerance. Below 1e-7 it is
-    ``highs_<tag>``, with its feasibility tolerances at the tag; it then
-    requests 1e-7, its residual tolerances' default. Each variant's ``tol``
-    is the tolerance its id ends in.
+    tolerances. Under the rule it runs at its default tolerances at every tag
+    from 1e-7 up, so there its variant is ``highs_1e-7`` whatever ``tol``: one
+    run, which ``make_figures --use-run highs=1e-7`` shows in the other
+    tolerances' figures, verified at 10 x each figure's tolerance. Below 1e-7
+    it is ``highs_<tag>``, with every tolerance at the tag
+    (``HIGHS_SOLUTION_TOLERANCES`` for the others). Each variant's ``tol`` is
+    the tolerance its id ends in.
     """
     t = float(tol)
     tag = tolerance_tag(t)
@@ -253,8 +276,11 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
     variants = [
         {"id": f"scs_cpu_{tag}", "solver": "scs", "settings": dict(scs_common), "gpu": False},
         {"id": f"scs_cudss_{tag}", "solver": "scs", "settings": {**scs_common, "linear_solver": "cudss"}, "gpu": True},
+        # On SDPs in the 64 GB containers its exclusions were measured in
+        # (SOLVER_DATASET_EXCLUDE).
         {"id": f"clarabel_{tag}", "solver": "clarabel",
-         "settings": {"tol_feas": t, "tol_gap_abs": t, "tol_gap_rel": t, "time_limit": timeout}, "gpu": False},
+         "settings": {"tol_feas": t, "tol_gap_abs": t, "tol_gap_rel": t, "time_limit": timeout}, "gpu": False,
+         "runner": "cpu_big" if family == "sdp" else "cpu"},
     ]
     if family in ("qp", "lp"):
         variants += [
@@ -268,7 +294,9 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
             # Its feasibility tolerances come from the certificate rule
             # (CERTIFICATE_RULE), its id from the tolerance it requests.
             {"id": f"highs_{tolerance_tag(highs_tol)}", "tol": highs_tol, "solver": "highs",
-             "settings": {"time_limit": timeout}, "gpu": False},
+             "settings": {"time_limit": timeout,
+                          **{knob: t for knob, default in HIGHS_SOLUTION_TOLERANCES.items() if t < default}},
+             "gpu": False},
         ]
     if family == "qp":
         # ProxQP is a QP method; on pure LPs it declares feasible problems
@@ -325,20 +353,22 @@ def solver_variants(family: str, tol: float, timeout: float) -> list[dict]:
             {"id": f"sdpa_{tag}", "solver": "sdpa",
              "settings": {"eps_abs": t, "eps_rel": t, "time_limit": timeout}, "gpu": False},
         ]
+    for variant in variants:
+        if variant["solver"] in THREADED_SOLVERS:
+            variant["settings"]["threads"] = threads
     return [with_certificate_settings({"tol": t, **variant}, t) for variant in variants]
 
 
-# Instances a solver cannot attempt at all, counted as failures for it. Clarabel
-# forms a dense scaling block per PSD cone, which for a block of side >= 500 is
-# hundreds of GiB; the process dies rather than reporting a failure, taking the
-# rest of the shard with it.
-LARGE_PSD_BLOCKS = [
-    "equalG11", "equalG51", "maxG11", "maxG32", "maxG51", "maxG55", "maxG60",
-    "thetaG11", "thetaG51", "gpp500-1", "gpp500-2", "gpp500-3", "gpp500-4",
-    "mcp500-1", "mcp500-2", "mcp500-3", "mcp500-4", "qpG11", "qpG51",
-]
+# Instances left out of a solver's shards because they take the container
+# down, and the rest of the shard with it; they are counted as failures for
+# it. Measured, never inferred from a problem's size: Clarabel 0.11.1 ran out
+# of the 64 GB of a cpu_big container on each of these. Its other SDPLIB
+# instances with a PSD block of side 500 or more run: at its defaults it
+# solved six of them in 2 to 194 s (maxG11, maxG32, mcp500-1, mcp500-2, qpG11,
+# thetaG11: it decomposes sparse blocks), reached the time limit on nine and
+# aborted on maxG60, which costs that row only.
 SOLVER_DATASET_EXCLUDE = {
-    ("clarabel", "sdplib"): LARGE_PSD_BLOCKS,
+    ("clarabel", "sdplib"): ["equalG11", "equalG51", "maxG55"],
     ("clarabel", "mittelmann_sdp"): ["G40mc"],
 }
 
@@ -366,9 +396,14 @@ def main() -> None:
     ap.add_argument("out_dir", type=Path)
     ap.add_argument("--families", default="qp,lp,sdp")
     ap.add_argument("--tols", default="1e-4,1e-6")
+    ap.add_argument("--threads", type=int, default=DEFAULT_THREADS,
+                    help="thread count of every CPU solver with a thread setting (default %(default)s, the cores of "
+                         "bench_modal's CPU containers)")
     ap.add_argument("--only-solver", default=None, help="comma-separated substring filters on solver id")
     ap.add_argument("--only-dataset", default=None, help="substring filter on dataset id")
     args = ap.parse_args()
+    if args.threads < 1:
+        ap.error(f"--threads must be at least 1, got {args.threads}")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     shards = []
     written: dict[str, dict] = {}
@@ -378,7 +413,7 @@ def main() -> None:
             if args.only_dataset and args.only_dataset not in dataset["id"]:
                 continue
             for tol in (float(x) for x in args.tols.split(",")):
-                for variant in solver_variants(family, tol, timeout):
+                for variant in solver_variants(family, tol, timeout, args.threads):
                     if args.only_solver and not any(x in variant["id"] for x in args.only_solver.split(",")):
                         continue
                     cfg = shard_config(family, dataset, variant, timeout)

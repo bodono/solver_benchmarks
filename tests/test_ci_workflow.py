@@ -1,7 +1,7 @@
 """Keep .github/workflows/tests.yml in step with how the suite is organised.
 
 Tests marked ``slow`` take minutes (most read every member of the SDPLIB
-archive) and run in one job only, the coverage job, so the four matrix jobs
+archive) and run in one job only, the coverage job, so the matrix jobs
 stay well inside the per-test timeout and the slow tests still run, under
 coverage, on every pull request. Under coverage tracing they take two to
 three times longer, so each carries its own per-test timeout above the
@@ -142,29 +142,50 @@ def test_the_open_source_solver_list_covers_every_registered_solver():
     assert not {"gurobipy", "Mosek", "cplex"} & all_extra
 
 
-def _ci_pythons(job: str) -> list[str]:
-    setup = [step for step in WORKFLOW["jobs"][job]["steps"]
-             if step.get("uses", "").startswith("actions/setup-python")]
+# What packaging's markers see on each runner image.
+RUNNERS = {
+    "ubuntu-latest": {"sys_platform": "linux", "platform_system": "Linux", "platform_machine": "x86_64"},
+    "macos-latest": {"sys_platform": "darwin", "platform_system": "Darwin", "platform_machine": "arm64"},
+}
+
+
+def _cells(job: str) -> list[tuple[str, str]]:
+    """The (runner image, Python) of each cell of a job."""
+    spec = WORKFLOW["jobs"][job]
+    setup = [step for step in spec["steps"] if step.get("uses", "").startswith("actions/setup-python")]
     version = setup[0]["with"]["python-version"]
-    if version == "${{ matrix.python-version }}":
-        return WORKFLOW["jobs"][job]["strategy"]["matrix"]["python-version"]
-    return [version]
+    if version != "${{ matrix.python-version }}":
+        return [(spec["runs-on"], version)]
+    assert spec["runs-on"] == "${{ matrix.os }}"
+    matrix = spec["strategy"]["matrix"]
+    return ([(image, python) for image in matrix["os"] for python in matrix["python-version"]]
+            + [(cell["os"], cell["python-version"]) for cell in matrix["include"]])
+
+
+def test_the_suite_runs_on_macos_next_to_every_python_on_linux():
+    # Adapter bugs that only show with the macOS wheels went unseen while all CI ran on Linux.
+    assert _cells("tests") == [("ubuntu-latest", python) for python in ("3.11", "3.12", "3.13", "3.14")] + [
+        ("macos-latest", "3.13")]
+    # Branch protection may require the Linux checks by name ("Python 3.12").
+    tests = WORKFLOW["jobs"]["tests"]
+    assert tests["name"] == "Python ${{ matrix.python-version }}${{ matrix.suffix }}"
+    matrix = tests["strategy"]["matrix"]
+    assert "suffix" not in matrix and [cell["suffix"] for cell in matrix["include"]] == [" - macOS"]
 
 
 def test_every_open_source_solver_is_required_in_the_jobs_that_require_them():
-    # The jobs install the `all` extra on Linux: every open-source solver is
-    # installed there on every tested Python, so each one's skips fail.
+    # The jobs install the `all` extra on Linux and macOS: every open-source
+    # solver is installed there on every tested Python, so each one's skips fail.
     from conftest import OPEN_SOURCE_SOLVER_PACKAGES, solvers_installed_by_all_extra
     from packaging.markers import default_environment
 
     for job in ("tests", "coverage"):
-        assert WORKFLOW["jobs"][job]["runs-on"] == "ubuntu-latest"
         assert any('".[test,all]"' in run for run in _runs(job)), job
-        for python in _ci_pythons(job):
+        for image, python in _cells(job):
             env = {**default_environment(), "python_version": python,
-                   "python_full_version": f"{python}.0", "sys_platform": "linux",
-                   "platform_system": "Linux", "os_name": "posix"}
-            assert solvers_installed_by_all_extra(tuple(env.items())) == set(OPEN_SOURCE_SOLVER_PACKAGES), (job, python)
+                   "python_full_version": f"{python}.0", "os_name": "posix", **RUNNERS[image]}
+            assert solvers_installed_by_all_extra(tuple(env.items())) == set(OPEN_SOURCE_SOLVER_PACKAGES), (
+                job, image, python)
 
 
 def test_a_solver_the_all_extra_leaves_out_is_not_required():

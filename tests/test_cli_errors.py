@@ -186,8 +186,10 @@ def test_data_status_of_every_dataset_gives_each_only_the_options_it_takes(linke
         cli.main, ["data", "status", "--repo-root", str(linked_repo_root), "--option", "subset=all"]
     )
     assert result.exit_code == 0, result.output
-    rows = {line.split("\t")[0]: line.split("\t") for line in result.output.splitlines()}
-    assert set(rows) == set(dataset_registry.DATASETS) - {"miplib_lp_relaxation"} | {"miplib"}
+    lines = [line.split("\t") for line in result.output.splitlines()]
+    # One row per registered name: miplib and miplib_lp_relaxation share a loader.
+    assert [line[0] for line in lines] == dataset_registry.list_datasets()
+    rows = {line[0]: line for line in lines}
     # SDPLIB reads subset=all: the feasible problems and the four infeasible ones.
     assert rows["sdplib"][2] == "92"
     # Maros-Meszaros has no subset; NETLIB rejects the value and keeps its default.
