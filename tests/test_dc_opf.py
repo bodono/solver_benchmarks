@@ -578,6 +578,7 @@ def test_normalize_subset_accepts_comma_string_and_list():
 
 def test_download_keeps_a_name_with_parent_components_inside_the_folder(monkeypatch, tmp_path: Path):
     import io
+    import urllib.request
 
     from solver_benchmarks.datasets import dc_opf as module
 
@@ -585,21 +586,11 @@ def test_download_keeps_a_name_with_parent_components_inside_the_folder(monkeypa
     savemat(payload, {"mpc": TWO_BUS})
     urls = []
 
-    class _Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return payload.getvalue()
-
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _Response()
+        return io.BytesIO(payload.getvalue())
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     folder = tmp_path / "data" / "problem_classes" / "dc_opf_data" / "rev"
     folder.mkdir(parents=True)
 

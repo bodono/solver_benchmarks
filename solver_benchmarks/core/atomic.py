@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -10,6 +11,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
+
+# What fsync raises on a file system that does not support it. Any other error
+# (ENOSPC, EDQUOT, EIO) says that data did not reach the disk: NFS, for one,
+# may report a full disk or an exceeded quota there and nowhere else.
+_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP})
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -28,8 +34,9 @@ def atomic_write_stream(path: Path, write: Callable[[BinaryIO], object]) -> None
 
     ``write`` is called with the temporary file, open for binary writing,
     and writes the content to it, for instance with ``shutil.copyfileobj``
-    from another stream. If ``write`` raises, or the process is interrupted
-    (``KeyboardInterrupt`` included), the temporary file is removed and
+    from another stream. If ``write`` raises, the data cannot be written to
+    the disk (a full disk reported at ``fsync`` included), or the process is
+    interrupted (``KeyboardInterrupt`` included), the temporary file is removed and
     ``path`` is left as it was. The temporary file is named
     ``.<name>.<random>.tmp``, so a glob for ``path``'s suffix never matches it.
     A process killed without unwinding leaves it behind;
@@ -53,8 +60,9 @@ def atomic_write_stream(path: Path, write: Callable[[BinaryIO], object]) -> None
             # cannot leave the rename visible with a zero-length payload.
             try:
                 os.fsync(handle.fileno())
-            except OSError:
-                pass
+            except OSError as exc:
+                if exc.errno not in _FSYNC_UNSUPPORTED:
+                    raise
         if mode is not None:
             os.chmod(tmp_name, mode)
         try:

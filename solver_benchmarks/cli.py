@@ -50,6 +50,8 @@ from solver_benchmarks.core.config import (
 from solver_benchmarks.core.data_prepare import (
     data_prepare_command,
     run_with_prepare_command,
+    unlisted_files,
+    unlisted_files_message,
 )
 from solver_benchmarks.core.env_runner import MATRIX_RUNNER_PID_ENV, run_environment_matrix
 from solver_benchmarks.core.parent_watch import watch_parent
@@ -264,6 +266,9 @@ def data_prepare_cmd(
     except (RuntimeError, OSError, ValueError) as exc:
         # OSError covers failed downloads (urllib's HTTPError and URLError).
         raise click.ClickException(f"Preparing {dataset} failed: {exc}") from exc
+    files = unlisted_files(dataset_obj, problems, dataset_obj.list_problems()) if problems else {}
+    if files:
+        click.echo(f"warning: {unlisted_files_message(f'Dataset {dataset!r}', files)}", err=True)
     status = dataset_obj.data_status()
     marker = "available" if status.available else "missing"
     click.echo(f"{status.dataset}\t{marker}\t{status.problem_count}\t{status.message}")

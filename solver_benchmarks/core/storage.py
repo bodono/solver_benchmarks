@@ -126,24 +126,12 @@ def legacy_signature_aliases(manifest: dict[str, Any] | None) -> dict[str, str]:
     return aliases
 
 
-def _previous_solve_signatures(
-    previous_manifest: dict[str, Any] | None,
-) -> dict[tuple[str, str], str]:
-    if not previous_manifest:
-        return {}
-    config = previous_manifest.get("config")
-    if not isinstance(config, dict):
-        return {}
-    return manifest_solve_signatures(config)
-
-
 def _is_resume_compatible(
     record: dict[str, Any],
     *,
     current_signature: str,
     legacy_signature: str,
     legacy_aliases: dict[str, str],
-    previous_signature: str | None,
     selection_signature: str | None = None,
 ) -> bool:
     metadata = record.get("metadata")
@@ -155,7 +143,7 @@ def _is_resume_compatible(
                 recorded_signature in (current_signature, legacy_signature, selection_signature)
                 or legacy_aliases.get(recorded_signature) == current_signature
             )
-    return previous_signature == current_signature
+    return False
 
 
 def _is_unavailable_skip(record: dict[str, Any]) -> bool:
@@ -284,6 +272,7 @@ class ResultStore:
 
     @classmethod
     def create(cls, config: RunConfig, run_dir: str | Path | None = None) -> ResultStore:
+        existing = None
         if run_dir is None:
             run_id = make_run_id(config)
             base_run_id = run_id
@@ -319,6 +308,7 @@ class ResultStore:
             run_id = recorded if isinstance(recorded, str) and recorded else root.name
             root.mkdir(parents=True, exist_ok=True)
         store = cls(root, run_id)
+        store._sign_unsigned_rows(existing)
         store.write_manifest(config)
         return store
 
@@ -357,6 +347,40 @@ class ResultStore:
             return None
         return manifest
 
+    def _sign_unsigned_rows(self, manifest: dict[str, Any] | None) -> None:
+        """Give rows without a resume signature the one of ``manifest``'s config.
+
+        The first releases wrote none: only the manifest told the settings a
+        row was solved with, and this run is about to replace it. It may stop
+        before it has solved such a row again, and the next one would then
+        take the row for a result of the new settings. A row the manifest
+        says nothing about gets a signature no config has.
+        """
+        if not self.results_jsonl_path.exists():
+            return
+        with self.results_jsonl_path.open() as handle:
+            if all('"resume_signature"' in line for line in handle if line.strip()):
+                return
+        try:
+            signatures = manifest_solve_signatures((manifest or {}).get("config") or {})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            signatures = {}
+        lines = []
+        with self.results_jsonl_path.open() as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                    metadata = record.get("metadata") or {}
+                    if metadata.get("resume_signature") is None:
+                        key = (str(record.get("dataset", "")), str(record["solver_id"]))
+                        signature = signatures.get(key, "unknown")
+                        record["metadata"] = {**metadata, "resume_signature": signature}
+                        line = json.dumps(record, sort_keys=True) + "\n"
+                except (ValueError, KeyError, AttributeError):
+                    pass  # a torn or foreign line, which completed_keys skips
+                lines.append(line)
+        atomic_write_text(self.results_jsonl_path, "".join(lines))
+
     def write_manifest(self, config: RunConfig) -> None:
         manifest = {
             "run_id": self.run_id,
@@ -382,7 +406,10 @@ class ResultStore:
             manifest[LEGACY_SIGNATURES_KEY] = legacy_signature_aliases(existing)
         else:
             manifest[LEGACY_SIGNATURES_KEY] = {}
-        atomic_write_text(self.manifest_path, json.dumps(to_jsonable(manifest), indent=2))
+        # to_jsonable makes null of inf and nan, which suits results; a setting
+        # of .inf is written as Infinity, so that it does not read as unset.
+        record = {**to_jsonable(manifest), "config": manifest["config"]}
+        atomic_write_text(self.manifest_path, json.dumps(record, indent=2))
 
     def copy_source_config(self, config_path: str | Path, *, name: str = "run_config") -> Path:
         source = Path(config_path)
@@ -449,8 +476,8 @@ class ResultStore:
         config (``solve_signature(..., legacy=True)`` or
         ``legacy_selection=True``), or a legacy signature that
         ``previous_manifest`` maps to the current one (see
-        ``legacy_signature_aliases``). Legacy rows without an embedded
-        signature are checked against ``previous_manifest`` when available.
+        ``legacy_signature_aliases``). ``create`` has signed the rows that
+        carry none (see ``_sign_unsigned_rows``).
         An incompatible row of a dataset/solver pair the config still plans
         is superseded: it moves to results.superseded.jsonl once the next
         result for its key is written (``retire_replaced_rows``), or through
@@ -482,7 +509,6 @@ class ResultStore:
         selection_signatures = (
             solve_signatures(config, legacy_selection=True) if config is not None else {}
         )
-        previous_signatures = _previous_solve_signatures(previous_manifest)
         legacy_aliases = legacy_signature_aliases(previous_manifest)
         keys: set[tuple[str, str, str]] = set()
         # Replaced worker-error / unavailable-skip rows, and how often each
@@ -522,13 +548,11 @@ class ResultStore:
                     current_signature = current_signatures.get(signature_key)
                     if current_signature is None:
                         continue
-                    previous_signature = previous_signatures.get(signature_key)
                     if not _is_resume_compatible(
                         record,
                         current_signature=current_signature,
                         legacy_signature=legacy_signatures[signature_key],
                         legacy_aliases=legacy_aliases,
-                        previous_signature=previous_signature,
                         selection_signature=selection_signatures[signature_key],
                     ):
                         self._superseded_rows.setdefault(key, set()).add(line.strip())
@@ -597,6 +621,10 @@ class ResultStore:
     def has_pending_retry(self, dataset: str, problem: str, solver_id: str) -> bool:
         """Whether resume selected a failed attempt that must stay retryable."""
         return (dataset, problem, solver_id) in self._retry_rows
+
+    def superseded_keys(self) -> set[tuple[str, str, str]]:
+        """Keys that have only results solved under other settings."""
+        return set(self._superseded_rows)
 
     def retire_superseded_rows(self, keys: set[tuple[str, str, str]]) -> int:
         """Move superseded rows of already-complete ``keys`` out of results.jsonl.

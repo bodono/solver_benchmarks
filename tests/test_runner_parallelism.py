@@ -366,6 +366,52 @@ def test_an_interrupt_writes_results_that_finished_but_were_not_yet_written(
     assert leftover.stdout.strip() == ""
 
 
+def test_an_interrupt_while_the_solves_are_queued_stops_them(
+    monkeypatch, fake_worker, tmp_path: Path, repo_root: Path
+):
+    """The queue is cancelled and its threads are done when the interrupt
+    reaches the caller: nothing goes on solving after the run is over."""
+    import threading
+
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setitem(dataset_registry.DATASETS, "parallel_fixture", _ManyProblemDataset)
+    monkeypatch.setitem(solver_registry.SOLVERS, "parallel_stub", _StubSolverAdapter)
+    started: list[str] = []
+    stopping = threading.Event()
+
+    def worker(cmd, **kwargs):
+        started.append(json.loads(Path(cmd[-1]).read_text())["problem"])
+        stopping.wait(timeout=10)
+        return fake_worker(cmd, **kwargs)
+
+    class InterruptedExecutor(runner.ThreadPoolExecutor):
+        submitted = 0
+
+        def submit(self, *args, **kwargs):
+            self.submitted += 1
+            if self.submitted == 6:
+                raise KeyboardInterrupt
+            return super().submit(*args, **kwargs)
+
+    real_abort = runner._WORKERS.abort
+
+    def abort(prefix):
+        real_abort(prefix)
+        stopping.set()
+
+    monkeypatch.setattr(runner, "_run_subprocess", worker)
+    monkeypatch.setattr(runner, "ThreadPoolExecutor", InterruptedExecutor)
+    monkeypatch.setattr(runner._WORKERS, "abort", abort)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_benchmark(_parallel_config(tmp_path, 2), run_dir=tmp_path / "run", repo_root=repo_root)
+        assert not [thread for thread in threading.enumerate() if thread.name.startswith("bench-pool-")]
+        assert len(started) <= 2
+    finally:
+        stopping.set()
+
+
 def test_an_interrupt_while_a_result_is_written_still_writes_it(
     monkeypatch, fake_worker, tmp_path: Path, repo_root: Path
 ):

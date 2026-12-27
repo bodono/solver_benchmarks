@@ -255,7 +255,7 @@ def test_validate_gzip_payload_rejects_truncated_archive():
 
     import pytest
 
-    from solver_benchmarks.datasets.base import validate_gzip_payload
+    from solver_benchmarks.datasets.download import validate_gzip_payload
 
     full = _gzip.compress(b"hello world" * 100)
     # Drop the trailing CRC32+ISIZE (8 bytes) so the EOF marker is missing.
@@ -267,7 +267,7 @@ def test_validate_gzip_payload_rejects_truncated_archive():
 def test_validate_gzip_payload_accepts_well_formed_archive():
     import gzip as _gzip
 
-    from solver_benchmarks.datasets.base import validate_gzip_payload
+    from solver_benchmarks.datasets.download import validate_gzip_payload
 
     # No exception expected.
     validate_gzip_payload(_gzip.compress(b"hello"))
@@ -287,24 +287,7 @@ def test_cblib_download_does_not_atomically_commit_truncated_gzip(
     full = _gzip.compress(b"\n".join([b"VER", b"1", b"OBJSENSE", b"MIN"]))
     truncated = full[:-4]
 
-    class _FakeResponse:
-        def __init__(self, payload: bytes) -> None:
-            self._payload = payload
-
-        def read(self):
-            return self._payload
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda *args, **kwargs: _FakeResponse(truncated),
-    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(truncated))
     with pytest.raises((EOFError, OSError)):
         cblib_module.download_cblib_problem("never_committed", folder)
     # No file was written at the cache target.
@@ -348,6 +331,25 @@ def test_mpc_loader_clips_known_roundoff_bounds(name, row, repo_root):
     problem = dataset.load_problem(name)
     assert problem.qp["A"].getrow(row).nnz == 0
     assert problem.qp["u"][row] >= 0.0
+
+
+def test_mpc_loader_clips_only_roundoff_bounds_of_empty_rows(tmp_path: Path):
+    """The rule behind the test above, on a file that is always there: a row
+    ``0 <= -1e-17`` is read as ``0 <= 0``, one that no point satisfies stays
+    infeasible, and a row with entries keeps its bound."""
+    folder = tmp_path / "mpc_qpbenchmark_data"
+    folder.mkdir()
+    np.savez(
+        folder / "toy.npz",
+        P=np.eye(2),
+        q=np.zeros(2),
+        G=np.array([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]]),
+        h=np.array([-1.0e-17, -1.0e-3, -1.0e-17]),
+    )
+
+    problem = get_dataset("mpc_qpbenchmark")(data_root=tmp_path).load_problem("toy")
+
+    assert problem.qp["u"].tolist() == [0.0, -1.0e-3, -1.0e-17]
 
 
 def test_maros_meszaros_loader_normalizes_sentinel_bounds(tmp_path: Path):
@@ -1561,19 +1563,10 @@ def test_miplib_prepare_without_network_uses_the_local_instances(monkeypatch, tm
         empty.prepare_data()
 
 
-class _FakeResponse:
+class _FakeResponse(io.BytesIO):
     def __init__(self, body=b"", headers=None):
-        self._body = body
+        super().__init__(body)
         self.headers = headers or {}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def read(self):
-        return self._body
 
 
 def test_miplib_download_keeps_only_a_complete_gzip_payload(monkeypatch, tmp_path: Path):

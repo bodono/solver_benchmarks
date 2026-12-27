@@ -11,8 +11,8 @@ import pytest
 from solver_benchmarks.datasets import mps
 
 
-@pytest.mark.parametrize("index", [b"", b"<html>Service unavailable</html>"])
-def test_prepare_all_rejects_an_empty_index(monkeypatch, tmp_path, index):
+def test_prepare_all_rejects_an_index_without_instances(monkeypatch, tmp_path):
+    index = b"<html>Service unavailable</html>"
     monkeypatch.setattr(mps.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(index))
     downloads = []
     monkeypatch.setattr(mps, "_download_mittelmann_problem", lambda *a: downloads.append(a))

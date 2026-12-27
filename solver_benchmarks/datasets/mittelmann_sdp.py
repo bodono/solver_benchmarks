@@ -23,7 +23,6 @@ from __future__ import annotations
 import gzip
 import io
 import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -38,8 +37,8 @@ from .base import (
     atomic_write_bytes,
     group_problem_files,
     normalize_name_subset,
-    validate_gzip_payload,
 )
+from .download import prepare_each, read_url, validate_gzip_payload, warn_no_index
 
 MITTELMANN_SDP_BASE_URL = "https://plato.asu.edu/ftp/sdp"
 KOCVARA_SDP_BASE_URL = "https://web.mat.bham.ac.uk/kocvara/pennon/problems"
@@ -73,7 +72,8 @@ class MittelmannSDPDataset(Dataset):
             locally; ``"default"`` lists those of
             ``MITTELMANN_SDP_DEFAULT_SUBSET``. Preparation downloads the
             default subset unless names are given: there is no remote
-            enumeration since Mittelmann's site is a fixed collection.
+            enumeration since Mittelmann's site is a fixed collection,
+            and a request for all problems says so in a warning.
     """
 
     dataset_id = "mittelmann_sdp"
@@ -160,12 +160,10 @@ class MittelmannSDPDataset(Dataset):
             names = sorted(subset)
         else:
             names = list(MITTELMANN_SDP_DEFAULT_SUBSET)
-        # ``all_problems`` is treated the same as the default subset:
-        # Mittelmann's collection is curated, not enumerable.
-        del all_problems
+            if all_problems:
+                warn_no_index(self.dataset_id)
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            download_mittelmann_sdp_problem(name, self.folder)
+        prepare_each(names, lambda name: download_mittelmann_sdp_problem(name, self.folder))
 
 
 def download_mittelmann_sdp_problem(name: str, folder: Path) -> Path:
@@ -208,9 +206,8 @@ def _download_url_bytes_with_retries(
     last_error: BaseException | None = None
     for _ in range(attempts):
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as response:
-                return response.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            return read_url(url, timeout=timeout)
+        except urllib.error.URLError as exc:
             last_error = exc
     raise RuntimeError(f"Could not download {url!r}: {last_error}")
 

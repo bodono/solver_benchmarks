@@ -188,26 +188,42 @@ are prepared explicitly. The convention is:
   them are on disk and others are not, the run stops naming the missing ones
   instead of solving only the rest. For a dataset that cannot download its data
   (`cutest_qp`), the problems present are solved and the missing ones get a
-  warning naming the dataset's prepare command. Subset problems that
+  warning naming the dataset's prepare command. A problem whose file is on disk
+  but which the dataset does not list (CBLIB leaves out mixed-integer and
+  semidefinite instances and files it cannot read) is reported as that, with
+  the file's path: an error for a name in `include`, a warning for one in
+  `subset` (the run solves the others). Subset problems that
   `include` / `exclude` leave out are neither checked nor prepared. A name the
   dataset cannot have (a bundled dataset lists all it has, and a dataset with a
   name subset lists only those) fails the run with a suggestion, and says how
   to add it to the subset when it is outside it.
 - `bench run CONFIG --prepare-data` or `run.auto_prepare_data: true` prepares
   data implied by the config before solving. If `include` is set, those problem
-  names are prepared. If `dataset_options.subset: all` is set, the dataset's
-  full remote index is prepared. If the subset names problems, those are
-  prepared: a single name (a number such as `subset: 8790` included), a list
-  or a comma-separated string, for the datasets whose `subset` takes problem
+  names are prepared; when a run-level `include` applies to several datasets,
+  each name that none of them has yet is asked of them in turn until one
+  provides it. If `dataset_options.subset: all` is set, the same problems are
+  prepared as with `bench data prepare DATASET --all`. If the subset names
+  problems, those are prepared: a single name (a number such as
+  `subset: 8790` included), a list or a comma-separated string, for the datasets whose `subset` takes problem
   names (`qplib`, where a category such as `ccb`
   also works, `mpc_qpbenchmark`, `cutest_qp`, `cblib`, `mittelmann_sdp`,
   `tsplib_sdp`, `dc_opf` and `libsvm_qp`). Otherwise the dataset's small
   default subset is prepared. Requested problems that are already present are
   not requested again, and a failed preparation stops the run with an error
-  naming the dataset.
+  naming the dataset and each problem that failed.
 - `bench data prepare DATASET` downloads or extracts a small default subset.
 - `bench data prepare DATASET --problem NAME` prepares one or more named problems.
-- `bench data prepare DATASET --all` opts into the largest known source for that dataset.
+- `bench data prepare DATASET --all` prepares the dataset's full index. The
+  sources of `mittelmann_sdp`, `tsplib_sdp` and `libsvm_qp` have no index to
+  follow: for them it is the default subset, with a warning. An index that
+  names no problem (a maintenance page, say) is an error.
+- A problem that cannot be downloaded does not keep the others from being
+  prepared: the command goes on, then fails naming each problem that is
+  missing and why. A full disk stops it at once. An empty or damaged download
+  is never cached; one cut short is caught by the length the server announced
+  or by the end of the file format. LIBSVM text has no such end, so a body
+  without a final newline is refused, and so is one of the six default data
+  sets with too few rows.
 - Prepared files are cached under `problem_classes/<dataset>_data` or the
   dataset-specific cache directory and reused by later runs.
 
@@ -258,11 +274,11 @@ the official Challenge index and therefore depends on that external host.
 
 Mittelmann preparation accepts both bzip2-compressed MPS and NETLIB EMPS
 files. EMPS files are decoded in Python, with checksum validation, and the
-resulting MPS is checked with HiGHS before it is cached. Running preparation
-again also repairs EMPS files saved with an `.mps` suffix by older versions.
+resulting MPS is checked with HiGHS before it is cached. An EMPS file that an
+older version saved with an `.mps` suffix, on which every solve fails, is
+repaired by `bench data prepare mittelmann --problem NAME`; `--prepare-data`
+does not do it, as it leaves problems that are already there alone.
 Already cached standard MPS files are reused without a full validation parse.
-An empty remote index is an error for `mittelmann --all`; the default
-preparation command intentionally downloads only `qap15`.
 
 SDPLIB is different from the download-backed datasets above: the maintained
 adapter reads converted `.jld2` files, or extracts them from
@@ -329,10 +345,10 @@ index. MIPLIB `--all` follows the official MIPLIB 2017 benchmark v2 instance
 list, and `bench data prepare miplib --option max_size_mb=5` downloads only
 benchmark instances whose compressed `.mps.gz` file is at most 5 MB: an
 instance already on disk is sized there, and only the missing ones are asked
-for by HEAD request. When the benchmark index cannot be fetched but instances
-are on disk, those are used, with a warning. QPLIB `--all` uses
-`list_convex_qps.txt` from the data folder, else the one bundled in
-`problem_classes/qplib_data`.
+for by HEAD request. When the benchmark index cannot be fetched, or names no
+instance, but instances are on disk, those are used, with a warning. QPLIB
+`--all` uses `list_convex_qps.txt` from the data folder, else the one bundled
+in `problem_classes/qplib_data`.
 
 Benchmark runs can opt into preparation:
 
@@ -515,9 +531,10 @@ QTQP, and ECOS on QPs with an off-diagonal `P` (the adapter's dense
 factorization of `P`, part of `run_time_seconds`); and for CVXOPT, SDPA and
 SCS builds linked to a threaded BLAS (the PyPI wheels of those three bundle a
 serial OpenBLAS). With `run.parallelism` above one, solves that returned in
-time but whose post-solve KKT check (PSD cones) ran past the kill deadline
-were recorded as `time_limit` with no KKT record; they now keep their own
-status.
+time but whose post-solve KKT check (PSD cones) the extra threads slowed past
+the kill deadline were recorded as `time_limit` with no KKT record; at one
+thread that takes a PSD block of order about 5000 or more (see
+`run.timeout_seconds`).
 
 Comparing with runs recorded before the HiGHS, Gurobi, CPLEX and MOSEK
 adapters recorded infeasibility certificates: their infeasibility rows have
@@ -776,11 +793,12 @@ two time different things and must not be mixed: compare versions or solvers
 only within runs made with the warm-up, and do not combine new rows with
 archived ones (for instance the archived rows of other solvers on the docs
 benchmark pages) without re-running those. A row has
-`metadata.warmup.complete` true exactly when it was fully warmed. A resume
-with `run.warmup` changed is refused: when the run directory's manifest or rows
-were recorded with the other setting (a manifest written before the warm-up
-existed counts as `false`), `bench run` stops before solving or rewriting
-anything; resume with the same setting, or use a new run directory. The switch
+`metadata.warmup.complete` true exactly when it was fully warmed. A run into a
+directory with results recorded under the other `run.warmup` is refused, also
+with `resume: false`: when the directory's manifest or rows have the other
+setting (a manifest written before the warm-up existed counts as `false`),
+`bench run` and `bench env run` stop before solving or rewriting anything; use
+the same setting, or a new run directory. The switch
 is not part of the resume signature (like `run.parallelism`, it changes what
 the times include, not the solve).
 
@@ -831,8 +849,8 @@ solvers:
 ```
 
 Important fields (a key not listed here is rejected with a suggestion, as are
-unknown solver and dataset names; an empty section such as `run:` with nothing
-under it counts as empty). Numbers such as `1e-6` and `1.0e6` are read as floats,
+unknown solver and dataset names and a key given twice in one section; an empty
+section such as `run:` with nothing under it counts as empty). Numbers such as `1e-6` and `1.0e6` are read as floats,
 as YAML 1.2 and JSON read them:
 
 | Field | Meaning |
@@ -847,10 +865,10 @@ as YAML 1.2 and JSON read them:
 | `run.parallelism` | Number of concurrent subprocess solves. |
 | `run.resume` | If true, completed `(dataset, problem, solver_id)` triples whose solve settings match the config are not rerun (see [Running Benchmarks](#running-benchmarks)). If false, `bench run --run-dir` refuses a directory that already has results for the config's datasets and solvers. |
 | `run.max_worker_error_retries` | Maximum retries of a compatible `worker_error` result across resumes; default 2, 0 disables retries. Increase it to retry again after fixing a persistent failure. |
-| `run.timeout_seconds` | Default time limit per solve, in seconds; `0` or unset means none. The runner enforces it; it is not passed to the solver (set the solver's own time-limit setting for that). A worker still running after the limit plus a grace (equal to the limit, at least 5 s and at most 30 s), counted from the start of its solve, is killed: its time before the solve (start-up, loading the problem, the [warm-up](#warm-up)) does not count, while what the adapter does outside its own timer inside its solve (converting the problem, the residuals of the returned point) does, so an adapter whose untimed work takes longer than the grace can be killed before its solver's own limit. A worker that has not reached its solve by the limit plus the grace, counted from its launch, is killed then, so that a hang in loading or the warm-up is bounded. A killed worker's solve is recorded as `time_limit` with `run_time_seconds` equal to the limit. A solve that returns an optimal, inaccurate or infeasibility status after the limit is recorded as `time_limit` too, with the solver's status kept in `info.status_before_timeout` and its objective moved to `info.objective_before_timeout`. Every result returned after the limit, whatever its status, carries `info.exceeded_time_limit`, and the KKT verification never promotes it. A solver stopped by its own time limit returns slightly after that limit, so when its limit equals `timeout_seconds` its time-limit stops are over the limit and are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. |
+| `run.timeout_seconds` | Default time limit per solve, in seconds; `0` or unset means none. The runner enforces it; it is not passed to the solver (set the solver's own time-limit setting for that). A worker still running after the limit plus a grace (equal to the limit, at least 5 s and at most 30 s), counted from the start of its solve, is killed: its time before the solve (start-up, loading the problem, the [warm-up](#warm-up)) does not count, while what the adapter does outside its own timer inside its solve (converting the problem, the residuals of the returned point) does, so an adapter whose untimed work takes longer than the grace can be killed before its solver's own limit. A worker that has not reached its solve by the limit plus the grace, counted from its launch, is killed then, so that a hang in loading or the warm-up is bounded. A killed worker's solve is recorded as `time_limit` with `run_time_seconds` equal to the limit, and with `info.killed_in_residuals` if the harness was computing residuals at that point (the solver had then returned, so a longer limit may turn the row into a result). A solve that returns an optimal, inaccurate or infeasibility status after the limit is recorded as `time_limit` too, with the solver's status kept in `info.status_before_timeout` and its objective moved to `info.objective_before_timeout`. Every result returned after the limit, whatever its status, carries `info.exceeded_time_limit`, and the KKT verification never promotes it. A solver stopped by its own time limit returns slightly after that limit, so when its limit equals `timeout_seconds` its time-limit stops are over the limit and are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. |
 | `run.auto_prepare_data` | If true, prepare the missing requested data before listing and solving: the problems `include` names, else those `dataset_options.subset` names (for the datasets whose subset takes problem names), else the dataset's small default subset. Problems already present are not requested again, and a failed preparation stops the run with an error naming the dataset. The details are under [Supported Datasets](#supported-datasets). |
 | `run.fail_on_unsupported` | If true, an unsupported solver/problem combination fails the run instead of being recorded as `skipped_unsupported`: a problem kind the solver does not take, a problem the adapter reports it cannot take (the row is written, then the run stops), and a solver that is not installed (the run stops before solving anything). See [Supported Solvers](#supported-solvers). Default false. |
-| `run.warmup` | If true (the default), each worker warms up before the solve's timed region: it imports the solver's modules, warms the GPU for a GPU solve and solves a tiny problem of the same form with the same settings, so `run_time_seconds` leaves out the one-time cost of a process's first solve (see [Warm-up](#warm-up)). Set it to false only to measure that cost; rows recorded without it are not comparable with rows recorded with it. Recorded in each row as `metadata.warmup.enabled`; a resume with it changed is refused. |
+| `run.warmup` | If true (the default), each worker warms up before the solve's timed region: it imports the solver's modules, warms the GPU for a GPU solve and solves a tiny problem of the same form with the same settings, so `run_time_seconds` leaves out the one-time cost of a process's first solve (see [Warm-up](#warm-up)). Set it to false only to measure that cost; rows recorded without it are not comparable with rows recorded with it. Recorded in each row as `metadata.warmup.enabled`; a run into a directory with results recorded under the other setting is refused. |
 | `run.worker_memory_limit_mb` | Optional cap, in MiB, on the data segment of each solve's worker process (`RLIMIT_DATA`, set in the worker before it loads the problem). Linux enforces it: heap and anonymous `mmap` allocations count against it, the libraries a solver loads included. Where the cap cannot be set it is not applied: macOS 26 refuses any value below the process's virtual size (hundreds of GiB), and Windows has no `resource` module. The worker then writes one warning line to stderr and solves without it. Each row a worker ran records the outcome in `metadata.memory_limit`: `requested_mb`, `applied` (`null` if the worker left no record) and, when not applied, the `reason`. At the end of a run one warning (in `events.jsonl` and on the terminal) counts the run's solves without `applied: true`. A solve that exceeds the limit is normally recorded as `worker_error` (a solver that catches the failed allocation itself may report its own error status instead), so set the limit well above the largest problem's needs. Integer >= 1 and below 2^43; unset or null means no limit. |
 | `solvers[].id` | Unique label for this solver variant. Used in output paths, so two ids may not differ only in letter case. |
 | `solvers[].solver` | Solver adapter ID, e.g. `scs`, `qtqp`, `pdlp`. |
@@ -930,14 +948,16 @@ Every adapter refuses a setting it does not know, or a value it or its solver
 rejects, with a `SolverConfigError` (a `ValueError`) naming it, so a misspelled
 option cannot silently leave a solver on its defaults and a bad value is not
 scored as a solver failure. A rejected setting stops that solver id at the
-first solve that hits it: its remaining solves are not run and none of its
-solves is recorded (a `[bench] error:` line and an `error` event in
-`events.jsonl` say so), while the other solvers' solves run to completion.
+first solve that hits it: its remaining solves are not run, and neither that
+solve nor those running beside it are recorded (a `[bench] error:` line and an
+`error` event in `events.jsonl` say so), while the other solvers' solves run to
+completion.
 The run then exits with an error naming every rejected solver and writes no
 `results.parquet`; the error names the run directory to resume with
-`--run-dir`. `bench missing` lists the rejected solver's solves (rows it
-already had from other settings or an earlier release stay until a corrected
-config replaces them), a re-run with the same settings fails the same way
+`--run-dir`. `bench missing` lists the solves the rejected solver has no row for
+(rows already there, from earlier in the run when only some problems hit the
+setting or from an earlier run, stay until a corrected config replaces them), a
+re-run with the same settings fails the same way
 after one solve per rejected solver in a serial run (a few, up to about
 `run.parallelism`, in a parallel run), and a corrected config runs them. PIQP and PDLP report a rejected value as a status
 (`PIQP_INVALID_SETTINGS`, `TERMINATION_REASON_INVALID_PARAMETER`), which the
@@ -1019,7 +1039,8 @@ Behavior:
   `subset`, whole. An option that no listed dataset reads is an error.
 - Run-level `include` is used as a fallback only for datasets whose own
   `include` is unset, so per-dataset selections do not bleed across datasets.
-  Each of its names must match a problem in at least one of those datasets;
+  Each of its names must match a problem in at least one of those datasets (a
+  dataset without local data that none of them needs gets a warning);
   an entry's own `include` names must match in that dataset.
 - Run-level `exclude` is unioned with each entry's `exclude`.
 - Resume keys are `(dataset, problem, solver_id)` where `dataset` is the
@@ -1233,7 +1254,9 @@ triple is solved again, and at the end of the run the old rows whose
 replacements were written move from `results.jsonl` to
 `results.superseded.jsonl` in one rewrite, so reports only see results for the
 current settings. Until then, and after a crash that skips that step, both rows
-are in `results.jsonl`; the next resume moves the old one out. The superseded
+are in `results.jsonl`; the next resume moves the old one out. A row whose
+problem the config no longer selects has no replacement: it stays, reports count
+it, and the run warns about it. The superseded
 attempt's logs stay where its row points; the new attempt writes into a
 `rerun-N` subdirectory. Rows with `worker_error` are retried automatically
 when their solve settings match the current config, up to
@@ -1282,8 +1305,8 @@ bench run configs/my_run.yaml --run-dir results/<run_id>
 ```
 
 The resume key is exactly `(dataset, problem, solver_id)`. If you change solver
-settings but keep the same `id`, the old rows are superseded: every problem is
-solved again with the new settings and the old rows move to
+settings but keep the same `id`, the old rows are superseded: every problem the
+config selects is solved again with the new settings and its old rows move to
 `results.superseded.jsonl`. To compare the two settings, give the new variant a
 new `id`, such as `clarabel_tight` instead of reusing `clarabel_default`.
 
@@ -1297,8 +1320,9 @@ rows under that run id, not under the directory's new name. Without a readable
 manifest the directory's name is the run id.
 
 A run directory has one writer at a time: a run holds a lock on
-`<run_dir>/.bench.lock` until it ends, and a second `bench run` on the same
-directory fails at once, naming the process that holds it.
+`<run_dir>/.bench.lock` until it ends, and a second `bench run` or
+`bench env run` on the same directory fails at once, naming the process that
+holds it.
 
 A run that fails or is interrupted while planning its solves (a dataset
 without local data, a solver `run.fail_on_unsupported` does not let it skip,
@@ -1542,7 +1566,7 @@ Data-management commands:
 | Command | Arguments | Purpose |
 |---|---|---|
 | `bench data status [DATASET]` | `--repo-root PATH`, `--option key=value` | Report whether local data is available, how many problems are visible after options and generic filters, the data path, source, exact preparation command (with the `--repo-root` and `--option`s given) when one exists, and status message. Omit `DATASET` to check all datasets: each then gets only the `--option`s it reads, a dataset that rejects the value given is skipped with a note, and an option no dataset reads is an error. |
-| `bench data prepare DATASET` | `--repo-root PATH`, `--option key=value`, `--problem NAME`, `--all` default false | Download or prepare missing data for datasets that support automatic preparation. Repeat `--problem` for selected instances. Use `--all` only when you intentionally want every known remote problem. |
+| `bench data prepare DATASET` | `--repo-root PATH`, `--option key=value`, `--problem NAME`, `--all` default false | Download or prepare missing data for datasets that support automatic preparation. Repeat `--problem` for selected instances. Use `--all` only when you intentionally want every problem of the source's index. |
 
 Run and analysis commands:
 
@@ -1625,20 +1649,20 @@ Files:
 
 | File | Purpose |
 |---|---|
-| `manifest.json` | Run metadata, normalized config, config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
+| `manifest.json` | Run metadata, normalized config (an infinite setting is written as `Infinity`, which Python's `json` reads), config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
 | `run_config.yaml` / `run_config.json` | Exact source config file passed to `bench run`, copied into the run directory before solving. |
 | `events.jsonl` | Structured warnings/events, including unavailable solvers and unsupported combinations. |
 | `results.jsonl` | One JSON record per completed or skipped solve. Human-readable and append-friendly. |
 | `results.superseded.jsonl` | Rows a resume replaced because they were solved under other settings (see [Running Benchmarks](#running-benchmarks)). Only present after such a resume; analysis ignores it. |
-| `results.parquet` | Flattened results table for pandas/Arrow analysis, written when a run finishes; its presence marks a completed run. Columns whose values mix types across adapters (e.g. `info.raw_status`, an integer in Gurobi and CPLEX rows recorded by older versions, a string elsewhere) are stored as text. If it cannot be written, the error is logged to `events.jsonl` and `results.jsonl` remains the complete record. |
+| `results.parquet` | Flattened results table for pandas/Arrow analysis, written when a run finishes; its presence marks a completed run (for `bench env run`, one in which no environment failed). Columns whose values mix types across adapters (e.g. `info.raw_status`, an integer in Gurobi and CPLEX rows recorded by older versions, a string elsewhere) are stored as text. If it cannot be written, the error is logged to `events.jsonl` and `results.jsonl` remains the complete record. |
 | `payload.json` | Exact payload passed to the subprocess worker. |
 | `stdout.log` | Everything emitted to subprocess stdout during a solve. |
 | `stderr.log` | Everything emitted to subprocess stderr during a solve. |
 | `warmup.json` | The worker's [warm-up](#warm-up) progress (`running` and the part, then `done` and its record), which the runner reads when a worker ends without a result. Absent with `run.warmup: false`, and on a row solved again without the warm-up (the first worker's file is removed when the second starts; the row's `metadata.warmup.notes` say where it ended). |
-| `solve_start.json` | The wall-clock time at which the worker called the adapter's solve, which the runner reads at the worker's deadline so that the deadline counts from the start of the solve (see `run.timeout_seconds`). Absent when the worker ended before its solve; removed when a new worker starts in the directory. |
+| `solve_start.json` | The wall-clock time at which the worker called the adapter's solve, which the runner reads at the worker's deadline so that the deadline counts from the start of the solve (see `run.timeout_seconds`), and whether the harness was computing residuals half a second before the deadline. Absent when the worker ended before its solve; removed when a new worker starts in the directory. |
 | `memory_limit.json` | Only with `run.worker_memory_limit_mb`: whether the worker applied the cap, and if not why, which the runner records in the row as `metadata.memory_limit`. Removed when a new worker starts in the directory. |
 | `stdout.warmup_failure.log` / `stderr.warmup_failure.log` | Only when a worker ended inside its warm-up: that worker's output, kept before the solve runs again without the warm-up. |
-| `worker_result.json` | Raw worker output before aggregation. |
+| `worker_result.json` | Raw worker output before aggregation. Removed when a new worker starts in the directory. |
 | `result.json` | Per-solve result record matching `results.jsonl`. |
 | `trace.jsonl` | Iteration trace when the solver adapter exposes one. |
 
@@ -1646,7 +1670,7 @@ Files:
 
 Each solve runs in a subprocess. This gives:
 
-- Native solver crashes do not kill the main runner. The `worker_error` row of a worker that died names the signal (SIGKILL usually means out of memory) and quotes the last lines of its stderr.
+- Native solver crashes do not kill the main runner. The `worker_error` row of a worker that died names the signal (SIGKILL usually means out of memory) and quotes the last lines of its stderr. A worker that crashes or hangs after it has written its result (a library's exit handler, say) keeps that result, with how it ended in `info.unclean_exit`.
 - Timeouts are enforced per solve: the worker's whole process group is killed, so helper processes a solver started do not outlive it. Ctrl+C, or a SIGTERM or SIGHUP to `bench run` / `bench env run` (Slurm's `scancel`, `kill`, a CI job timeout, a closed terminal or dropped ssh session), kills the running workers too, and a parallel run keeps the results that had already finished; a SIGTERM exits with status 143, a SIGHUP with 129. Under `nohup` the SIGHUP stays ignored. A runner killed outright (SIGKILL, the out-of-memory killer) takes its workers with it on Linux; on other POSIX systems they exit within about a second, or, while the solver holds Python's interpreter lock in a long native call, as soon as it releases it. On Windows workers are not tied to the runner. A `bench env run` killed outright stops the current environment's `bench run` as a SIGTERM would (on POSIX systems; at once on Linux, within about a second elsewhere), and that run kills its workers.
 - Workers run the harness code `bench` itself runs: they start with `python -P` in the repository root (`--repo-root`, the data's location), so that directory is not on `sys.path`. When `bench` imports `solver_benchmarks` and `problem_classes` from a checkout or a `PYTHONPATH` directory (an editable install, `python -m` from a clone), those directories come first on the workers' `PYTHONPATH`; when it imports them from site-packages nothing is handed over, and the worker's interpreter finds the same site-packages. An inherited `PYTHONPATH` follows, without empty entries (which would mean the working directory) and with relative entries made absolute against the runner's working directory. A `solver_benchmarks` copy or a file named like a standard module (`json.py`) in the data root is not what runs.
 - Each worker has a private temporary directory (`TMPDIR`, `TEMP` and `TMP`) under the runner's own, removed with its contents once the worker's process group is gone, after a normal exit, a timeout or an interrupted run. A worker killed while it holds the decompressed copy of a `.mps.gz` file or a solver's scratch files leaves nothing behind. A runner killed outright (SIGKILL, the out-of-memory killer) cannot clean up: each live worker's `bench-worker-*` directory stays in the temporary directory and can be deleted by hand.

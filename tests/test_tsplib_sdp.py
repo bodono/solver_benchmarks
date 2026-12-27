@@ -11,6 +11,8 @@ the subset filter, and end-to-end solving.
 from __future__ import annotations
 
 import gzip
+import io
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -524,27 +526,13 @@ def test_subset_default_is_the_curated_default_subset(tmp_path: Path):
     assert names == ["gr17"]
 
 
-class _FakeResponse:
-    def __init__(self, body: bytes):
-        self.body = body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def read(self):
-        return self.body
-
-
 def test_download_refuses_a_body_that_is_not_a_tsplib_file(monkeypatch, tmp_path: Path):
     from solver_benchmarks.datasets import tsplib_sdp as module
 
     monkeypatch.setattr(
-        module.urllib.request,
+        urllib.request,
         "urlopen",
-        lambda url, timeout=None: _FakeResponse(b"<html><body>Sign in to continue</body></html>"),
+        lambda url, timeout=None: io.BytesIO(b"<html><body>Sign in to continue</body></html>"),
     )
     folder = tmp_path / "tsplib_data"
 
@@ -558,9 +546,9 @@ def test_download_caches_a_valid_tsplib_body(monkeypatch, tmp_path: Path):
     from solver_benchmarks.datasets import tsplib_sdp as module
 
     monkeypatch.setattr(
-        module.urllib.request,
+        urllib.request,
         "urlopen",
-        lambda url, timeout=None: _FakeResponse(TINY_EUC2D.encode()),
+        lambda url, timeout=None: io.BytesIO(TINY_EUC2D.encode()),
     )
     folder = tmp_path / "tsplib_data"
 
@@ -574,7 +562,7 @@ def test_download_refuses_a_tsplib_body_with_a_node_beyond_its_dimension(monkeyp
     from solver_benchmarks.datasets import tsplib_sdp as module
 
     body = TINY_EUC2D.replace("4 1.0 1.0", "9 1.0 1.0").encode()
-    monkeypatch.setattr(module.urllib.request, "urlopen", lambda url, timeout=None: _FakeResponse(body))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout=None: io.BytesIO(body))
     folder = tmp_path / "tsplib_data"
 
     with pytest.raises(RuntimeError, match="'tiny4' did not download as a TSPLIB file"):

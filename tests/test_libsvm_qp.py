@@ -8,6 +8,8 @@ download, and the registry registration.
 
 from __future__ import annotations
 
+import io
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -116,29 +118,64 @@ def test_read_libsvm_file_skips_blank_lines_and_comments(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def test_parse_libsvm_first_line_rejects_html_response():
-    """If the LIBSVM server returns an HTML error page, the first
-    line won't have a numeric label — we must surface that as a
-    ValueError before committing to the cache."""
-    from solver_benchmarks.datasets.libsvm_qp import _parse_libsvm_first_line
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (b"<html>\n<body>Not Found</body>\n</html>\n", "<html>"),
+        (b"\n# only a comment\n", "it has 0 rows"),
+        # Cut inside a token, and between two tokens of the last row.
+        (b"+1 1:0.5\n-1 1:0.1 2:", "does not end with a newline"),
+        (b"+1 1:0.5\n-1 1:0.1", "does not end with a newline"),
+        # Damaged after the first line.
+        (b"+1 1:0.5\n-1 1:\n", "could not convert"),
+    ],
+    ids=["html", "no-rows", "cut-in-a-token", "cut-between-tokens", "damaged"],
+)
+def test_a_body_that_is_not_a_whole_libsvm_file_is_not_cached(
+    monkeypatch, tmp_path: Path, body, reason
+):
+    from solver_benchmarks.datasets import libsvm_qp as module
 
-    body = b"<html>\n<body>Not Found</body>\n</html>\n"
-    with pytest.raises(ValueError, match="not a number"):
-        _parse_libsvm_first_line(body)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout=None: io.BytesIO(body))
+
+    with pytest.raises(RuntimeError, match="'a1a' did not download as a whole LIBSVM file") as failure:
+        module.download_libsvm_dataset("a1a", tmp_path)
+
+    assert reason in str(failure.value)
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_parse_libsvm_first_line_rejects_empty_body():
-    from solver_benchmarks.datasets.libsvm_qp import _parse_libsvm_first_line
+def test_a_default_data_set_cut_at_the_end_of_a_line_is_not_cached(
+    monkeypatch, tmp_path: Path, repo_root: Path
+):
+    """460 of the 768 rows of ``diabetes`` give a QP of the same size, with
+    other rows and another optimum: 200 rows are taken, evenly spaced."""
+    from solver_benchmarks.datasets import libsvm_qp as module
 
-    with pytest.raises(ValueError, match="empty"):
-        _parse_libsvm_first_line(b"\n# only a comment\n")
+    whole = (repo_root / "problem_classes/libsvm_data/diabetes.libsvm").read_bytes()
+    body = {"next": b"".join(whole.splitlines(keepends=True)[:460])}
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda url, timeout=None: io.BytesIO(body["next"])
+    )
+
+    with pytest.raises(RuntimeError, match="it has 460 rows, not 768"):
+        module.download_libsvm_dataset("diabetes", tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+    body["next"] = whole
+    assert module.download_libsvm_dataset("diabetes", tmp_path).read_bytes() == whole
 
 
-def test_parse_libsvm_first_line_accepts_valid_data():
-    from solver_benchmarks.datasets.libsvm_qp import _parse_libsvm_first_line
+def test_the_expected_rows_are_those_of_the_bundled_data_sets(repo_root: Path):
+    from solver_benchmarks.datasets.libsvm_qp import (
+        LIBSVM_DEFAULT_ROWS,
+        LIBSVM_DEFAULT_SUBSET,
+        read_libsvm_file,
+    )
 
-    # Should not raise.
-    _parse_libsvm_first_line(b"+1 1:0.5\n-1 2:1.0\n")
+    folder = repo_root / "problem_classes" / "libsvm_data"
+    rows = {name: read_libsvm_file(folder / f"{name}.libsvm")[1].size for name in LIBSVM_DEFAULT_SUBSET}
+    assert rows == LIBSVM_DEFAULT_ROWS
 
 
 # ---------------------------------------------------------------------------
@@ -545,24 +582,11 @@ def test_preparing_an_included_problem_downloads_its_data_set(monkeypatch, tmp_p
 
     urls = []
 
-    class _Response:
-        def __init__(self, body):
-            self.body = body
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return self.body
-
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _Response(b"+1 1:0.5 2:1.0\n-1 1:1.5\n")
+        return io.BytesIO(b"+1 1:0.5 2:1.0\n-1 1:1.5\n")
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     config = parse_run_config(
         {
             "run": {
@@ -582,20 +606,6 @@ def test_preparing_an_included_problem_downloads_its_data_set(monkeypatch, tmp_p
     assert [spec.name for spec in dataset.list_problems()] == ["svm_dual_a1a"]
 
 
-class _FakeResponse:
-    def __init__(self, body: bytes):
-        self.body = body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def read(self):
-        return self.body
-
-
 def test_download_keeps_a_name_with_parent_components_inside_the_folder(monkeypatch, tmp_path: Path):
     from solver_benchmarks.datasets import libsvm_qp as module
 
@@ -603,9 +613,9 @@ def test_download_keeps_a_name_with_parent_components_inside_the_folder(monkeypa
 
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _FakeResponse(b"+1 1:0.5 2:1\n-1 1:0.1\n")
+        return io.BytesIO(b"+1 1:0.5 2:1\n-1 1:0.1\n")
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     folder = tmp_path / "data" / "problem_classes" / "libsvm_data"
     folder.mkdir(parents=True)
 
@@ -624,9 +634,9 @@ def test_download_does_not_follow_a_url_given_as_the_name(monkeypatch, tmp_path:
 
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _FakeResponse(b"+1 1:0.5 2:1\n-1 1:0.1\n")
+        return io.BytesIO(b"+1 1:0.5 2:1\n-1 1:0.1\n" * 135)  # the 270 rows of ``heart``
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     folder = tmp_path / "libsvm_data"
     folder.mkdir()
 

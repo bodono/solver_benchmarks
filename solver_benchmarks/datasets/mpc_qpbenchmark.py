@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import pickle
-import urllib.request
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -16,6 +15,7 @@ from solver_benchmarks.core.problem import QP, ProblemData, ProblemSpec
 from solver_benchmarks.transforms.cones import INF_BOUND
 
 from .base import Dataset, atomic_write_bytes, normalize_name_subset
+from .download import index_names, prepare_each, read_url
 
 # The data are read from a fixed commit, as the DC OPF cases are, so that
 # two preparations at different times fetch the same problems under the
@@ -114,8 +114,7 @@ class MPCQPBenchmarkDataset(Dataset):
         else:
             names = list(MPC_QPBENCHMARK_DEFAULT_SUBSET)
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            download_mpc_qpbenchmark_problem(name, self.folder)
+        prepare_each(names, lambda name: download_mpc_qpbenchmark_problem(name, self.folder))
 
 
 def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
@@ -208,9 +207,9 @@ def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
 
 
 def mpc_qpbenchmark_remote_problem_names() -> list[str]:
-    with urllib.request.urlopen(MPC_QPBENCHMARK_API_URL, timeout=30) as response:
-        items = json.loads(response.read().decode("utf-8"))
-    return sorted(Path(item["name"]).stem for item in items if item["name"].endswith(".npz"))
+    items = json.loads(read_url(MPC_QPBENCHMARK_API_URL, timeout=30))
+    names = [Path(item["name"]).stem for item in items if item["name"].endswith(".npz")]
+    return index_names(names, "MPC qpbenchmark", ".npz")
 
 
 def download_mpc_qpbenchmark_problem(name: str, folder: Path) -> Path:
@@ -219,16 +218,14 @@ def download_mpc_qpbenchmark_problem(name: str, folder: Path) -> Path:
     if target.exists():
         return target
     folder.mkdir(parents=True, exist_ok=True)
-    url = f"{MPC_QPBENCHMARK_RAW_URL}/{stem}.npz"
-    with urllib.request.urlopen(url, timeout=60) as response:
-        content = response.read()
+    content = read_url(f"{MPC_QPBENCHMARK_RAW_URL}/{stem}.npz", timeout=60)
     # Validate that the server returned a real numpy archive before
     # committing to the cache; an HTML 404 page would otherwise silently
     # be saved as foo.npz and fail at parse time on subsequent runs.
     try:
         with np.load(BytesIO(content), allow_pickle=False) as probe:
             _ = list(probe.files)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, EOFError, zipfile.BadZipFile) as exc:
         raise RuntimeError(
             f"Could not download MPC qpbenchmark problem {name!r}: "
             f"response was not a valid .npz archive ({exc})"

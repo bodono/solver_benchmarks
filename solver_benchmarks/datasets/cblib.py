@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import gzip
-import re
-import urllib.error
-import urllib.request
 import warnings
 import zlib
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +20,13 @@ from .base import (
     filter_problem_specs_by_size,
     group_problem_files,
     normalize_name_subset,
+)
+from .download import (
+    linked_files,
+    prepare_each,
+    read_url,
+    remote_size,
+    remote_sizes,
     validate_gzip_payload,
 )
 
@@ -172,12 +175,13 @@ class CBLIBDataset(Dataset):
         all_problems: bool = False,
     ) -> None:
         max_size_mb = self.options.get("max_size_mb")
+        failures: list[RuntimeError] = []
         if all_problems:
             names = cblib_remote_problem_names()
             # CBLIB's index holds instances of several hundred MB compressed; with
             # max_size_mb only those under the cap are fetched (sizes by HEAD request).
             if max_size_mb is not None:
-                names = cblib_names_under_size(names, max_size_mb)
+                names, failures = cblib_names_under_size(names, max_size_mb)
         elif problem_names:
             names = list(problem_names)
         elif (subset := _normalize_subset(self.options.get("subset"))) is not None:
@@ -187,8 +191,7 @@ class CBLIBDataset(Dataset):
         else:
             names = list(CBLIB_DEFAULT_SUBSET)
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            download_cblib_problem(name, self.folder)
+        prepare_each(names, lambda name: download_cblib_problem(name, self.folder), failures)
 
 
 @dataclass(frozen=True)
@@ -199,35 +202,22 @@ class _Domain:
 
 
 def cblib_remote_problem_names() -> list[str]:
-    with urllib.request.urlopen(f"{CBLIB_BASE_URL}/", timeout=30) as response:
-        html = response.read().decode("utf-8", "replace")
-    filenames = re.findall(r'href="([^"]+\.cbf\.gz)"', html)
-    return sorted(_strip_cbf_suffix(filename) for filename in filenames)
+    page = read_url(f"{CBLIB_BASE_URL}/", timeout=30)
+    return [_strip_cbf_suffix(filename) for filename in linked_files(page, "CBLIB", ".cbf.gz")]
 
 
-def cblib_names_under_size(names: list[str], max_size_mb: float) -> list[str]:
+def cblib_names_under_size(
+    names: list[str], max_size_mb: float
+) -> tuple[list[str], list[RuntimeError]]:
+    """The names whose file is at most ``max_size_mb``, and the errors of those without a size."""
     threshold_bytes = float(max_size_mb) * 1.0e6
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        sizes = list(pool.map(cblib_remote_size_bytes, names))
-    return [name for name, size in zip(names, sizes, strict=True) if size <= threshold_bytes]
+    sizes, failures = remote_sizes(names, cblib_remote_size_bytes)
+    return [name for name, size in sizes.items() if size <= threshold_bytes], failures
 
 
 def cblib_remote_size_bytes(name: str) -> int:
     stem = _strip_cbf_suffix(Path(name).name)
-    request = urllib.request.Request(f"{CBLIB_BASE_URL}/{stem}.cbf.gz", method="HEAD")
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            content_length = response.headers.get("Content-Length")
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
-        raise RuntimeError(f"Could not fetch CBLIB size for {name!r}: {exc}") from exc
-    if content_length is None:
-        raise RuntimeError(f"CBLIB did not report a Content-Length for {name!r}")
-    try:
-        return int(content_length)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"CBLIB reported an invalid Content-Length for {name!r}: {content_length!r}"
-        ) from exc
+    return remote_size(f"{CBLIB_BASE_URL}/{stem}.cbf.gz", "CBLIB", name)
 
 
 def download_cblib_problem(name: str, folder: Path) -> Path:
@@ -235,13 +225,7 @@ def download_cblib_problem(name: str, folder: Path) -> Path:
     target = folder / f"{stem}.cbf.gz"
     if target.exists():
         return target
-    url = f"{CBLIB_BASE_URL}/{stem}.cbf.gz"
-    with urllib.request.urlopen(url, timeout=60) as response:
-        compressed = response.read()
-    # Validate the full gzip stream (header + CRC + EOF marker) before
-    # committing to the cache. A truncated tail would pass a peek-one-
-    # byte probe but blow up at parse time, and the atomic-write commit
-    # would then bake the corruption in for every subsequent run.
+    compressed = read_url(f"{CBLIB_BASE_URL}/{stem}.cbf.gz", timeout=60)
     validate_gzip_payload(compressed)
     folder.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(target, compressed)
@@ -419,7 +403,9 @@ def _parse_cbf(path: Path, *, build_matrix: bool) -> dict:
     """Parse a CBF file; with ``build_matrix=False``, its header only.
 
     The file is streamed line by line rather than read whole. Without the
-    matrix, reading stops at the first coordinate section.
+    matrix, reading stops at the first coordinate section. A file without
+    variables is an error: an empty or cut one would pass for a problem of
+    size zero, which some solvers call optimal.
     """
     lines = _Lines(_iter_cbf_lines(path))
     nvar = 0
@@ -488,10 +474,10 @@ def _parse_cbf(path: Path, *, build_matrix: bool) -> dict:
         else:
             raise UnsupportedCBFError(f"Unknown CBF section {section!r}")
 
+    if q is None:
+        raise ValueError("CBF file has no VAR section")
     _validate_domains(var_domains)
     _validate_domains(con_domains)
-    if q is None:
-        q = np.zeros(nvar)
     if b is None:
         b = np.zeros(ncon)
     matrix = (

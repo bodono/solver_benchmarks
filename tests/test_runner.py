@@ -1,7 +1,9 @@
+import io
 import json
 import math
 import re
 import sys
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +13,11 @@ from conftest import FakeWorker
 
 from solver_benchmarks.analysis.load import load_results
 from solver_benchmarks.cli import main
-from solver_benchmarks.core.config import parse_environment_run_config, parse_run_config
+from solver_benchmarks.core.config import (
+    parse_environment_run_config,
+    parse_run_config,
+    solve_signature,
+)
 from solver_benchmarks.core.env_runner import run_environment_matrix
 from solver_benchmarks.core.problem import CONE, QP, ProblemSpec
 from solver_benchmarks.core.result import ProblemResult
@@ -252,7 +258,9 @@ def test_resume_supersedes_legacy_rows_when_solver_settings_change(
         json.loads(line)
         for line in (store.run_dir / "results.superseded.jsonl").read_text().splitlines()
     ]
-    assert len(superseded) == 1 and "resume_signature" not in superseded[0]["metadata"]
+    assert [row["metadata"]["resume_signature"] for row in superseded] == [
+        solve_signature(config1, config1.datasets[0], config1.solvers[0])
+    ]
 
 
 @pytest.mark.parametrize("parallelism", [1, 2])
@@ -1599,6 +1607,7 @@ def test_environment_matrix_runs_current_python_and_preserves_manifest(tmp_path:
     df = load_results(run_dir, verify=False)
     manifest = json.loads((run_dir / "manifest.json").read_text())
 
+    assert (run_dir / "results.parquet").exists()
     assert set(df["solver_id"]) == {"scs_current_a", "scs_current_b"}
     assert set(df["metadata.environment_id"]) == {"current_a", "current_b"}
     assert set(df["status"]) == {"optimal"}
@@ -2714,21 +2723,11 @@ def test_a_libsvm_include_outside_the_default_six_says_how_to_select_it(
     urls: list[str] = []
     monkeypatch.setattr(runner, "_run_subprocess", _fake_worker(calls=calls))
 
-    class _Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return b"+1 1:0.5\n-1 1:1.5\n"
-
     def fake_urlopen(url, timeout=None):
         urls.append(url)
-        return _Response()
+        return io.BytesIO(b"+1 1:0.5\n-1 1:1.5\n")
 
-    monkeypatch.setattr(libsvm_module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     folder = tmp_path / "data" / "libsvm_data"
     folder.mkdir(parents=True)
     (folder / "heart.libsvm").write_text("+1 1:0.5\n-1 1:1.5\n")

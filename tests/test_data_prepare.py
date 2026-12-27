@@ -7,6 +7,10 @@ exercised them only via the missing-data run-message path.
 
 from __future__ import annotations
 
+import gzip
+import json
+from pathlib import Path
+
 import pytest
 
 from solver_benchmarks.core.config import DatasetConfig, parse_run_config
@@ -228,6 +232,108 @@ def test_auto_prepare_skips_problems_already_present(monkeypatch, tmp_path, repo
     assert calls == [["b"]]
 
 
+@pytest.mark.parametrize("auto_prepare", [False, True])
+def test_a_run_include_over_two_datasets_with_local_data_runs(
+    monkeypatch, tmp_path, repo_root, auto_prepare
+):
+    """Each name has to be in one of the datasets: Kennington is not asked for afiro."""
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setattr(runner, "_run_subprocess", _no_worker)
+    config = parse_run_config(
+        {"run": {"include": ["afiro", "ken-07"], "auto_prepare_data": auto_prepare},
+         "datasets": ["netlib", "kennington"],
+         "solvers": [{"id": "scs", "solver": "scs"}]}
+    )
+    store = runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    rows = [json.loads(line) for line in store.results_jsonl_path.read_text().splitlines()]
+    assert sorted((row["dataset"], row["problem"]) for row in rows) == [
+        ("kennington", "ken-07"), ("netlib", "afiro"),
+    ]
+
+
+def _two_downloads(monkeypatch, *, remote: dict[str, set[str]], local: dict[str, set[str]]):
+    """Two datasets that download problems by name and list only what is
+    local; returns the ``(dataset, name)`` pairs asked for."""
+    from solver_benchmarks.core.problem import QP, ProblemSpec
+    from solver_benchmarks.datasets import registry as dataset_registry
+    from solver_benchmarks.datasets.base import Dataset
+
+    asked = []
+
+    def make(name: str):
+        class Remote(Dataset):
+            dataset_id = name
+            description = name
+            automatic_download = True
+            data_dir = Path("nowhere")
+
+            def list_problems(self):
+                return [ProblemSpec(dataset_id=name, name=p, kind=QP) for p in sorted(local[name])]
+
+            def load_problem(self, problem):
+                raise AssertionError
+
+            def prepare_data(self, problem_names=None, *, all_problems=False):
+                for problem in problem_names:
+                    asked.append((name, problem))
+                    if problem not in remote[name]:
+                        raise RuntimeError(f"HTTP Error 404: {problem}")
+                    local[name].add(problem)
+
+        return Remote
+
+    for name in remote:
+        monkeypatch.setitem(dataset_registry.DATASETS, name, make(name))
+    return asked
+
+
+def _two_download_config(**run):
+    return parse_run_config(
+        {"run": run, "datasets": ["remote_a", "remote_b"], "solvers": [{"id": "scs", "solver": "scs"}]}
+    )
+
+
+def test_auto_prepare_asks_each_dataset_until_one_has_the_problem(monkeypatch, tmp_path, repo_root):
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setattr(runner, "_run_subprocess", _no_worker)
+    remote = {"remote_a": {"a1"}, "remote_b": {"b1", "b2"}}
+    local = {"remote_a": set(), "remote_b": {"b2"}}
+    asked = _two_downloads(monkeypatch, remote=remote, local=local)
+    config = _two_download_config(include=["a1", "b1", "b2"], auto_prepare_data=True)
+    store = runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    assert asked == [("remote_a", "a1"), ("remote_a", "b1"), ("remote_b", "b1")]
+    assert len(store.results_jsonl_path.read_text().splitlines()) == 3
+
+    # A name that none of them has is the error, with each dataset's reason.
+    config = _two_download_config(include=["a1", "nowhere"], auto_prepare_data=True)
+    with pytest.raises(RuntimeError) as raised:
+        runner.run_benchmark(config, run_dir=tmp_path / "run2", repo_root=repo_root)
+    assert str(raised.value).count("HTTP Error 404: nowhere") == 2
+    assert "'remote_a'" in str(raised.value) and "'remote_b'" in str(raised.value)
+
+
+def test_a_dataset_without_data_that_the_run_include_does_not_need_is_a_warning(
+    monkeypatch, tmp_path, repo_root
+):
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setattr(runner, "_run_subprocess", _no_worker)
+    asked = _two_downloads(
+        monkeypatch, remote={"remote_a": set(), "remote_b": set()},
+        local={"remote_a": {"a1"}, "remote_b": set()},
+    )
+    for auto_prepare in (False, True):
+        config = _two_download_config(include=["a1"], auto_prepare_data=auto_prepare)
+        store = runner.run_benchmark(
+            config, run_dir=tmp_path / f"run_{auto_prepare}", repo_root=repo_root
+        )
+        assert len(store.results_jsonl_path.read_text().splitlines()) == 1
+        assert "'remote_b' has no local data" in store.events_path.read_text()
+    assert asked == []
+
+
 def test_auto_prepare_failure_is_a_clear_error(monkeypatch, tmp_path, repo_root):
     from solver_benchmarks.core import runner
 
@@ -243,3 +349,132 @@ def _no_worker(cmd, **kwargs):
     from conftest import FakeWorker
 
     return FakeWorker()(cmd, **kwargs)
+
+
+# --- problems whose file is on disk but which the dataset does not list ----------------
+
+_LP_CBF = "VER\n1\n\nOBJSENSE\nMIN\n\nVAR\n1 1\nL+ 1\n\nOBJACOORD\n1\n0 1.0\n"
+_PSD_CBF = "VER\n1\n\nOBJSENSE\nMIN\n\nPSDVAR\n1\n2\n"
+
+
+@pytest.fixture
+def no_downloads(monkeypatch):
+    """Fail on any request, instead of sending it."""
+    import urllib.request
+
+    def refuse(request, *args, **kwargs):
+        raise AssertionError(f"unexpected download: {request}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+
+
+def _cblib_config(tmp_path, **run):
+    folder = tmp_path / "data" / "cblib_data"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, text in (("good", _LP_CBF), ("semidefinite", _PSD_CBF)):
+        (folder / f"{name}.cbf.gz").write_bytes(gzip.compress(text.encode()))
+    options = {"data_root": str(tmp_path / "data"), **run.pop("dataset_options", {})}
+    return parse_run_config(
+        {"run": {"dataset": "cblib", "dataset_options": options, **run},
+         "solvers": [{"id": "scs", "solver": "scs"}]}
+    )
+
+
+@pytest.mark.parametrize("auto_prepare", [False, True])
+@pytest.mark.parametrize("include", [["semidefinite"], ["good", "semidefinite"]])
+def test_a_problem_whose_file_is_there_but_not_listed_is_not_called_missing(
+    no_downloads, monkeypatch, tmp_path, repo_root, include, auto_prepare
+):
+    """CBLIB does not take semidefinite instances. The error advised
+    preparing the file that is there, which changes nothing."""
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setattr(runner, "_run_subprocess", _no_worker)
+    config = _cblib_config(tmp_path, include=include, auto_prepare_data=auto_prepare)
+    with pytest.raises(RuntimeError) as raised:
+        runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    message = str(raised.value)
+    assert "does not list 'semidefinite', although" in message and "semidefinite.cbf.gz is there" in message
+    assert "bench data prepare" not in message and "good" not in message
+
+
+def test_a_shared_include_name_one_dataset_leaves_out_is_not_only_a_failed_download(
+    no_downloads, monkeypatch, tmp_path, repo_root
+):
+    """Preparation goes on to ask the other dataset, which does not have it
+    either; the file that is there is the useful part of the answer."""
+    from solver_benchmarks.core import runner
+
+    _cblib_config(tmp_path)
+    _two_downloads(monkeypatch, remote={"remote_a": set()}, local={"remote_a": set()})
+    config = parse_run_config(
+        {"run": {"include": ["semidefinite"], "auto_prepare_data": True},
+         "datasets": [
+             "remote_a", {"name": "cblib", "dataset_options": {"data_root": str(tmp_path / "data")}}
+         ],
+         "solvers": [{"id": "scs", "solver": "scs"}]}
+    )
+    with pytest.raises(RuntimeError) as raised:
+        runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    assert "HTTP Error 404: semidefinite" in str(raised.value)
+    assert "'cblib' does not list 'semidefinite', although" in str(raised.value)
+
+
+def test_a_missing_problem_beside_an_unlisted_one_still_gets_its_command(
+    no_downloads, tmp_path, repo_root
+):
+    from solver_benchmarks.core import runner
+
+    config = _cblib_config(tmp_path, include=["good", "semidefinite", "remote"])
+    with pytest.raises(RuntimeError) as raised:
+        runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    message = str(raised.value)
+    assert "does not list 'semidefinite'" in message
+    assert "requested problem 'remote'" in message
+    assert "--problem remote" in message and "--problem semidefinite" not in message
+
+
+def test_a_subset_name_whose_file_is_not_listed_is_a_warning(
+    no_downloads, monkeypatch, tmp_path, repo_root
+):
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setattr(runner, "_run_subprocess", _no_worker)
+    for index, (filters, warned) in enumerate((({}, True), ({"exclude": ["semidefinite"]}, False))):
+        config = _cblib_config(
+            tmp_path, dataset_options={"subset": "good,semidefinite"}, **filters
+        )
+        store = runner.run_benchmark(config, run_dir=tmp_path / f"run{index}", repo_root=repo_root)
+        assert len(store.results_jsonl_path.read_text().splitlines()) == 1
+        assert ("does not list 'semidefinite'" in store.events_path.read_text()) is warned
+
+
+def test_data_prepare_says_when_the_dataset_does_not_list_the_problem(no_downloads, tmp_path):
+    from click.testing import CliRunner
+
+    from solver_benchmarks.cli import main
+
+    _cblib_config(tmp_path)
+    command = ["data", "prepare", "cblib", "--option", f"data_root={tmp_path / 'data'}", "--problem"]
+    result = CliRunner().invoke(main, [*command, "semidefinite"])
+    assert result.exit_code == 0, result.output
+    assert "does not list 'semidefinite', although" in result.stderr
+    result = CliRunner().invoke(main, [*command, "good"])
+    assert result.exit_code == 0 and "does not list" not in result.stderr
+
+
+def test_unlisted_files_knows_the_names_a_dataset_lists_a_file_under(tmp_path):
+    """libsvm_qp lists the data set a1a as svm_dual_a1a; another problem's
+    file may start with the name asked for."""
+    from solver_benchmarks.core.data_prepare import unlisted_files
+    from solver_benchmarks.datasets import get_dataset
+
+    folder = tmp_path / "libsvm_data"
+    folder.mkdir()
+    for name in ("a1a.libsvm", "a1a.libsvm.gz", "heart.scaled.libsvm", "sonar.libsvm"):
+        (folder / name).write_text("+1 1:0.5\n-1 1:1.5\n")
+    dataset = get_dataset("libsvm_qp")(data_root=str(tmp_path), subset="a1a,heart.scaled")
+    listed = dataset.list_problems()
+    assert len(listed) == 2
+    assert unlisted_files(dataset, ["a1a", "heart", "absent"], listed) == {}
+    assert unlisted_files(dataset, ["sonar"], listed) == {"sonar": folder / "sonar.libsvm"}
