@@ -607,6 +607,10 @@ def _check_setting_values(settings: dict, translated: dict) -> None:
     for key, value in settings.items():
         if key in _SETTING_RANGES:
             description, test = _SETTING_RANGES[key]
+            # The builds with ``restart`` take alpha = 2 together with it; a
+            # release refuses ``restart`` itself.
+            if key == "alpha" and settings.get("restart") and _is_number(value) and value == 2:
+                continue
             if not test(value):
                 source = " (set from an alias)" if key in translated else ""
                 raise SolverConfigError(

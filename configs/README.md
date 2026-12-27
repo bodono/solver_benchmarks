@@ -46,9 +46,8 @@ can be reproduced, but they will not run with the released packages:
   `worker_error`, retried on resume up to `run.max_worker_error_retries`
   times.
 
-Each header says exactly what its config needs, and names an arm that cannot
-run even then. Build or install that, then run the config as usual with
-`bench run`.
+Each header says exactly what its config needs. Build or install that, then
+run the config as usual with `bench run`.
 
 `tests/test_bundled_configs.py` runs every solver variant in the maintained
 configs on a one-variable LP with the installed solvers. It fails when a

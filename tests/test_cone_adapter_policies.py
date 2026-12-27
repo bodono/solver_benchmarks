@@ -1175,6 +1175,20 @@ def test_sdpa_method_parameters_take_only_values_sdpa_python_accepts(tmp_path, k
         _sdpa_options({key: bad}, tmp_path)
 
 
+def test_scs_takes_alpha_2_only_together_with_restart(tmp_path):
+    # As the development builds with ``restart`` do (configs/scs_restart_*.yaml).
+    from solver_benchmarks.solvers.base import SolverConfigError
+    from solver_benchmarks.solvers.scs_adapter import _check_setting_values
+
+    _check_setting_values({"restart": True, "alpha": 2.0}, {})
+    for settings in ({"alpha": 2.0}, {"restart": False, "alpha": 2.0}, {"restart": True, "alpha": 2.1}):
+        with pytest.raises(SolverConfigError, match="alpha"):
+            _check_setting_values(settings, {})
+    # A release still refuses the arm, by the setting it does not know.
+    with pytest.raises(SolverConfigError, match="restart"):
+        _solve("scs", CONE, _feasible_cone_lp(n=10, m=20), {"restart": True, "alpha": 2.0}, tmp_path)
+
+
 def test_sdpa_defaults_to_one_thread_and_native_settings_win(tmp_path):
     from solver_benchmarks.solvers.sdpa_adapter import _sdpa_options
 
