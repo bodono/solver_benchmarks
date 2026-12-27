@@ -144,6 +144,13 @@ class HighsSolverAdapter(SolverAdapter):
         n = int(qp.get("n", int(q.shape[0])))
         m = int(qp.get("m", a.shape[0]))
         bounds = split_variable_bounds(qp)
+        # Free rows can trigger heap corruption in HiPO 1.15.1.
+        free = free_row_mask(l, u)
+        keep = bounds.general & ~free
+        if bounds.rows.size and not p.nnz and not a[keep].nnz:
+            # HiGHS gives no ray for an LP whose rows have no entry.
+            bounds = split_variable_bounds({**qp, "variable_bounds": None})
+            keep = ~free
 
         solver = highspy.Highs()
         settings = settings_with_defaults(self.settings)
@@ -165,8 +172,6 @@ class HighsSolverAdapter(SolverAdapter):
         )
         row_lower = np.where(np.isneginf(l), -inf, l)
         row_upper = np.where(np.isposinf(u), inf, u)
-        # Free rows can trigger heap corruption in HiPO 1.15.1.
-        keep = bounds.general & ~free_row_mask(l, u)
         a_highs = a[keep]
         build["addRows"] = solver.addRows(
             a_highs.shape[0],

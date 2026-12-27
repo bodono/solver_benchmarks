@@ -64,7 +64,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from solver_benchmarks.core.problem import as_list, cone_items_in_row_order, cone_row_count
-from solver_benchmarks.transforms.cones import _INF_CUT
+from solver_benchmarks.transforms.cones import _INF_CUT, equal_bounds
 
 _EPS = 1.0e-16
 # Shortest run of equal-sized second-order cones projected as one batch.
@@ -409,14 +409,31 @@ def qp_primal_infeasibility_cert(
     bounds. Scaled so that the support is −1, ``‖A'y‖∞`` and
     ``dual_bound_res`` must be at most ``tol``. ``cert_proof`` and the
     fields beside it say whether ``y`` is a proof (see :func:`_primal_proof`).
+
+    A row with ``l_i > u_i`` proves it whatever ``y`` is: its certificate has
+    a multiplier on both sides, which one ``y_i`` cannot hold.
     """
     y = _as_dense(y)
     A = _as_sparse(A)
     l = np.asarray(l, dtype=float).ravel()
     u = np.asarray(u, dtype=float).ravel()
-    Aty = A.T @ y
     finite_l = _finite_bounds(l)
     finite_u = _finite_bounds(u)
+    crossed = finite_l & finite_u & (l > u) & ~equal_bounds(l, u)
+    if crossed.any():
+        support = float(np.min((u - l)[crossed]))
+        return {
+            "certificate": "primal_infeasible",
+            "Aty_inf": 0.0,
+            "Aty_rel": 0.0,
+            "support": support,
+            "dual_bound_res": 0.0,
+            **_certificate_verdict(support, (0.0, 0.0), tol),
+            "cert_proof": True,
+            "cert_proof_gap": 1.0,
+            "cert_proof_open": 0,
+        }
+    Aty = A.T @ y
     y_pos = np.maximum(y, 0.0)
     y_neg = np.maximum(-y, 0.0)
     support = (

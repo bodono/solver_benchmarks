@@ -159,6 +159,15 @@ def test_a_problem_of_bounds_alone_is_checked(which, tmp_path):
         assert abs(result.kkt[residual]) < 1e-4, residual
 
 
+def test_highs_certifies_an_unbounded_problem_of_bounds_alone(tmp_path):
+    # HiGHS gives no ray for an LP without a matrix entry: the bounds stay rows.
+    qp = _qp(None, [1, -1], [[1, 0], [0, 1], [1, 1]], [0, 0, -INF], [INF, INF, INF], {0: 0, 1: 1})
+    result = _solve("highs", qp, tmp_path)
+    assert result.status == status.DUAL_INFEASIBLE
+    assert result.info["variable_bounds"] == 0
+    assert result.kkt["valid"] and result.kkt["cert_proof"]
+
+
 @pytest.mark.parametrize("which", list(SOLVERS))
 def test_crossed_bounds_are_infeasible(which, tmp_path):
     qp = _qp(None, [1, 1], [[1, 1], [1, 0], [0, 1]], [0, 2, 0], [10, 1, INF], {1: 0, 2: 1})

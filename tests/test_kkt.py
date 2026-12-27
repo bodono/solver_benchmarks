@@ -321,6 +321,18 @@ def test_cone_dual_infeasibility_cert_valid():
     assert cert["valid"]
 
 
+def test_a_row_with_crossed_bounds_is_a_proof_of_infeasibility():
+    # 2 <= x1 <= 1: the certificate has a multiplier on each side, which the
+    # one per row of the QP form cancels (y = 0 here).
+    A, l, u = sp.csc_matrix(np.eye(2)), np.array([2.0, 0.0]), np.array([1.0, np.inf])
+    cert = kkt.qp_primal_infeasibility_cert(A, l, u, np.zeros(2))
+    assert cert["valid"] and cert["cert_proof"] and cert["support"] == -1.0
+    # Bounds that differ by round-off are an equality, not crossed.
+    l = np.array([1.0 + 1e-15, 0.0])
+    cert = kkt.qp_primal_infeasibility_cert(A, l, u, np.zeros(2))
+    assert not cert["valid"] and not cert["cert_proof"]
+
+
 def test_qp_primal_infeasibility_cert():
     # 1 <= x <= 2 and -2 <= -x <= -3 (so x >= 3 via second). Combined infeasible.
     # A = [[1],[-1]], l = [1, -3], u = [2, -2]. Need x with 1<=x<=2 and 2<=x<=3: infeasible.
