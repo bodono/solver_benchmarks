@@ -47,6 +47,7 @@ from .base import (
 )
 from .qp_split import (
     VariableBounds,
+    drop_far_bound_duals,
     free_row_mask,
     normalize_qp_bounds,
     scatter_rows,
@@ -559,8 +560,7 @@ def _drop_far_bound_duals(x, bound_dual, bounds: VariableBounds, parameters):
         parameters, "handle_some_primal_gradients_on_finite_bounds_as_residuals", True
     ):
         return bound_dual
-    distance = np.where(bound_dual > 0, bounds.upper - x, x - bounds.lower)
-    return np.where(np.abs(distance) > np.abs(x), 0.0, bound_dual)
+    return drop_far_bound_duals(x, bound_dual, bounds)
 
 
 def _qp_kkt(mapped_status, qp, x, y):

@@ -176,7 +176,10 @@ class MosekSolverAdapter(SolverAdapter):
                 return SolverResult(
                     status=status.SOLVER_ERROR,
                     run_time_seconds=time.perf_counter() - start,
-                    info={"raw_status": "error", "error": str(exc), "threads": threads},
+                    info={
+                        "raw_status": "error", "error": str(exc), "threads": threads,
+                        **({"variable_bounds": int(bounds.rows.size)} if bounds is not None else {}),
+                    },
                 )
             elapsed = time.perf_counter() - start
 

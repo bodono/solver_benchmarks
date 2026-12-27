@@ -16,6 +16,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from solver_benchmarks.analysis import kkt
+from solver_benchmarks.analysis.derive import worst_relative_residual
 from solver_benchmarks.core import status
 from solver_benchmarks.transforms.cones import _INF_CUT, equal_bounds, split_qp_bounds
 
@@ -136,6 +137,42 @@ def remaining_bound_dual(qp: dict, y, x=None) -> np.ndarray:
     if x is not None:
         rest = rest + sp.csc_matrix(qp["P"]) @ np.asarray(x, dtype=float) + np.asarray(qp["q"], dtype=float)
     return -rest
+
+
+def drop_far_bound_duals(x, bound_dual, bounds: VariableBounds) -> np.ndarray:
+    """``bound_dual`` without the multipliers on bounds further from ``x`` than
+    ``x`` is from zero.
+
+    What an inexact solve leaves in a column is dual residual, whatever its
+    sign. Read as the multiplier of a far bound it is multiplied by the
+    distance to it, and a good point gets a large gap: a residual of 6e-9 and
+    bounds of 1e6 (NETLIB grow7) give a relative gap of 1e-5.
+    """
+    distance = np.where(bound_dual > 0, bounds.upper - x, x - bounds.lower)
+    return np.where(np.abs(distance) > np.abs(x), 0.0, bound_dual)
+
+
+def bounded_solution_kkt(qp: dict, x, y, bounds: VariableBounds) -> dict | None:
+    """The KKT record of ``x`` for a solver that gives multipliers of the rows only.
+
+    The bounds take what the rows' multipliers ``y`` leave of the gradient,
+    all of it or all but the part on far bounds (:func:`drop_far_bound_duals`).
+    Either makes ``y`` a full set of multipliers, and the record is that of
+    the set with the smaller worst residual. None without a finite point.
+    """
+    if not finite_point(x, y):
+        return None
+    rest = remaining_bound_dual(qp, y, x)
+    records = [
+        kkt.qp_residuals(qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, with_bound_duals(y, bounds, dual))
+        for dual in (rest, drop_far_bound_duals(x, rest, bounds))
+    ]
+
+    def worst(record: dict) -> float:
+        value = worst_relative_residual({"kkt": record})
+        return np.inf if value is None else value
+
+    return min(records, key=worst)
 
 
 def split_qp_for_range_constraints(qp: dict, rows: np.ndarray | None = None):

@@ -1317,6 +1317,29 @@ def test_cplex_gets_declared_bounds_and_their_multipliers_go_back_to_the_rows(mo
     _assert_bounds_carry_their_multipliers(result)
 
 
+# min x1 + c x2 with x1 + x2 = 2, x1 free and 0 <= x2 <= 1e6.
+@pytest.mark.parametrize("which", ["gurobi", "cplex"])
+@pytest.mark.parametrize("c, x2, dual, verified", [
+    (1.0, 1.0, 1.0 + 1e-8, True),   # x2's column keeps 1e-8, no multiplier of the bound 1e6 away
+    (1.0, 1.0, 2.0, False),         # a wrong dual fails either way
+    (0.0, 1e6, 1.0, True),          # x2 is at its upper bound, whose multiplier is 1
+], ids=["inexact", "wrong", "active bound"])
+def test_what_an_inexact_dual_leaves_is_no_multiplier_of_a_far_bound(
+    monkeypatch, tmp_path, which, c, x2, dual, verified
+):
+    qp = qp_of_rows(None, [1, c], [[1, 1], [0, 1]], [2, 0], [2, 1e6], {1: 1})
+    x = [2.0 - x2, x2]
+    if which == "gurobi":
+        _install_fake_gurobipy(monkeypatch, [{"Status": _GRB.OPTIMAL, "values": {"X": x, "Pi": [dual]}}])
+    else:
+        _install_fake_cplex(
+            monkeypatch, [{"status": _CplexStatus.optimal, "x": x, "objective": 0.0, "duals": [dual]}]
+        )
+    result = _solve(which, qp, tmp_path)
+    residuals = [result.kkt[r] for r in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel")]
+    assert (max(residuals) < 1e-7) == verified, residuals
+
+
 def _assert_bounds_carry_their_multipliers(result):
     assert result.status == status.OPTIMAL
     for residual in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"):

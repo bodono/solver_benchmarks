@@ -205,6 +205,7 @@ class HighsSolverAdapter(SolverAdapter):
                     "raw_status": "error",
                     "error": f"HiGHS rejected the model in {', '.join(rejected)} (see its log)",
                     "threads": threads,
+                    "variable_bounds": int(bounds.rows.size),
                     **({"settings_translated": translated} if translated else {}),
                 },
             )

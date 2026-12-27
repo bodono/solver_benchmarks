@@ -986,8 +986,8 @@ dual is reported as zero. The nonnegative-cone form used by Clarabel, ECOS,
 CVXOPT, QTQP and cpo3 has no row for them.
 
 The form has no place for bounds on single variables, so loaders write them as
-rows of `A`. The solvers with bounds on variables (HiGHS, PDLP, PIQP, cuOpt,
-Gurobi, CPLEX and MOSEK) get those rows as bounds, and the multipliers of the
+rows of `A`. HiGHS, PDLP, PIQP, cuOpt, Gurobi, CPLEX and MOSEK get those rows
+as bounds on variables, and the multipliers of the
 bounds go back to the rows, so every solver is checked on the same problem; `info.variable_bounds` counts them. Only rows the loader declares
 (`variable_bounds`, see [Adding a New Dataset](#adding-a-new-dataset)) are
 passed so: the bounds of the MPS datasets, Maros-Meszaros (whose files end in

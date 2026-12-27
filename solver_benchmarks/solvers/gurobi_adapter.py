@@ -32,7 +32,6 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
-from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import QP, ProblemData
 from solver_benchmarks.core.result import SolverResult
@@ -45,7 +44,6 @@ from .base import (
     SolverConfigError,
     SolverUnavailable,
     coerce_int_setting,
-    finite_point,
     loosest_tolerance,
     module_available,
     pop_max_iter,
@@ -59,6 +57,7 @@ from .base import (
 )
 from .qp_split import (
     VariableBounds,
+    bounded_solution_kkt,
     normalize_qp_bounds,
     qp_certificate_kkt,
     remaining_bound_dual,
@@ -174,7 +173,10 @@ class GurobiSolverAdapter(SolverAdapter):
                     return SolverResult(
                         status=status.SOLVER_ERROR,
                         run_time_seconds=time.perf_counter() - start,
-                        info={"raw_status": "error", "error": str(exc), "threads": threads},
+                        info={
+                            "raw_status": "error", "error": str(exc), "threads": threads,
+                            "variable_bounds": int(bounds.rows.size),
+                        },
                     )
                 elapsed = time.perf_counter() - start
 
@@ -289,11 +291,8 @@ def _solution_kkt(model, grb, qp, variables, constraints, constraint_rows, bound
         row_duals = np.zeros(qp["A"].shape[0])
         # Gurobi's row multipliers have the opposite sign to our convention.
         row_duals[constraint_rows] = -duals
-        # Not Gurobi's ``RC``, which BarX has none of: it is this same value.
-        y = with_bound_duals(row_duals, bounds, remaining_bound_dual(qp, row_duals, x))
-        if not finite_point(x, y):
-            return None
-        return kkt.qp_residuals(qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, y)
+        # Not Gurobi's ``RC``, which BarX has none of: it is what the rows leave.
+        return bounded_solution_kkt(qp, x, row_duals, bounds)
     return None
 
 

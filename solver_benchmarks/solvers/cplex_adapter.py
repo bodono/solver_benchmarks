@@ -55,6 +55,7 @@ from .base import (
 from .cone_layout import socp_data
 from .qp_split import (
     VariableBounds,
+    bounded_solution_kkt,
     normalize_qp_bounds,
     qp_certificate_kkt,
     remaining_bound_dual,
@@ -170,6 +171,7 @@ class CPLEXSolverAdapter(SolverAdapter):
                         "error": str(exc),
                         "use_ranged_rows": use_ranged_rows,
                         "threads": threads,
+                        **({"variable_bounds": int(bounds.rows.size)} if socp is None else {}),
                     },
                 )
             claimed = time.perf_counter()
@@ -217,8 +219,7 @@ class CPLEXSolverAdapter(SolverAdapter):
                             row_duals = np.zeros(a.shape[0])
                             # CPLEX uses the opposite dual sign. Sum split rows.
                             np.add.at(row_duals, constraint_rows, -duals)
-                            y = with_bound_duals(row_duals, bounds, remaining_bound_dual(qp, row_duals, x))
-                            kkt_dict = kkt.qp_residuals(p, q, a, l, u, x, y)
+                            kkt_dict = bounded_solution_kkt(qp, x, row_duals, bounds)
                         else:
                             # Linking equations give one dual per original row.
                             slack = b - a @ x[:n]
