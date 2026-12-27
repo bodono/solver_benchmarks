@@ -218,6 +218,8 @@ def test_data_status_prints_the_command_that_prepares_the_folder_it_looked_in(tm
     assert "\tmissing\t" in result.output
     command = f"bench data prepare {dataset} --repo-root {tmp_path} --option data_root={data_root}"
     assert command in result.output.split("\t")
+    # No second command beside it, for another folder.
+    assert "scripts/" not in result.output and result.output.count("bench data prepare") == 1
 
 
 def test_data_status_of_every_dataset_skips_one_that_rejects_the_value(linked_repo_root):

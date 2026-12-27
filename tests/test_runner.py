@@ -2574,7 +2574,9 @@ def test_subset_problems_a_manual_dataset_does_not_have_are_a_warning(
     assert calls == ["HS35"]
     (warning,) = [e for e in _events(store.run_dir) if e["level"] == "warning"]
     assert warning["problems"] == ["HS35MOD", "QAFIRO"]
-    assert "python scripts/prepare_cutest_qp.py" in warning["message"]
+    # The command that looks in this run's folder, not the script, which would not.
+    assert "`bench data prepare cutest_qp" in warning["message"]
+    assert f"--option data_root={tmp_path / 'data'}" in warning["message"]
     assert "[bench] warning: Dataset 'cutest_qp' does not have 'HS35MOD', 'QAFIRO'" in capsys.readouterr().err
     assert completion_summary(store.run_dir, repo_root=repo_root)["expected"].sum() == 1
     assert missing_results(store.run_dir, repo_root=repo_root).empty

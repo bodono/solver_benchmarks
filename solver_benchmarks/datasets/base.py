@@ -256,10 +256,10 @@ class Dataset(ABC):
         )
 
     def missing_data_message(self) -> str:
-        if self.automatic_download:
-            return f"No local data found. Run `bench data prepare {self.dataset_id}`."
-        if self.prepare_command:
-            return f"No local data found. Run `{self.prepare_command}` if source data is available."
+        # The command depends on the repository root and the options given, so
+        # the callers that know them print it (see data_prepare_command).
+        if self.automatic_download or self.prepare_command:
+            return "No local data found."
         return "No local data found and no automatic preparation command is registered."
 
     def prepare_data(

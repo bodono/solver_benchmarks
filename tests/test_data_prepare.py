@@ -353,12 +353,68 @@ def test_a_shared_name_that_one_dataset_leaves_out_is_solved_from_the_other(
              "solvers": [{"id": "scs", "solver": "scs"}]}
         )
 
-    with pytest.raises(RuntimeError, match="remote_b"):
-        runner.run_benchmark(config(False), run_dir=tmp_path / "missing", repo_root=repo_root)
+    if "exclude" in left_out:
+        with pytest.raises(RuntimeError, match="remote_b"):
+            runner.run_benchmark(config(False), run_dir=tmp_path / "missing", repo_root=repo_root)
+    else:
+        # As for one dataset, a name over the size limit is a warning.
+        store = runner.run_benchmark(config(False), run_dir=tmp_path / "missing", repo_root=repo_root)
+        assert "bench data prepare remote_b" in store.events_path.read_text()
     store = runner.run_benchmark(config(True), run_dir=tmp_path / "run", repo_root=repo_root)
     (row,) = [json.loads(line) for line in store.results_jsonl_path.read_text().splitlines()]
     assert (row["dataset"], row["problem"]) == ("remote_b", "a1")
     assert asked == [("remote_b", "a1")]
+
+
+@pytest.mark.parametrize("auto_prepare", [True, False])
+def test_a_shared_name_left_out_for_its_size_and_found_nowhere_else_is_a_warning(
+    monkeypatch, tmp_path, repo_root, auto_prepare
+):
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setattr(runner, "_run_subprocess", _no_worker)
+    local = {"remote_a": {"big"}, "remote_b": set(), "remote_c": {"c1"}}
+    asked = _two_downloads(monkeypatch, remote=dict.fromkeys(local, set()), local=local, size_mb=2)
+    config = parse_run_config(
+        {"run": {"include": ["big", "c1"], "auto_prepare_data": auto_prepare},
+         "datasets": [{"name": "remote_a", "dataset_options": {"max_size_mb": 1}}, "remote_b", "remote_c"],
+         "solvers": [{"id": "scs", "solver": "scs"}]}
+    )
+    store = runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    (row,) = [json.loads(line) for line in store.results_jsonl_path.read_text().splitlines()]
+    assert (row["dataset"], row["problem"]) == ("remote_c", "c1")
+    warnings = [
+        event["message"]
+        for event in map(json.loads, store.events_path.read_text().splitlines())
+        if event["level"] == "warning"
+    ]
+    assert any("'big' in include is larger than max_size_mb=1" in message for message in warnings)
+    (no_data,) = [message for message in warnings if "'remote_b' has no local data" in message]
+    assert "'big', which another dataset leaves out for its max_size_mb, is not solved from this one" in no_data
+    # How to get it, or that asking for it failed.
+    command = f"bench data prepare remote_b --repo-root {repo_root} --problem big"
+    assert (command in no_data) == (not auto_prepare)
+    assert sum("HTTP Error 404: big" in message for message in warnings) == (2 if auto_prepare else 0)
+    assert asked == ([("remote_b", "big"), ("remote_c", "big")] if auto_prepare else [])
+
+
+@pytest.mark.parametrize("dataset", ["dimacs", "cutest_qp", "sdplib"])
+def test_missing_data_of_a_dataset_prepared_by_its_script_names_the_command_for_its_folder(
+    tmp_path, repo_root, dataset
+):
+    from solver_benchmarks.core import runner
+
+    config = parse_run_config(
+        {"run": {"dataset": dataset, "dataset_options": {"data_root": str(tmp_path)}},
+         "solvers": [{"id": "scs", "solver": "scs"}]}
+    )
+    with pytest.raises(RuntimeError) as raised:
+        runner.run_benchmark(config, run_dir=tmp_path / "run", repo_root=repo_root)
+    message = str(raised.value)
+    # cutest_qp and sdplib fetch nothing: the command says what they need.
+    command = f"bench data prepare {dataset} --repo-root {repo_root} --option data_root={tmp_path}"
+    assert f"`{command}` prepares it, or says what it needs." in message
+    assert "scripts/" not in message
 
 
 def test_auto_prepare_failure_is_a_clear_error(monkeypatch, tmp_path, repo_root):

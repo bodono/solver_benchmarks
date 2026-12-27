@@ -217,7 +217,7 @@ def _run_benchmark(
                     f"run.fail_on_unsupported is true, so {solver_config.id!r} is not "
                     "skipped: install it or remove it from the config."
                 )
-    listings = _list_datasets(config, repo_root)
+    listings, failed_preparations = _list_datasets(config, repo_root)
     filter_warnings = _check_filter_names(
         config, listings, repo_root=repo_root, prepare_data_command=prepare_data_command
     )
@@ -230,6 +230,9 @@ def _run_benchmark(
     if lock.warning is not None:
         store.append_event("warning", lock.warning)
         _emit_progress(stream_output, f"warning: {lock.warning}")
+    for failure in failed_preparations:
+        store.append_event("warning", failure)
+        _emit_progress(stream_output, f"warning: {failure}")
     for message, fields in filter_warnings:
         store.append_event("warning", message, **fields)
         _emit_progress(stream_output, f"warning: {message}")
@@ -298,12 +301,24 @@ def _run_benchmark(
                     config, dataset_config
                 )
                 if _shares_run_include(config, dataset_config):
-                    problem_names = _shared_names_missing(config, listings, dataset_config)
-                    if not problem_names:
+                    _, oversized = _shared_names_found(config, listings)
+                    wanted = _shared_names_missing(config, listings, dataset_config)
+                    problem_names = [name for name in wanted if name not in oversized]
+                    if wanted and not problem_names:
+                        # They have their warning; this dataset may or may not have them.
+                        message = (
+                            f"Dataset {dataset_config.id!r} has no local data, so {_quoted(wanted)}, which "
+                            f"another dataset leaves out for its max_size_mb, {'is' if len(wanted) == 1 else 'are'} "
+                            "not solved from this one either."
+                        )
+                        if not config.auto_prepare_data:
+                            message += _prepare_advice(dataset_config, dataset, wanted, repo_root)
+                    elif not wanted:
                         message = (
                             f"Dataset {dataset_config.id!r} has no local data; the problems in "
                             "run.include are solved from the other datasets, not from it."
                         )
+                    if not problem_names:
                         store.append_event("warning", message, dataset=dataset_config.id)
                         _emit_progress(stream_output, f"warning: {message}")
                         continue
@@ -320,6 +335,7 @@ def _run_benchmark(
                     automatic_download=bool(
                         getattr(dataset, "automatic_download", False)
                     ),
+                    preparable=bool(getattr(dataset, "prepare_command", None)),
                     prepare_data_command=prepare_data_command,
                 )
                 if files:
@@ -539,8 +555,10 @@ class RunDirLock:
 
 def _list_datasets(
     config: RunConfig, repo_root: Path
-) -> list[tuple[DatasetConfig, Any, list[ProblemSpec]]]:
-    """Build each dataset, prepare its data if asked to, and list its problems."""
+) -> tuple[list[tuple[DatasetConfig, Any, list[ProblemSpec]]], list[str]]:
+    """Build each dataset, prepare its data if asked to, and list its problems.
+
+    The second value is the failed preparations that do not stop the run."""
     listings = []
     for dataset_config in config.datasets:
         dataset_cls = get_dataset(dataset_config.name)
@@ -552,9 +570,8 @@ def _list_datasets(
         ):
             _prepare_data(dataset, config, dataset_config)
         listings.append((dataset_config, dataset, list(dataset.list_problems())))
-    if config.auto_prepare_data:
-        _prepare_shared_include(config, listings)
-    return listings
+    failures = _prepare_shared_include(config, listings) if config.auto_prepare_data else []
+    return listings, failures
 
 
 def _shares_run_include(config: RunConfig, dataset_config: DatasetConfig) -> bool:
@@ -573,7 +590,8 @@ def _shared_names_missing(
     """The shared run-level ``include`` names that no dataset solves yet and this one may have."""
     ((dataset, listed),) = [entry[1:] for entry in listings if entry[0] is dataset_config]
     _, exclude = config.effective_filters(dataset_config)
-    not_wanted = _shared_names_solved(config, listings) | {problem.name for problem in listed} | set(exclude)
+    solved, _ = _shared_names_found(config, listings)
+    not_wanted = solved | {problem.name for problem in listed} | set(exclude)
     return [
         name
         for name in config.include
@@ -582,31 +600,33 @@ def _shared_names_missing(
     ]
 
 
-def _shared_names_solved(
+def _shared_names_found(
     config: RunConfig, listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]]
-) -> set[str]:
-    """The problems that the datasets sharing the run-level ``include`` solve: not
-    those a dataset lists but excludes, or leaves out for its ``max_size_mb``."""
-    return {
-        problem.name
-        for dataset_config, _, listed in listings
-        if _shares_run_include(config, dataset_config)
-        for problem in filter_problem_specs_by_size(
-            _filter_problems(listed, *config.effective_filters(dataset_config)),
-            dataset_config.dataset_options.get("max_size_mb"),
-        )
-    }
+) -> tuple[set[str], set[str]]:
+    """The names that the datasets sharing the run-level ``include`` solve, and
+    those they have but all leave out for a ``max_size_mb``. One that a dataset
+    lists and excludes is in neither."""
+    solved: set[str] = set()
+    selected: set[str] = set()
+    for dataset_config, _, listed in listings:
+        if _shares_run_include(config, dataset_config):
+            problems = _filter_problems(listed, *config.effective_filters(dataset_config))
+            max_size_mb = dataset_config.dataset_options.get("max_size_mb")
+            selected.update(problem.name for problem in problems)
+            solved.update(problem.name for problem in filter_problem_specs_by_size(problems, max_size_mb))
+    return solved, selected - solved
 
 
 def _prepare_shared_include(
     config: RunConfig, listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]]
-) -> None:
+) -> list[str]:
     """Prepare the names of a run-level ``include`` that several datasets share.
 
     A dataset that downloads its problems cannot tell which names are its
     own, so each name is asked of the datasets that may have it in turn, until
     one has it to solve (``listings`` is updated). A failure is an error only
-    for a name none of them provides."""
+    for a name none of them provides. Those for a name left out for its size,
+    which gets a warning wherever it is not found elsewhere, are returned."""
     failures: dict[str, list[str]] = {}
     for position, (dataset_config, dataset, _) in enumerate(listings):
         if not _shares_run_include(config, dataset_config) or not hasattr(dataset, "prepare_data"):
@@ -617,10 +637,10 @@ def _prepare_shared_include(
             except RuntimeError as exc:
                 failures.setdefault(name, []).append(str(exc))
         listings[position] = (dataset_config, dataset, list(dataset.list_problems()))
-    solved = _shared_names_solved(config, listings)
-    names = [name for name in failures if name not in solved]
+    solved, too_large = _shared_names_found(config, listings)
+    names = [name for name in failures if name not in solved | too_large]
     if not names:
-        return
+        return [error for name in failures if name in too_large for error in failures[name]]
     errors = [error for name in names for error in failures[name]]
     for dataset_config, dataset, problems in listings:
         # One of them may have the file and leave it out: that, not another's
@@ -923,12 +943,11 @@ def _prepare_advice(
     repo_root: Path,
 ) -> str:
     """How to prepare ``names`` for this dataset, or nothing if it has no way."""
+    command = data_prepare_command(dataset_config, problem_names=names, repo_root=repo_root)
     if getattr(dataset, "automatic_download", False):
-        command = data_prepare_command(dataset_config, problem_names=names, repo_root=repo_root)
         return f" Prepare them with `{command}`, or rerun with --prepare-data."
-    prepare_command = getattr(dataset, "prepare_command", None)
-    if prepare_command:
-        return f" Dataset {dataset_config.id!r} is prepared with `{prepare_command}`."
+    if getattr(dataset, "prepare_command", None):
+        return f" Dataset {dataset_config.id!r} is prepared with `{command}`."
     return ""
 
 
@@ -2354,25 +2373,18 @@ def _missing_data_run_message(
     all_problems: bool,
     repo_root: Path,
     automatic_download: bool,
+    preparable: bool,
     prepare_data_command: str | None,
 ) -> str:
     lines = [
         f"Dataset {dataset_config.id!r} ({dataset_config.name!r}) has no local data.",
         status_message,
     ]
+    command = data_prepare_command(
+        dataset_config, problem_names=problem_names, all_problems=all_problems, repo_root=repo_root
+    )
     if automatic_download:
-        lines.extend(
-            [
-                "Prepare the requested dataset data with:",
-                "  "
-                + data_prepare_command(
-                    dataset_config,
-                    problem_names=problem_names,
-                    all_problems=all_problems,
-                    repo_root=repo_root,
-                ),
-            ]
-        )
+        lines.extend(["Prepare the requested dataset data with:", f"  {command}"])
         if prepare_data_command:
             lines.extend(
                 [
@@ -2380,6 +2392,8 @@ def _missing_data_run_message(
                     f"  {prepare_data_command}",
                 ]
             )
+    elif preparable:
+        lines.append(f"`{command}` prepares it, or says what it needs.")
     else:
         lines.append("This dataset does not have an automatic download command.")
     return "\n".join(lines)
