@@ -301,10 +301,11 @@ def _run_benchmark(
                     problem_names = _shared_names_missing(config, listings, dataset_config)
                     if not problem_names:
                         message = (
-                            f"Dataset {dataset_config.id!r} has no local data; no problem in "
-                            "run.include is missing because of it."
+                            f"Dataset {dataset_config.id!r} has no local data; the problems in "
+                            "run.include are solved from the other datasets, not from it."
                         )
                         store.append_event("warning", message, dataset=dataset_config.id)
+                        _emit_progress(stream_output, f"warning: {message}")
                         continue
                 files = unlisted_files(dataset, problem_names or (), listed)
                 if files and len(files) == len(problem_names or ()):
@@ -569,18 +570,32 @@ def _shared_names_missing(
     listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]],
     dataset_config: DatasetConfig,
 ) -> list[str]:
-    """The shared run-level ``include`` names that no dataset lists yet and this one may have."""
-    sharing = [entry for entry in listings if _shares_run_include(config, entry[0])]
-    listed_anywhere = {problem.name for _, _, listed in sharing for problem in listed}
-    ((_, dataset, listed),) = [entry for entry in sharing if entry[0] is dataset_config]
+    """The shared run-level ``include`` names that no dataset solves yet and this one may have."""
+    ((dataset, listed),) = [entry[1:] for entry in listings if entry[0] is dataset_config]
     _, exclude = config.effective_filters(dataset_config)
+    not_wanted = _shared_names_solved(config, listings) | {problem.name for problem in listed} | set(exclude)
     return [
         name
         for name in config.include
-        if name not in listed_anywhere
-        and name not in exclude
+        if name not in not_wanted
         and _may_have_problem(dataset, listed, name)
     ]
+
+
+def _shared_names_solved(
+    config: RunConfig, listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]]
+) -> set[str]:
+    """The problems that the datasets sharing the run-level ``include`` solve: not
+    those a dataset lists but excludes, or leaves out for its ``max_size_mb``."""
+    return {
+        problem.name
+        for dataset_config, _, listed in listings
+        if _shares_run_include(config, dataset_config)
+        for problem in filter_problem_specs_by_size(
+            _filter_problems(listed, *config.effective_filters(dataset_config)),
+            dataset_config.dataset_options.get("max_size_mb"),
+        )
+    }
 
 
 def _prepare_shared_include(
@@ -590,8 +605,8 @@ def _prepare_shared_include(
 
     A dataset that downloads its problems cannot tell which names are its
     own, so each name is asked of the datasets that may have it in turn, until
-    one lists it (``listings`` is updated). A failure is an error only for a
-    name none of them provides."""
+    one has it to solve (``listings`` is updated). A failure is an error only
+    for a name none of them provides."""
     failures: dict[str, list[str]] = {}
     for position, (dataset_config, dataset, _) in enumerate(listings):
         if not _shares_run_include(config, dataset_config) or not hasattr(dataset, "prepare_data"):
@@ -602,8 +617,8 @@ def _prepare_shared_include(
             except RuntimeError as exc:
                 failures.setdefault(name, []).append(str(exc))
         listings[position] = (dataset_config, dataset, list(dataset.list_problems()))
-    listed = {problem.name for _, _, problems in listings for problem in problems}
-    names = [name for name in failures if name not in listed]
+    solved = _shared_names_solved(config, listings)
+    names = [name for name in failures if name not in solved]
     if not names:
         return
     errors = [error for name in names for error in failures[name]]

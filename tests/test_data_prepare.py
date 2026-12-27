@@ -252,7 +252,7 @@ def test_a_run_include_over_two_datasets_with_local_data_runs(
     ]
 
 
-def _two_downloads(monkeypatch, *, remote: dict[str, set[str]], local: dict[str, set[str]]):
+def _two_downloads(monkeypatch, *, remote: dict[str, set[str]], local: dict[str, set[str]], size_mb=None):
     """Two datasets that download problems by name and list only what is
     local; returns the ``(dataset, name)`` pairs asked for."""
     from solver_benchmarks.core.problem import QP, ProblemSpec
@@ -269,7 +269,8 @@ def _two_downloads(monkeypatch, *, remote: dict[str, set[str]], local: dict[str,
             data_dir = Path("nowhere")
 
             def list_problems(self):
-                return [ProblemSpec(dataset_id=name, name=p, kind=QP) for p in sorted(local[name])]
+                size = {} if size_mb is None else {"size_bytes": size_mb * 10**6}
+                return [ProblemSpec(dataset_id=name, name=p, kind=QP, metadata=size) for p in sorted(local[name])]
 
             def load_problem(self, problem):
                 raise AssertionError
@@ -315,7 +316,7 @@ def test_auto_prepare_asks_each_dataset_until_one_has_the_problem(monkeypatch, t
 
 
 def test_a_dataset_without_data_that_the_run_include_does_not_need_is_a_warning(
-    monkeypatch, tmp_path, repo_root
+    monkeypatch, tmp_path, repo_root, capsys
 ):
     from solver_benchmarks.core import runner
 
@@ -327,11 +328,37 @@ def test_a_dataset_without_data_that_the_run_include_does_not_need_is_a_warning(
     for auto_prepare in (False, True):
         config = _two_download_config(include=["a1"], auto_prepare_data=auto_prepare)
         store = runner.run_benchmark(
-            config, run_dir=tmp_path / f"run_{auto_prepare}", repo_root=repo_root
+            config, run_dir=tmp_path / f"run_{auto_prepare}", repo_root=repo_root, stream_output=True
         )
         assert len(store.results_jsonl_path.read_text().splitlines()) == 1
         assert "'remote_b' has no local data" in store.events_path.read_text()
+        assert "solved from the other datasets" in capsys.readouterr().err
     assert asked == []
+
+
+@pytest.mark.parametrize("left_out", [{"exclude": ["a1"]}, {"dataset_options": {"max_size_mb": 1}}])
+def test_a_shared_name_that_one_dataset_leaves_out_is_solved_from_the_other(
+    monkeypatch, tmp_path, repo_root, left_out
+):
+    from solver_benchmarks.core import runner
+
+    monkeypatch.setattr(runner, "_run_subprocess", _no_worker)
+    local = {"remote_a": {"a1"}, "remote_b": set()}
+    asked = _two_downloads(monkeypatch, remote={"remote_a": {"a1"}, "remote_b": {"a1"}}, local=local, size_mb=2)
+
+    def config(auto_prepare):
+        return parse_run_config(
+            {"run": {"include": ["a1"], "auto_prepare_data": auto_prepare},
+             "datasets": [{"name": "remote_a", **left_out}, "remote_b"],
+             "solvers": [{"id": "scs", "solver": "scs"}]}
+        )
+
+    with pytest.raises(RuntimeError, match="remote_b"):
+        runner.run_benchmark(config(False), run_dir=tmp_path / "missing", repo_root=repo_root)
+    store = runner.run_benchmark(config(True), run_dir=tmp_path / "run", repo_root=repo_root)
+    (row,) = [json.loads(line) for line in store.results_jsonl_path.read_text().splitlines()]
+    assert (row["dataset"], row["problem"]) == ("remote_b", "a1")
+    assert asked == [("remote_b", "a1")]
 
 
 def test_auto_prepare_failure_is_a_clear_error(monkeypatch, tmp_path, repo_root):
