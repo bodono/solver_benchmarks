@@ -200,8 +200,9 @@ are prepared explicitly. The convention is:
 - `bench run CONFIG --prepare-data` or `run.auto_prepare_data: true` prepares
   data implied by the config before solving. If `include` is set, those problem
   names are prepared; when a run-level `include` applies to several datasets,
-  each name that none of them has yet is asked of them in turn until one
-  provides it. If `dataset_options.subset: all` is set, the same problems are
+  each name that none of them solves yet is asked of them in turn until one
+  provides it. A name two datasets share is then solved where it is on disk; to
+  solve both, give each dataset its own `include`. If `dataset_options.subset: all` is set, the same problems are
   prepared as with `bench data prepare DATASET --all`. If the subset names
   problems, those are prepared: a single name (a number such as
   `subset: 8790` included), a list or a comma-separated string, for the datasets whose `subset` takes problem
@@ -1244,9 +1245,10 @@ different problems), as do the options that change the problem posed, such as
 `libsvm_qp`'s `kind` or `sdplib`'s `blocks`. A correction to a loader that
 changed the problems it poses is in the signature of `dimacs`, `sdplib`, `qplib`
 and `netlib`'s infeasible subset, whose earlier rows are therefore solved again.
-It is not for `cblib`'s exponential cones (corrected 2026-11-09) and
-`mittelmann_sdp` (2026-09-16): use a new run directory for those; one that old
-is refused anyway unless `run.warmup` is `false`. Rows written by earlier releases,
+Other corrections are not, such as those of `cblib`'s exponential cones, of
+`mittelmann_sdp` and of `dc_opf` cases with isolated buses or generators that
+are off: use a new run directory for results from before 2026-11-16; one that
+old is refused anyway unless `run.warmup` is `false`. Rows written by earlier releases,
 which also hashed the location options or the selection options, still count
 when everything else matches, also after those options change: the first resume
 in such a directory works out, from the manifest the earlier release left,
@@ -2034,7 +2036,8 @@ earlier verification under another rule (tolerance, slack, promotion or
 `--allow-missing`), naming the `--verify-tol` that reproduces a fixed one. A
 `bench kkt-verify` copy read as it recorded does not use `--requested-tol`,
 `--tol-from-solver-id` or `--allow-missing`, and warns when they are given;
-`--reverify` applies them. Verification depends only on the reported status,
+`--reverify` applies them. It also warns of failed stops (`solver_error`) whose
+point was not judged, as in copies written by earlier releases. Verification depends only on the reported status,
 the KKT record, the time-limit markers and the rule, so verifying a verified
 run again under the same rule changes nothing.
 
@@ -2413,9 +2416,13 @@ returned up to 60 s late, which a solver that keeps to its limit cannot use; `ma
 none later than 1.01 times the limit.
 
 Its defaults keep the problem sets and the layout of the campaigns before `scs340_2026-12`, but not
-every number: those campaigns also counted solves up to 60 s late, so their figures drawn again have
-up to 3 solves fewer per series (the harness commit in a campaign's `MANIFEST.md` draws them exactly;
-`scs33_2026-09` needs `--verify-tol` or `--tol-from-solver-id`). Four options change what a figure
+every number: those campaigns also counted solves up to 60 s late, and failed stops never, so their
+figures drawn again have up to 3 solves fewer per series, and Clarabel up to 2 more in
+`scs332_2026-11` (`scs33_2026-09` needs `--verify-tol` or `--tol-from-solver-id`). `scs340_2026-12`
+was scored before failed stops were judged on their point too: drawn again, SDPA has 87 of the 94 SDPs
+at `1e-4`, not 61. The harness commit in a campaign's `MANIFEST.md` draws its published
+figures (before `scs340_2026-12`, from rows first verified there with `bench kkt-verify --promote --tol`
+at 10 x the figure's tolerance). Four options change what a figure
 shows:
 
 - `--bar-order rank` orders each bar chart by verified solves, most first, then by shifted geometric

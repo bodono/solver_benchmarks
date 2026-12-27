@@ -452,6 +452,11 @@ def test_a_copy_written_before_verdicts_were_recorded_is_read(tmp_path):
                                               "error": "not_checked", "error_point": "not_checked"}
     assert df.loc["promoted", "status_reported"] == "max_iter_reached"
     assert df.loc["kept", "verify.tol"] == pytest.approx(1e-3)
+    # Reading it as recorded says so, and how to judge that row.
+    (warning,) = load_results(run).attrs["verification"]["warnings"]
+    assert "1 solver_error row of this copy" in warning and "--verify-tol 0.001" in warning
+    kkt_verify(run, tmp_path / "again", tol=1e-3)
+    assert not load_results(tmp_path / "again").attrs["verification"]["warnings"]
 
 
 def test_a_merge_of_verified_copies_is_verified_again_with_a_warning(tmp_path):

@@ -1388,12 +1388,28 @@ def _recorded_frame(df: pd.DataFrame, derived: Mapping[str, Any], policy: Verify
         for name in ("requested_tol", "requested_tol_source", "worst", "worst_field", "reason", "objective_from"):
             columns[f"verify.{name}"][i] = _clean(annotated[name][i])
         columns["verify.certificate"][i] = _clean(_decoded(annotated["certificate"][i]))
+    if promote:
+        warnings += _unjudged_failed_stops_warnings(out, columns["verify.verdict"], details)
     out["status_reported"] = _like(reported.to_numpy(dtype=object), out["status"])
     for name, values in columns.items():
         out[name] = _typed(name, values)
     out.attrs["verification"] = {**_attrs("recorded", **details), "warnings": warnings,
                                  "counts": _verdict_counts(out)}
     return out
+
+
+def _unjudged_failed_stops_warnings(df: pd.DataFrame, verdicts, details: Mapping[str, Any]) -> list[str]:
+    """A warning when a copy left failed stops with a point unjudged, as those
+    written before such stops were promotable did."""
+    failed = df[(df["status"] == status.SOLVER_ERROR).to_numpy() & (verdicts == "not_checked")]
+    unjudged = int(worst_solution_residuals(failed).notna().sum()) if len(failed) else 0
+    if not unjudged:
+        return []
+    again = f"--verify-tol {details['tol']:g}" if details["rule"] == "fixed" and details["tol"] else "--reverify"
+    return [
+        f"{unjudged} solver_error row{'' if unjudged == 1 else 's'} of this copy returned a point that was not "
+        f"judged: it was written before failed stops were; add {again} to judge them"
+    ]
 
 
 def _inferred_verdict(current: Any, annotated: dict[str, Any], i: int, has_annotation: bool,
