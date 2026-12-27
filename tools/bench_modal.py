@@ -106,6 +106,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from collections import Counter, deque
 from collections.abc import Mapping
 from pathlib import Path
@@ -882,7 +883,15 @@ def _run(campaign: str, name: str, config_yaml: str, reserved_cpus: int = 4, *, 
 def _run_kind(kind: str, campaign: str, name: str, config_yaml: str, controls: str) -> dict:
     """``controls``: the JSON of the shard's run controls (threads, require_cpu, require_gpu,
     harness, max_lost_containers, since)."""
-    return _run(campaign, name, config_yaml, CPUS[kind], **json.loads(controls or "{}"))
+    t0 = time.time()
+    try:
+        return _run(campaign, name, config_yaml, CPUS[kind], **json.loads(controls or "{}"))
+    except Exception as exc:
+        # Returned, not raised: raised here, a volume's "Deadline exceeded" would
+        # look like the client's own polling error to the orchestrator, which
+        # keeps polling after those.
+        traceback.print_exc()
+        return {"name": name, "exit": -1, "rows": 0, "seconds": round(time.time() - t0, 1), "error": repr(exc)[:200]}
 
 
 def _function(kind: str, image: modal.Image, memory: int, **gpu):

@@ -548,6 +548,18 @@ def test_bench_modal_a_failed_reload_fails_the_shard_before_anything_runs(bench_
     assert calls == []
 
 
+def test_bench_modal_a_shard_that_raises_returns_its_error(bench_modal, tmp_path, monkeypatch):
+    """Raised, this one would read as the client's own error and be polled for ten more minutes."""
+    _fake_shard_process(bench_modal, tmp_path, monkeypatch)
+
+    def reload():
+        raise RuntimeError("Deadline exceeded")
+
+    monkeypatch.setattr(bench_modal.results_vol, "reload", reload)
+    result = bench_modal._run_kind("cpu", "camp", "shard", "run: {}\n", "")
+    assert result["name"] == "shard" and result["exit"] == -1 and "Deadline exceeded" in result["error"]
+
+
 def test_bench_modal_a_failed_periodic_commit_is_tried_again(bench_modal, tmp_path, monkeypatch, capsys):
     _fake_shard_process(bench_modal, tmp_path, monkeypatch)
     waits = iter([None, None, 0])  # two commits are due before the shard ends
@@ -920,8 +932,8 @@ def test_bench_modal_a_wrong_host_requeue_keeps_the_lost_container_count(bench_m
     # and the shard looped for hours. host.txt carries the count from one input to the next.
     from unittest import mock
 
-    class ContainerLost(Exception):
-        pass
+    class ContainerLost(BaseException):
+        """The container is gone, so nothing in it may catch this."""
 
     def out_of_memory(*args, **kwargs):
         raise ContainerLost  # the container dies with its host.txt block open
