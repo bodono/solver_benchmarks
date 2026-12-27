@@ -1131,6 +1131,22 @@ def test_bench_modal_a_failure_to_start_a_shard_does_not_end_the_running_ones(be
     assert summary["spent"] == pytest.approx((want["done"] * 0.5 + failed_calls) * rate)
 
 
+def test_bench_modal_gives_up_starting_shards_only_after_errors_in_a_row(bench_modal, tmp_path, monkeypatch):
+    real_spawn, attempts = _FakeRunner.spawn, []
+
+    def spawn(self, campaign, name, *args):
+        attempts.append(name)
+        if len(attempts) % 2:
+            raise ServiceError("unavailable")
+        return real_spawn(self, campaign, name, *args)
+
+    monkeypatch.setattr(_FakeRunner, "spawn", spawn)
+    names = [f"s{i}" for i in range(bench_modal.MAX_SPAWN_ERRORS + 2)]
+    shards = bench_modal._prepare_shards([{"name": name, "gpu": False} for name in names])
+    summary, _, _ = _orchestrate(bench_modal, tmp_path, monkeypatch, shards, {})
+    assert summary["done"] == len(names) and summary["pending"] == 0
+
+
 def test_bench_modal_an_error_that_is_not_transient_still_ends_the_launch(bench_modal, tmp_path, monkeypatch):
     def spawn(self, *args):
         raise ValueError("bad config")
@@ -1675,6 +1691,9 @@ def test_highs_runs_at_its_defaults_once_for_every_tag_from_1e_7_up(make_campaig
             (solver,) = load_run_config(shard["config"]).solvers
             assert solver.settings == {**dict.fromkeys(knobs[shard["tol"]], shard["tol"]), "threads": 4,
                                        "time_limit": _family_timeout(make_campaign, shard["family"])}, shard["name"]
+    # Its interior-point tolerance is 1e-8 by default, so only a tag below that sets it.
+    (highs,) = [v for v in make_campaign.solver_variants("lp", 1e-9, 300.0) if v["solver"] == "highs"]
+    assert {highs["settings"][knob] for knob in (*knobs[1e-8], "ipm_optimality_tolerance")} == {1e-9}
 
 
 @pytest.mark.parametrize("argv, threads", [([], 4), (["--threads", "2"], 2)])
@@ -2081,6 +2100,13 @@ def test_make_figures_use_run_falls_back_to_the_tightest_run_there_is(make_figur
     assert "no highs_1e-6 run for --use-run highs=1e-6; using highs_1e-7" in err
     assert "--use-run cvxopt=1e-6: no cvxopt run in lp, sdp" in err
     assert "sdpa" not in err
+
+
+@pytest.mark.parametrize("use_run", [["lp:highs=1e-3", "highs=1e-7"], ["highs=1e-7", "lp:highs=1e-3"]])
+def test_make_figures_use_run_of_one_family_wins_wherever_it_is_given(make_figures, tmp_path, monkeypatch, use_run):
+    rows = _run_figures(make_figures, monkeypatch, tmp_path / "figs", *_two_family_runs(tmp_path), "--tol-tag", "1e-4",
+                        *(arg for value in use_run for arg in ("--use-run", value)))
+    assert rows["source_run"][("lp", "1e-4", "highs_1e-4")] == "1e-3"
 
 
 @pytest.mark.parametrize("use_run, message", [
