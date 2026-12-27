@@ -479,7 +479,7 @@ def _compute_kkt(problem, mapped_status, raw, cone, inv_perm):
 # time_limit_secs: it then reports whichever of solved / infeasible /
 # unbounded looks least bad and appends the limit to the status text, e.g.
 # "solved (inaccurate - reached max_iters)". The code says what it returned.
-_SCS_INACCURATE = {
+_SCS_INACCURATE: dict[int | None, str] = {
     2: status.OPTIMAL_INACCURATE,
     -6: status.DUAL_INFEASIBLE_INACCURATE,
     -7: status.PRIMAL_INFEASIBLE_INACCURATE,

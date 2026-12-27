@@ -779,7 +779,7 @@ def translate_settings(settings: dict) -> dict:
 _ECOS_DEFAULT_MAX_ITERS = 100
 
 _ECOS_FATAL = -7
-_ECOS_EXIT_FLAG_MAP = {
+_ECOS_EXIT_FLAG_MAP: dict[int | None, str] = {
     0: status.OPTIMAL,                  # ECOS_OPTIMAL
     1: status.PRIMAL_INFEASIBLE,        # ECOS_PINF
     2: status.DUAL_INFEASIBLE,          # ECOS_DINF
@@ -813,8 +813,8 @@ def _map_ecos_status(info: dict, *, max_iters=None) -> str:
 
 def _exit_flag(info: dict) -> int | None:
     try:
-        return int(info.get("exitFlag"))
-    except (TypeError, ValueError):
+        return int(info["exitFlag"])
+    except (KeyError, TypeError, ValueError):
         return None
 
 

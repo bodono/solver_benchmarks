@@ -181,7 +181,7 @@ class QPLIB:
         code = words[0].upper() if words else ""
         if len(code) != 3:
             raise ValueError(f"QPLIB problem {self.prob_name}: {line!r} is not a problem type such as CCL")
-        objective, variables, constraints = code
+        objective, variables, constraints = tuple(code)
         reasons = []
         if objective not in "LDC":
             reasons.append("a nonconvex objective")
