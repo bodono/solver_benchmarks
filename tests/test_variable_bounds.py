@@ -26,6 +26,8 @@ SOLVERS = {
     "piqp-sparse": ("piqp", {"eps_abs": 1e-9, "eps_rel": 1e-9}),
     "piqp-dense": ("piqp", {"eps_abs": 1e-9, "eps_rel": 1e-9, "dense": True}),
     "pdlp": ("pdlp", {"eps_abs": 1e-9, "eps_rel": 1e-9, "time_limit": 20}),
+    # Needs an NVIDIA GPU, so CI skips it.
+    "cuopt": ("cuopt", {"eps": 1e-8, "time_limit": 20}),
 }
 
 
@@ -118,7 +120,8 @@ def _dual_infeasible() -> dict:
     return _qp(None, [-1, -1], [[1, -1], [1, 0], [0, 1]], [-INF, 0, 0], [1, INF, INF], {1: 0, 2: 1})
 
 
-@pytest.mark.parametrize("which", list(SOLVERS))
+# cuOpt's API exposes no certificate.
+@pytest.mark.parametrize("which", [which for which in SOLVERS if which != "cuopt"])
 @pytest.mark.parametrize("make, claim", [
     (_primal_infeasible, status.PRIMAL_INFEASIBLE),
     (_dual_infeasible, status.DUAL_INFEASIBLE),
@@ -147,7 +150,8 @@ def test_a_second_bound_on_a_variable_is_not_lost(which, tmp_path):
 
 @pytest.mark.parametrize("which", list(SOLVERS))
 def test_a_problem_of_bounds_alone_is_checked(which, tmp_path):
-    # PDLP returns no row duals for it, which read as no dual at all.
+    # PDLP returns no row duals for it, which read as no dual at all, and
+    # cuOpt refuses it unless the bounds are rows.
     qp = _qp(None, [1, -1], [[1, 0], [0, 1]], [1, -INF], [INF, 3], {0: 0, 1: 1})
     result = _solve(which, qp, tmp_path)
     assert result.status == status.OPTIMAL

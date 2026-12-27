@@ -2,8 +2,14 @@
 
 cuOpt solves ``min c'x + (1/2) x'(Q + Q')x`` subject to
 ``cl <= A x <= cu`` and ``vl <= x <= vu`` on the GPU. The harness QP form
-``min (1/2) x'P x + q'x, l <= A x <= u`` maps onto it with ``Q = P / 2``
-and free variables, so the objective is identical.
+``min (1/2) x'P x + q'x, l <= A x <= u`` maps onto it with ``Q = P / 2``, so
+the objective is identical. The rows a loader declares to be bounds on
+variables become ``vl`` and ``vu`` (``qp_split.split_variable_bounds``), and
+cuOpt's reduced costs, their multipliers, go back to those rows. A variable
+with no declared bound is free: a reduced cost cuOpt leaves on one belongs to
+no bound it was given, so it is not used and shows as dual residual. cuOpt
+26.10.1 refuses a problem whose rows have no entry (``A_offsets must be set``),
+so where bounds are all there is they stay rows, which it solves.
 
 Rows with no finite bound on either side (``qp_split.free_row_mask``) are
 left out, as the HiGHS, Gurobi, OSQP, PDLP, PIQP and ProxQP adapters do, and
@@ -16,13 +22,13 @@ only). Six of them given to cuOpt without those rows (HS51, HS268, GENHS28,
 DPKLO1, LISWET1, QPLIB 8938) solved and passed the harness's check at the
 1e-4 tag. Nothing changes for a problem with no free row: QPLIB 9002, which
 has none, still ends in NumericalError. A problem whose every row is free
-reaches cuOpt with no rows, which has not been tried.
+reaches cuOpt with no rows, is refused and becomes ``solver_error``.
 
-Nothing is checked at run time. cuOpt's duals have the opposite sign to the
-harness convention (checked numerically on an active-bound LP), hence the
-default ``dual_sign: -1``; the setting overrides it if a release flips it,
-which would otherwise show up as large ``dual_res_rel`` on every solve. The
-``Q = P / 2`` objective mapping and the termination-status names were checked
+Nothing is checked at run time. cuOpt's duals and reduced costs have the
+opposite sign to the harness convention (checked numerically on an LP and a QP
+with active bounds), hence the default ``dual_sign: -1``, applied to both; the
+setting overrides it if a release flips it, which would otherwise show up as
+large ``dual_res_rel`` on every solve. The ``Q = P / 2`` objective mapping and the termination-status names were checked
 by hand on a GPU with ``probe_cuopt`` in ``tools/bench_modal.py`` and are
 pinned against a fake cuOpt in ``tests/test_cuopt_adapter.py``. Termination
 names are matched against a static table across spellings (``_STATUS_MAP``);
@@ -76,7 +82,13 @@ from .base import (
     settings_with_defaults,
     solver_import_failed,
 )
-from .qp_split import free_row_mask, normalize_qp_bounds, scatter_rows
+from .qp_split import (
+    free_row_mask,
+    normalize_qp_bounds,
+    scatter_rows,
+    split_variable_bounds,
+    with_bound_duals,
+)
 
 # What _import_cuopt imports, the modules every cuOpt solve goes through.
 CUOPT_MODULES = (
@@ -228,9 +240,15 @@ class CuOptSolverAdapter(SolverAdapter):
         q = np.asarray(qp["q"], dtype=np.float64)
         l, u = normalize_qp_bounds(qp["l"], qp["u"])
         m, n = a.shape
-        # Free rows are left out (see the module docstring); their duals are
-        # zero when the residuals are computed on the full problem.
-        kept = ~free_row_mask(l, u)
+        # Free rows and the rows passed as bounds on variables are left out
+        # (see the module docstring); the duals of the free ones are zero when
+        # the residuals are computed on the full problem.
+        free = free_row_mask(l, u)
+        bounds = split_variable_bounds(qp)
+        kept = bounds.general & ~free
+        if bounds.rows.size and not a[kept].nnz:
+            bounds = split_variable_bounds({**qp, "variable_bounds": None})
+            kept = ~free
         a_kept = a if kept.all() else a[np.flatnonzero(kept), :]
 
         model = data_model.DataModel()
@@ -242,8 +260,8 @@ class CuOptSolverAdapter(SolverAdapter):
         model.set_constraint_lower_bounds(l[kept])
         model.set_constraint_upper_bounds(u[kept])
         model.set_objective_coefficients(q)
-        model.set_variable_lower_bounds(np.full(n, -np.inf))
-        model.set_variable_upper_bounds(np.full(n, np.inf))
+        model.set_variable_lower_bounds(bounds.lower)
+        model.set_variable_upper_bounds(bounds.upper)
         if p.nnz > 0:
             half = sp.csr_matrix(p * 0.5)  # cuOpt symmetrizes as Q + Q', so Q = P/2
             model.set_quadratic_objective_matrix(
@@ -302,7 +320,8 @@ class CuOptSolverAdapter(SolverAdapter):
             # GPU solver: ``threads`` sets only its CPU-side num_cpu_threads.
             "threads": threads,
             "infeasibility_detection": settings["infeasibility_detection"],
-            "free_rows_dropped": int(m - a_kept.shape[0]),
+            "free_rows_dropped": int(np.count_nonzero(free & bounds.general)),
+            "variable_bounds": int(bounds.rows.size),
             "solve_time": _maybe_float(solution.get_solve_time()),
             "primal_objective": _maybe_float(solution.get_primal_objective()),
             "dual_objective": _maybe_float(solution.get_dual_objective()),
@@ -318,8 +337,10 @@ class CuOptSolverAdapter(SolverAdapter):
         if mapped in status.ANY_FEASIBLE:
             x = np.asarray(solution.get_primal_solution(), dtype=np.float64)
             y = np.asarray(solution.get_dual_solution(), dtype=np.float64)
-            if x.size == n and y.size == a_kept.shape[0] and finite_point(x, y):
-                y_full = scatter_rows(m, kept, dual_sign * y)
+            # Needed only when a bound's multiplier is in it.
+            z = np.asarray(solution.get_reduced_cost(), dtype=np.float64) if bounds.rows.size else np.zeros(n)
+            if x.size == n and y.size == a_kept.shape[0] and z.size == n and finite_point(x, y, z):
+                y_full = with_bound_duals(scatter_rows(m, kept, dual_sign * y), bounds, dual_sign * z)
                 kkt_dict = kkt.qp_residuals(p, q, sp.csc_matrix(a), l, u, x, y_full)
         iterations = None
         stats = info.get("lp_stats") or {}

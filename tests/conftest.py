@@ -381,7 +381,7 @@ class FakeCuOpt:
 
         import numpy as np
 
-        self.outcome: dict = {"status": "Optimal", "x": [], "y": [], "objective": 0.0,
+        self.outcome: dict = {"status": "Optimal", "x": [], "y": [], "z": [], "objective": 0.0,
                               "iterations": np.int64(17), "solve_time": 0.25}
         self.model_calls: dict[str, tuple] = {}
         self.parameters: dict[str, object] = {}
@@ -424,6 +424,7 @@ class FakeCuOpt:
                 get_lp_stats=lambda: {"nb_iterations": outcome["iterations"]},
                 get_primal_solution=lambda: outcome["x"],
                 get_dual_solution=lambda: outcome["y"],
+                get_reduced_cost=lambda: outcome["z"],
             )
 
         self.module = types.SimpleNamespace(
@@ -433,7 +434,7 @@ class FakeCuOpt:
         )
 
     def returns(self, status: str, **outcome) -> FakeCuOpt:
-        """Make the next solves end with ``status`` (and ``x``, ``y``, ...)."""
+        """Make the next solves end with ``status`` (and ``x``, ``y``, ``z``, ...)."""
         self.outcome.update(status=status, **outcome)
         return self
 
