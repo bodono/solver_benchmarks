@@ -63,6 +63,12 @@ def test_data_prepare_command_serializes_list_options_as_comma_joined():
     assert "subset=a,b,c" in cmd
 
 
+def test_data_prepare_command_leaves_out_null_options():
+    # --option subset=None would ask for a problem named None.
+    cfg = DatasetConfig(name="cblib", dataset_options={"subset": None, "max_size_mb": 5})
+    assert data_prepare_command(cfg) == "bench data prepare cblib --option max_size_mb=5"
+
+
 def test_data_prepare_command_appends_all_flag_and_problem_options():
     cfg = DatasetConfig(name="qplib")
     cmd = data_prepare_command(

@@ -466,6 +466,106 @@ def test_a_merge_of_verified_copies_is_verified_again_with_a_warning(tmp_path):
     assert any("--verify-tol 0.01" in warning for warning in warnings)
 
 
+def test_a_merge_of_copies_verified_at_different_slacks_warns(tmp_path):
+    for name, slack in (("a", 10.0), ("b", 100.0)):
+        run = _write_run(tmp_path / name, [_row(f"p_{name}", "optimal", _kkt(1e-9))], run_id=name)
+        kkt_verify(run, tmp_path / f"{name}_copy", slack=slack)
+    merge_runs([tmp_path / "a_copy", tmp_path / "b_copy"], tmp_path / "merged")
+    (warning,) = load_results(tmp_path / "merged").attrs["verification"]["warnings"]
+    assert "at 100 x each solver's requested tolerance" in warning
+
+
+# --- guards of the frame path, also tested for kkt-verify in test_derive.py -----
+
+
+def test_a_late_row_marked_only_by_status_before_timeout_is_not_promoted(tmp_path):
+    row = _row("late", "time_limit", _kkt(1e-9), info={"status_before_timeout": "optimal"})
+    df = _by_problem(load_results(_write_run(tmp_path / "run", [row])))
+    assert (df.loc["late", "status"], df.loc["late", "verify.verdict"]) == ("time_limit", "over_time_limit")
+
+
+def test_an_unsupported_cone_does_not_excuse_another_missing_residual(tmp_path):
+    cones = {"form": "cone", "primal_cone_res_rel": None, "dual_cone_res_rel": None, "unsupported_cones": ["cs"]}
+    rows = [_row("cones", "optimal", _kkt(1e-9, **cones)),
+            _row("no_dual", "optimal", {**_kkt(1e-9, **cones), "dual_res_rel": None})]
+    df = _by_problem(load_results(_write_run(tmp_path / "run", rows)))
+    assert (df.loc["cones", "status"], df.loc["cones", "verify.verdict"]) == ("optimal", "unverified_cones")
+    assert df.loc["no_dual", "status"] == "optimal_inaccurate"
+    assert df.loc["no_dual", "verify.verdict"] == "missing_residuals"
+
+
+# --- what verification decided about a certificate ------------------------------
+
+
+def test_the_certificate_summary_is_the_same_for_a_run_and_its_verified_copy(tmp_path):
+    from solver_benchmarks.analysis.tables import kkt_certificate_summary
+
+    infeasible = {"metadata": {"expected_status": "infeasible"}}
+    feasible = {"metadata": {"expected_status": "optimal"}}
+    inaccurate = "primal_infeasible_inaccurate"
+    # An infinite residual is stored as null.
+    infinite = {**_cert(5e-7), "bty": 1.0, "cert_res": None, "valid": False}
+    rows = [
+        _row("infinite", inaccurate, infinite, **infeasible),
+        _row("fails", inaccurate, _cert(5e-2), **infeasible),
+        _row("ruled_out", inaccurate, _cert(1e-9), **feasible),
+        _row("no_proof", inaccurate, _cert(1e-9, cert_proof=False)),
+        _row("ruled_out_accurate", "primal_infeasible", _cert(1e-9), **feasible),
+        _row("good", inaccurate, _cert(1e-9), **infeasible),
+        _row("unknown_proof", inaccurate, _cert(1e-9)),
+        _row("none", inaccurate, None, **infeasible),
+        _row("other_kind", inaccurate, {**_cert(1e-9), "certificate": "dual_infeasible"}, **infeasible),
+    ]
+    run = _write_run(tmp_path / "run", rows)
+    kkt_verify(run, tmp_path / "copy")
+    for path in (run, tmp_path / "copy"):
+        df = load_results(path)
+        certificate = _by_problem(df)["verify.certificate"].to_dict()
+        assert [name for name, value in certificate.items() if value is False] == [
+            "infinite", "fails", "ruled_out", "no_proof", "ruled_out_accurate", "other_kind"], path
+        assert certificate["good"] is True
+        assert pd.isna(certificate["unknown_proof"]) and pd.isna(certificate["none"])
+        summary = kkt_certificate_summary(df).iloc[0]
+        assert (summary["cert_count"], summary["cert_valid"], summary["cert_invalid"], summary["cert_unknown"]) == (
+            8, 1, 6, 1), path
+
+
+def test_the_certificate_summary_of_a_copy_without_the_decision_reads_its_verdicts(tmp_path):
+    from solver_benchmarks.analysis.tables import kkt_certificate_summary
+
+    infeasible = {"metadata": {"expected_status": "infeasible"}}
+    run = _write_run(tmp_path / "run", [_row("good", "primal_infeasible", _cert(1e-9), **infeasible),
+                                        _row("fails", "primal_infeasible_inaccurate", _cert(5e-2), **infeasible)])
+    kkt_verify(run, tmp_path / "copy")
+    old = [json.loads(line) for line in _jsonl(tmp_path / "copy").splitlines()]
+    for row in old:
+        del row["metadata"]["kkt_verify"]["certificate"]
+    (tmp_path / "copy" / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in old))
+    summary = kkt_certificate_summary(load_results(tmp_path / "copy")).iloc[0]
+    assert (summary["cert_valid"], summary["cert_invalid"], summary["cert_unknown"]) == (1, 1, 0)
+
+
+# --- a requested tolerance for a solver the run does not have ------------------
+
+
+def test_a_requested_tolerance_that_matches_no_solver_id_is_named(tmp_path):
+    rows = [_row("ok", "optimal", _kkt(5e-4)), _row("other", "optimal", _kkt(5e-4), solver_id="other_1e-4")]
+    run = _write_run(tmp_path / "run", rows, solvers=(SCS, {**SCS, "id": "other_1e-4"}))
+    df = load_results(run, verify=VerifyPolicy(requested_tol={"scs_1e4": 0.1, "scs_1e-4": 0.1}))
+    (warning,) = df.attrs["verification"]["warnings"]
+    assert "--requested-tol names scs_1e4, which no row of this run has" in warning
+    assert "other_1e-4, scs_1e-4" in warning
+    assert _by_problem(df).loc["ok", "verify.tol"] == pytest.approx(1.0)
+    # Rows left out by select are still the run's.
+    kept = load_results(run, verify=VerifyPolicy(requested_tol={"other_1e-4": 0.1}),
+                        select=lambda rows: rows[rows["solver_id"] == "scs_1e-4"])
+    assert kept.attrs["verification"]["warnings"] == []
+    result = CliRunner().invoke(main, ["summary", str(run), "--requested-tol", "scs_1e4=0.1"])
+    assert result.exit_code == 0 and "--requested-tol names scs_1e4" in result.stderr
+    result = CliRunner().invoke(main, ["kkt-verify", str(run), "--requested-tol", "scs_1e4=0.1"])
+    assert result.exit_code == 0 and "warning: --requested-tol names scs_1e4" in result.stderr
+
+
 # --- one rule: the loader and kkt-verify agree, whatever the storage -----------
 
 

@@ -6,6 +6,7 @@ import pytest
 from click.testing import CliRunner
 from conftest import with_passing_kkt
 
+from solver_benchmarks.analysis.load import load_results
 from solver_benchmarks.analysis.markdown_report import write_run_report
 from solver_benchmarks.analysis.profiles import performance_profile, shifted_geomean
 from solver_benchmarks.analysis.tables import completion_summary, expected_results, missing_results
@@ -280,3 +281,119 @@ def test_recorded_options_go_through_a_subclass_constructor():
     assert dataset.extra == 3
     plain = SyntheticQPDataset.from_recorded_options(options={"unread": 1})
     assert plain.options == {"unread": 1}
+
+
+# --- rows the manifest does not plan ---
+
+
+def _planned_and_leftover_run(tmp_path, *, leftovers=True):
+    """A finished plan of solver ``new`` on ``d``, and what an earlier config
+    left in the directory: a solver and a dataset the manifest does not have."""
+    run = tmp_path / "run"
+    run.mkdir()
+    config = {"datasets": [{"name": "synthetic_qp", "id": "d", "include": ["one_variable_eq", "one_variable_lp"]}],
+              "solvers": [{"id": "new", "solver": "scs", "settings": {}}]}
+    (run / "manifest.json").write_text(json.dumps({"config": config}))
+    keys = [("d", "one_variable_eq", "new"), ("d", "one_variable_lp", "new")]
+    if leftovers:
+        keys += [("d", "one_variable_eq", "old"), ("gone", "one_variable_eq", "new"), ("gone", "x", "new")]
+    rows = [with_passing_kkt({"dataset": d, "problem": p, "solver_id": s, "status": "optimal", "run_time_seconds": 1.0})
+            for d, p, s in keys]
+    (run / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return run
+
+
+def test_rows_outside_the_manifest_are_named_and_still_compared(tmp_path):
+    run = _planned_and_leftover_run(tmp_path)
+    named = "3 rows of 2 solver/dataset pairs the manifest does not plan are compared too"
+    runner = CliRunner()
+    missing = runner.invoke(main, ["missing", str(run)])
+    assert missing.exit_code == 0, missing.output
+    assert "No missing results among the solves the manifest plans." in missing.output
+    assert named in missing.output and "new on gone (2)" in missing.output and "old on d (1)" in missing.output
+    assert named in runner.invoke(main, ["summary", str(run)]).output
+
+    write_run_report(run)
+    report = (run / "report" / "index.md").read_text()
+    summary = report.split("## Executive Summary")[1].split("\n## ")[0]
+    assert "duplicate rows among the solves the manifest plans." in summary and named in summary
+    assert "duplicate rows." not in summary
+    assert "| Rows outside the manifest | 3 |" in report
+    assert named in report.split("## Run Completion")[1].split("\n## ")[0]
+    outside = pd.read_csv(run / "report" / "rows_outside_manifest.csv")
+    assert sorted(outside.itertuples(index=False, name=None)) == [("new", "gone", 2), ("old", "d", 1)]
+    # The plan itself is complete, and the comparison keeps every row.
+    completion = pd.read_csv(run / "report" / "completion.csv")
+    assert completion["complete"].tolist() == [True]
+    headline = pd.read_csv(run / "report" / "headline_solver_metrics.csv").set_index("solver_id")
+    assert headline["success_count"].to_dict() == {"new": 4, "old": 1}
+
+
+def test_a_run_of_the_planned_rows_only_gets_the_plain_all_clear(tmp_path):
+    run = _planned_and_leftover_run(tmp_path, leftovers=False)
+    assert CliRunner().invoke(main, ["missing", str(run)]).output == "No missing results.\n"
+    write_run_report(run)
+    report = (run / "report" / "index.md").read_text()
+    assert "Completion checks found no missing, unexpected, or duplicate rows." in report
+    assert "| Rows outside the manifest | 0 |" in report
+    assert "does not plan" not in report
+
+
+def test_a_problem_no_longer_included_is_unexpected(tmp_path):
+    run = _planned_and_leftover_run(tmp_path, leftovers=False)
+    manifest = json.loads((run / "manifest.json").read_text())
+    manifest["config"]["datasets"][0]["include"] = ["one_variable_eq"]
+    (run / "manifest.json").write_text(json.dumps(manifest))
+    (row,) = completion_summary(run, load_results(run)).to_dict("records")
+    assert (row["expected"], row["missing"], row["unexpected"], row["complete"]) == (1, 0, 1, False)
+
+
+# --- a directory that is no run, a run without its manifest, a metric nobody has ---
+
+
+@pytest.mark.parametrize("command", ["summary", "failures", "missing", "profile", "geomean", "plot", "report"])
+def test_analysis_of_a_directory_that_is_no_run_is_refused_and_writes_nothing(tmp_path, command):
+    parent = tmp_path / "results"
+    (parent / "run").mkdir(parents=True)
+    result = CliRunner().invoke(main, [command, str(parent)])
+    assert result.exit_code == 1 and "is not a run directory" in result.output
+    assert [path.name for path in parent.iterdir()] == ["run"]
+
+
+def test_a_report_of_a_run_without_results_leaves_no_empty_directory(tmp_path):
+    run = _planned_and_leftover_run(tmp_path)
+    (run / "results.jsonl").unlink()
+    result = CliRunner().invoke(main, ["report", str(run)])
+    assert result.exit_code == 0, result.output
+    assert not (run / "report").exists()
+
+
+def test_missing_without_a_manifest_says_nothing_was_checked(tmp_path):
+    run = _planned_and_leftover_run(tmp_path)
+    (run / "manifest.json").unlink()
+    result = CliRunner().invoke(main, ["missing", str(run)])
+    assert result.exit_code == 1
+    assert "no manifest.json" in result.output and "No missing results" not in result.output
+    # The other commands compare what was recorded.
+    assert CliRunner().invoke(main, ["failures", str(run)]).exit_code == 0
+
+
+def test_a_run_left_with_only_its_parquet_is_still_analysed(tmp_path):
+    from solver_benchmarks.core.storage import normalize_table_for_parquet, read_results_jsonl
+
+    run = _planned_and_leftover_run(tmp_path)
+    normalize_table_for_parquet(read_results_jsonl(run / "results.jsonl")).to_parquet(run / "results.parquet")
+    for name in ("results.jsonl", "manifest.json"):
+        (run / name).unlink()
+    result = CliRunner().invoke(main, ["failures", str(run)])
+    assert result.exit_code == 0 and "old" in result.output
+
+
+@pytest.mark.parametrize("command", ["profile", "geomean", "plot", "report"])
+def test_a_metric_no_result_has_is_refused(tmp_path, command):
+    run = _planned_and_leftover_run(tmp_path)
+    before = sorted(run.iterdir())
+    result = CliRunner().invoke(main, [command, str(run), "--metric", "run_time_second"])
+    assert result.exit_code == 1
+    assert "'run_time_second' (did you mean 'run_time_seconds'?)" in result.output
+    assert sorted(run.iterdir()) == before

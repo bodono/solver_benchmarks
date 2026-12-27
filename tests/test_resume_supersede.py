@@ -552,6 +552,19 @@ def test_resume_false_refuses_a_run_directory_with_results(
     assert len(fake_worker.calls) == 2
 
 
+@pytest.mark.parametrize("resume", [True, False])
+def test_a_run_never_replaces_results_left_only_in_the_parquet(
+    fake_worker, tmp_path: Path, repo_root: Path, resume
+):
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    store.results_jsonl_path.unlink()
+    kept = {path: path.read_bytes() for path in (store.results_parquet_path, store.manifest_path)}
+    config = _config(tmp_path, settings={"eps_abs": 1e-3}, resume=resume)
+    with pytest.raises(RuntimeError, match="has results.parquet but no results.jsonl"):
+        run_benchmark(config, run_dir=store.run_dir, repo_root=repo_root)
+    assert {path: path.read_bytes() for path in kept} == kept
+
+
 def test_resume_false_still_adds_other_solvers_to_a_shared_run_directory(
     fake_worker, tmp_path: Path, repo_root: Path
 ):

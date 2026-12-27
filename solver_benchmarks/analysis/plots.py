@@ -34,8 +34,8 @@ from solver_benchmarks.analysis.outcomes import with_expected_outcomes
 from solver_benchmarks.analysis.penalties import geomean_time_limits
 from solver_benchmarks.analysis.profiles import (
     TIME_METRICS,
+    comparable_solves,
     complete_results,
-    drop_solvers_without_metric,
     performance_profile,
     profile_floor,
     shifted_geomean,
@@ -315,6 +315,7 @@ def _write_cactus(
     """
     if metric not in results:
         return None
+    results, expected, _ = comparable_solves(results, metric, expected=expected)
     # One row per solve, as in the profile: duplicated attempts (merged
     # shards, resumes) would otherwise each add a step past 1.0.
     deduped = one_row_per_solve(results, metric=metric)
@@ -331,8 +332,7 @@ def _write_cactus(
     if successful.empty:
         return None
 
-    compared, compared_expected = drop_solvers_without_metric(results, metric, expected=expected)
-    problem_count = _unique_problem_count(complete_results(compared, expected=compared_expected))
+    problem_count = _unique_problem_count(complete_results(results, expected=expected))
     fig, ax = plt.subplots(figsize=(8, 5), constrained_layout=True)
     has_positive = False
     # On a log axis a literal zero would map to -inf. Values below the

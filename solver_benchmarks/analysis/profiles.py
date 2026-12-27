@@ -10,6 +10,7 @@ from collections.abc import Mapping
 import numpy as np
 import pandas as pd
 
+from solver_benchmarks.analysis.outcomes import expected_outcomes
 from solver_benchmarks.analysis.outcomes import success_mask as solved_mask
 from solver_benchmarks.core import status
 
@@ -171,7 +172,8 @@ def performance_profile(
     ``aggfunc="first"``.
 
     Problems on which every solver failed remain in the denominator,
-    with infinite ratios for every solver. Successful metrics are floored at
+    with infinite ratios for every solver; what ``metric`` leaves out is
+    said at :func:`comparable_solves`. Successful metrics are floored at
     ``min_value`` before taking ratios: by default 0.01 for time in seconds,
     1 for iterations, and 0 for other metrics. With a zero floor, zero metrics
     tie at ratio 1 when the best is zero; positive values then have infinite
@@ -188,7 +190,7 @@ def performance_profile(
         min_value = profile_floor(metric)
     if not np.isfinite(min_value) or min_value < 0:
         raise ValueError("min_value must be finite and nonnegative")
-    results, expected = drop_solvers_without_metric(results, metric, success_statuses, expected=expected)
+    results, expected, _ = comparable_solves(results, metric, success_statuses, expected=expected)
     results = complete_results(results, expected=expected)
     if results.empty:
         return pd.DataFrame()
@@ -249,43 +251,92 @@ def performance_profile(
     return pd.DataFrame(profile)
 
 
-def drop_solvers_without_metric(
+def comparable_solves(
     results: pd.DataFrame,
     metric: str,
     success_statuses: set[str] | None = None,
     *,
     expected: pd.DataFrame | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame | None]:
-    """Leave out solvers that report no value of ``metric`` on any success.
+) -> tuple[pd.DataFrame, pd.DataFrame | None, list[str]]:
+    """``results`` and ``expected`` without what ``metric`` cannot compare,
+    and a sentence on each thing left out (also logged as a warning).
 
-    Several adapters never set ``solve_time_seconds`` or
-    ``setup_time_seconds``; scoring their solved problems as failures on
-    such a metric would rank a solver that solved everything with one that
-    solved nothing. A solver with at least one success and the metric
-    missing (null) on all of them is dropped from the comparison (and from
-    ``expected``) with a warning. A solver that does report the metric is
-    still charged for a success without a usable value (missing, negative
-    or not finite), so a solver cannot skip its hard problems by not
-    reporting them.
+    Problems: a certificate has no solution residuals, and a solution no
+    certificate residual, so a ``kkt.*`` metric is compared only on the
+    problems whose answer has it: the certificate residuals on problems
+    known to be infeasible or unbounded, the others on the rest. A correct
+    answer would otherwise be charged as a failure.
+
+    Solvers that report no value of ``metric`` on any success: several
+    adapters never set ``solve_time_seconds`` or ``setup_time_seconds``;
+    scoring their solved problems as failures on such a metric would rank a
+    solver that solved everything with one that solved nothing. A solver
+    that does report the metric is still charged for a success without a
+    usable value (missing, negative or not finite), so a solver cannot skip
+    its hard problems by not reporting them.
     """
+    notes: list[str] = []
     if results.empty or "solver_id" not in results or "status" not in results:
-        return results, expected
+        return results, expected, notes
+    if metric.startswith("kkt.") and "problem" in results:
+        results, expected, left_out = _problems_with_residual(results, expected, metric)
+        if left_out:
+            known = "not known" if _is_certificate_field(metric) else "known"
+            notes.append(
+                f"The {metric} comparison leaves out {left_out} problem{'' if left_out == 1 else 's'} {known} "
+                "to be infeasible or unbounded, where a correct answer has no value for it"
+            )
     raw = results[metric] if metric in results else pd.Series(np.nan, index=results.index)
     solved = solved_mask(results, success_statuses)
     reported = solved & raw.notna()
     by_solver = pd.DataFrame({"solver_id": results["solver_id"], "solved": solved, "reported": reported})
     counts = by_solver.groupby("solver_id", observed=True)[["solved", "reported"]].sum()
     silent = sorted(str(solver) for solver in counts.index[(counts["solved"] > 0) & (counts["reported"] == 0)])
-    if not silent:
-        return results, expected
-    _warn_once(
-        f"Leaving {', '.join(silent)} out of the {metric} comparison: "
-        "no successful solve reports a value for it"
-    )
-    keep = ~results["solver_id"].astype(str).isin(silent)
-    if expected is not None and "solver_id" in expected:
-        expected = expected[~expected["solver_id"].astype(str).isin(silent)]
-    return results[keep], expected
+    if silent:
+        notes.append(
+            f"The {metric} comparison leaves out {', '.join(silent)}: no successful solve reports a value for it"
+        )
+        results = results[~results["solver_id"].astype(str).isin(silent)]
+        if expected is not None and "solver_id" in expected:
+            expected = expected[~expected["solver_id"].astype(str).isin(silent)]
+    for note in notes:
+        _warn_once(note)
+    return results, expected, notes
+
+
+# Fields of a certificate record that a solution's record does not have
+# (analysis/kkt.py), without the ``kkt.`` prefix.
+_CERTIFICATE_FIELDS = ("cert_", "Aty_", "Px_", "Ax_cone_res", "bty", "support", "qtx")
+
+
+def _is_certificate_field(metric: str) -> bool:
+    return metric.removeprefix("kkt.").startswith(_CERTIFICATE_FIELDS)
+
+
+def _problems_with_residual(
+    results: pd.DataFrame, expected: pd.DataFrame | None, metric: str
+) -> tuple[pd.DataFrame, pd.DataFrame | None, int]:
+    """The rows of the problems whose correct answer has the residual
+    ``metric``, and the number of problems left out. A problem is known to be
+    infeasible or unbounded when any of its rows says so."""
+    if expected is not None and expected.empty:
+        expected = None
+    keys = ["dataset", "problem"] if "dataset" in results else ["problem"]
+    frames = [results] if expected is None else [results, expected.reindex(columns=[*keys, "solver_id"])]
+    outcome = [
+        frame[keys].assign(certificate=expected_outcomes(frame).isin(list(status.CERTIFICATE_SUCCESS)).to_numpy())
+        for frame in frames
+    ]
+    certificate = pd.concat(outcome, ignore_index=True).groupby(keys, observed=True)["certificate"].any()
+    kept = certificate if _is_certificate_field(metric) else ~certificate
+
+    def rows(frame: pd.DataFrame) -> pd.DataFrame:
+        index = pd.MultiIndex.from_frame(frame[keys]) if len(keys) > 1 else pd.Index(frame[keys[0]])
+        return frame[kept.reindex(index, fill_value=True).to_numpy(dtype=bool)]
+
+    if expected is not None and set(keys) <= set(expected.columns):
+        expected = rows(expected)
+    return rows(results), expected, int((~kept).sum())
 
 
 @functools.lru_cache(maxsize=256)
@@ -355,8 +406,8 @@ def shifted_geomean(
 
     Missing solves receive the failure penalty, as do successes without a
     value of ``metric`` from a solver that reports it elsewhere; solvers
-    that never report it are left out (see
-    :func:`drop_solvers_without_metric`). Supply ``expected`` with
+    that never report it, and problems whose correct answer has no value for
+    it, are left out (see :func:`comparable_solves`). Supply ``expected`` with
     problem/solver identities to include completely absent problems or solvers;
     otherwise the observed sets are crossed. Success-only means still omit
     failures, while their counts describe the same comparison universe.
@@ -374,7 +425,7 @@ def shifted_geomean(
         success_statuses = set(status.SOLUTION_PRESENT)
     if shift is None:
         _, shift = metric_defaults(metric)
-    results, expected = drop_solvers_without_metric(results, metric, success_statuses, expected=expected)
+    results, expected, _ = comparable_solves(results, metric, success_statuses, expected=expected)
     results = complete_results(results, expected=expected)
     if "problem" in results:
         keys = ["dataset", "problem"] if "dataset" in results else ["problem"]

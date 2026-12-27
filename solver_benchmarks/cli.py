@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import threading
@@ -25,6 +26,8 @@ from solver_benchmarks.analysis.tables import (
     expected_results,
     failure_rates,
     missing_results,
+    rows_outside_manifest,
+    rows_outside_manifest_text,
     solver_metrics,
 )
 from solver_benchmarks.analysis.verify import (
@@ -181,13 +184,15 @@ def data_status_cmd(
                 status = dataset_obj.data_status()
         marker = "available" if status.available else "missing"
         path = str(status.data_dir) if status.data_dir is not None else ""
+        # `bench data prepare` rather than the dataset's own script, which
+        # would not be given the repository root and options of this command.
         command = (
             data_prepare_command(
                 DatasetConfig(name=name, dataset_options=dataset_options),
                 repo_root=repo_root,
             )
-            if getattr(dataset_obj, "automatic_download", False)
-            else status.prepare_command or ""
+            if getattr(dataset_obj, "automatic_download", False) or status.prepare_command
+            else ""
         )
         click.echo(
             f"{status.dataset}\t{marker}\t{status.problem_count}\t"
@@ -482,15 +487,33 @@ def _verification_policy(
         raise click.UsageError(str(exc)) from exc
 
 
-def _load_verified(run_dir: Path, verify: bool | VerifyPolicy, *, header: str = "stdout"):
+def _require_run(run_dir: Path) -> None:
+    """Refuse a directory that is not a run, which would read as an empty one."""
+    if not any((run_dir / name).is_file() for name in ("results.jsonl", "results.parquet", "manifest.json")):
+        raise click.ClickException(
+            f"{run_dir} is not a run directory: it has no results.jsonl, results.parquet or manifest.json"
+        )
+
+
+def _load_verified(
+    run_dir: Path, verify: bool | VerifyPolicy, *, metric: str | None = None, header: str = "stdout"
+):
     """``load_results`` with the verification options; prints how statuses
     were decided (to stdout, or stderr for commands whose output is file
-    paths) and any warning."""
+    paths) and any warning. A ``metric`` that is no column of the results
+    is refused: every solve would count as a failure under it."""
+    _require_run(run_dir)
     try:
         df = load_results(run_dir, verify=verify)
     except VerifyInputError as exc:
         raise click.ClickException(str(exc)) from exc
     if not df.empty:
+        if metric is not None and metric not in df.columns:
+            close = close_names(metric, set(df.columns))
+            raise click.ClickException(
+                f"No row of {run_dir} has a value for the metric {metric!r}"
+                + (f" (did you mean {close[0]!r}?)" if close else "")
+            )
         info = verification_info(df)
         click.echo(verification_header(info), err=header == "stderr")
         for warning in info.get("warnings") or []:
@@ -528,6 +551,9 @@ def summary_cmd(run_dir: Path, repo_root: Path | None, data_root: Path | None, *
     if not completion.empty:
         click.echo("\nCompletion:")
         click.echo(completion.to_string(index=False))
+    outside = rows_outside_manifest(run_dir, df, repo_root=repo_root, data_root=data_root)
+    if not outside.empty:
+        click.echo(rows_outside_manifest_text(outside))
     for message in expected_problems_unknown(run_dir, repo_root=repo_root, data_root=data_root).values():
         click.echo(message)
 
@@ -551,14 +577,22 @@ def failures_cmd(run_dir: Path, repo_root: Path | None, data_root: Path | None, 
 @click.option("--repo-root", type=click.Path(path_type=Path), default=None)
 @_analysis_data_root_option
 def missing_cmd(run_dir: Path, repo_root: Path | None, data_root: Path | None) -> None:
+    _require_run(run_dir)
+    if not (run_dir / "manifest.json").is_file():
+        raise click.ClickException(
+            f"{run_dir} has no manifest.json, so there is no plan to check its results against"
+        )
     # Which rows exist, not their statuses: no verification needed.
     df = load_results(run_dir, verify=False)
     missing = missing_results(run_dir, df, repo_root=repo_root, data_root=data_root)
     unknown = expected_problems_unknown(run_dir, repo_root=repo_root, data_root=data_root)
+    outside = rows_outside_manifest(run_dir, df, repo_root=repo_root, data_root=data_root)
     if not missing.empty:
         click.echo(missing.to_string(index=False))
     elif not unknown:
-        click.echo("No missing results.")
+        click.echo("No missing results." if outside.empty else "No missing results among the solves the manifest plans.")
+    if not outside.empty:
+        click.echo(rows_outside_manifest_text(outside))
     for message in unknown.values():
         click.echo(message)
 
@@ -570,7 +604,7 @@ def missing_cmd(run_dir: Path, repo_root: Path | None, data_root: Path | None) -
 @_analysis_data_root_option
 @_verification_options
 def profile_cmd(run_dir: Path, metric: str, repo_root: Path | None, data_root: Path | None, **verification) -> None:
-    df = _load_verified(run_dir, _verification_policy(**verification), header="stderr")
+    df = _load_verified(run_dir, _verification_policy(**verification), metric=metric, header="stderr")
     profile = performance_profile(
         df, metric=metric, expected=expected_results(run_dir, repo_root=repo_root, data_root=data_root)
     )
@@ -602,7 +636,7 @@ def geomean_cmd(
     data_root: Path | None,
     **verification,
 ) -> None:
-    df = _load_verified(run_dir, _verification_policy(**verification), header="stderr")
+    df = _load_verified(run_dir, _verification_policy(**verification), metric=metric, header="stderr")
     try:
         result = shifted_geomean(
             df,
@@ -643,7 +677,7 @@ def plot_cmd(
     # Imported here: matplotlib costs every other command a second at start-up.
     from solver_benchmarks.analysis.plots import write_analysis_plots
 
-    results = _load_verified(run_dir, _verification_policy(**verification), header="stderr")
+    results = _load_verified(run_dir, _verification_policy(**verification), metric=metric, header="stderr")
     try:
         paths = write_analysis_plots(
             run_dir,
@@ -686,6 +720,13 @@ def merge_cmd(out_dir: Path, run_dirs: tuple[Path, ...], overwrite: bool) -> Non
             "warning: these runs were verified differently ("
             + "; ".join(summary["mixed_verification"])
             + "); the merged run is verified again from the reported statuses when it is analysed",
+            err=True,
+        )
+    mixed = summary["mixed_settings"]
+    if mixed:
+        click.echo(
+            "warning: these runs gave the same solver id different settings or time limits, so its rows are "
+            f"not of one configuration (bench report lists each): {', '.join(mixed)}",
             err=True,
         )
     mixed = summary["mixed_forms"]
@@ -777,8 +818,9 @@ def kkt_verify_cmd(
         ]
         if given:
             raise click.UsageError(f"--tol holds every row to one tolerance; {', '.join(given)} would not be used")
-    out = output_dir or run_dir.parent / (
-        f"{run_dir.name}_kkt{tol:.0e}" if tol is not None else f"{run_dir.name}_verified"
+    run = Path(os.path.abspath(run_dir))  # "." has no name to derive one from
+    out = output_dir or run.parent / (
+        f"{run.name}_kkt{_tolerance_text(tol)}" if tol is not None else f"{run.name}_verified"
     )
     try:
         overrides = parse_requested_tol(requested_tol)
@@ -813,8 +855,12 @@ def kkt_verify_cmd(
                 if solver_id in summary["over_time_limit"]
                 else ""
             )
-            + (f"\trequested={_tolerance_text(seen.get('requested_tol'))}" if seen.get("requested_tol") else "")
-            + (f"\tcheck={_tolerance_text(seen.get('tol'))}" if seen.get("tol") else "")
+            # Several values where the solver's rows differ.
+            + "".join(
+                f"\t{name}={','.join(_tolerance_text(float(value)) for value in seen[key])}"
+                for name, key in (("requested", "requested_tol"), ("check", "tol"))
+                if seen.get(key)
+            )
         )
     for key, what in (
         ("unverified_cones", "claimed optima whose cone distances could not be checked"),
@@ -833,15 +879,18 @@ def kkt_verify_cmd(
             + ", ".join(f"{solver_id}={count}" for solver_id, count in sorted(summary["missing_residuals"].items())),
             err=True,
         )
+    for warning in summary.get("warnings") or []:
+        click.echo(f"warning: {warning}", err=True)
     if summary.get("skipped_lines"):
         click.echo(f"warning: skipped {summary['skipped_lines']} unparseable result lines", err=True)
     click.echo(str(out))
 
 
-def _tolerance_text(values) -> str:
-    """``1e-04``: a solver's tolerances, several values joined by commas
-    where its rows differ."""
-    return ",".join(f"{float(value):.0e}" for value in values or [])
+def _tolerance_text(value: float) -> str:
+    """``1e-04``, ``1.5e-03``: ``value`` with as many digits as it needs
+    (10 x 1e-6, which is 9.999999999999999e-06, is ``1e-05``)."""
+    shown = (f"{value:.{digits}e}" for digits in range(17))
+    return next((text for text in shown if math.isclose(float(text), value, rel_tol=1e-12)), repr(value))
 
 
 @contextlib.contextmanager
@@ -878,7 +927,7 @@ def report_cmd(
     # second at start-up.
     from solver_benchmarks.analysis.markdown_report import write_run_report
 
-    results = _load_verified(run_dir, _verification_policy(**verification), header="stderr")
+    results = _load_verified(run_dir, _verification_policy(**verification), metric=metric, header="stderr")
     try:
         paths = write_run_report(
             run_dir,

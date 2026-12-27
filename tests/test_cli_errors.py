@@ -204,6 +204,20 @@ def test_data_status_of_one_dataset_rejects_an_option_it_does_not_take(repo_root
     assert "Traceback" not in result.output
 
 
+@pytest.mark.parametrize("dataset", ["dimacs", "sdplib", "cutest_qp", "cblib"])
+def test_data_status_prints_the_command_that_prepares_the_folder_it_looked_in(tmp_path, dataset):
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    result = CliRunner().invoke(
+        cli.main,
+        ["data", "status", dataset, "--repo-root", str(tmp_path), "--option", f"data_root={data_root}"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "\tmissing\t" in result.output
+    command = f"bench data prepare {dataset} --repo-root {tmp_path} --option data_root={data_root}"
+    assert command in result.output.split("\t")
+
+
 def test_data_status_of_every_dataset_skips_one_that_rejects_the_value(linked_repo_root):
     result = CliRunner().invoke(
         cli.main, ["data", "status", "--repo-root", str(linked_repo_root), "--option", "subset=feasible"]

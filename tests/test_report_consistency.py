@@ -1085,3 +1085,276 @@ def test_report_plots_use_the_expected_problems_and_the_report_resolution(tmp_pa
     assert kkt.loc["a", "primal_res_rel_max"] == 5e-4
     # the boxplot draws the attempt the tables describe (fewest iterations)
     assert sorted(boxes[0]["a"].tolist()) == sorted(np.log10([5e-4, 1e-9]).tolist())
+
+
+# --- a merge's report describes every merged run ---
+
+
+def _shard(tmp_path, name, solver, *, cpu, settings=None, timeout=60, problems=("p1",), dataset="d"):
+    run = tmp_path / name
+    run.mkdir()
+    (run / "manifest.json").write_text(json.dumps({
+        "run_id": name, "created_at_utc": f"created-{name}",
+        "system": {"cpu": {"model": cpu, "logical_count": 10}, "memory": {"available_bytes": 2**30 * len(name)}},
+        "config": {
+            "name": name, "timeout_seconds": timeout, "config_hash": f"hash-{name}",
+            "datasets": [{"id": dataset, "name": "synthetic_qp", "include": list(problems)}],
+            "solvers": [{"id": solver, "solver": "scs", "settings": settings or {}}]}}))
+    rows = [with_passing_kkt({**_row(problem, solver), "dataset": dataset}) for problem in problems]
+    (run / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return run
+
+
+def _sections(report: Path) -> dict[str, str]:
+    """The report's text by heading, whatever its level."""
+    sections, title = {}, ""
+    for line in (report / "index.md").read_text().splitlines():
+        if line.startswith("#"):
+            title = line.lstrip("#").strip()
+        sections[title] = sections.get(title, "") + line + "\n"
+    return sections
+
+
+def test_report_of_a_merge_describes_every_machine_and_setting(tmp_path, repo_root):
+    from solver_benchmarks.analysis.derive import kkt_verify, merge_runs
+
+    mac = _shard(tmp_path, "mac", "scs", cpu="Apple M4", settings={"eps_abs": 1e-4})
+    mac2 = _shard(tmp_path, "mac_second", "other", cpu="Apple M4")
+    xeon = _shard(tmp_path, "xeon", "scs", cpu="Intel Xeon", settings={"eps_abs": 1e-9}, timeout=900,
+                  dataset="e", problems=("q1",))
+    merge_runs([mac, mac2], tmp_path / "macs")
+    merge_runs([tmp_path / "macs", xeon], tmp_path / "merged")  # nested
+    kkt_verify(tmp_path / "merged", tmp_path / "verified", tol=1e-3)
+    for run in ("merged", "verified"):
+        write_run_report(tmp_path / run, output_dir=tmp_path / f"{run}_report", repo_root=repo_root)
+        sections = _sections(tmp_path / f"{run}_report")
+        system = sections["System"]
+        # One row per machine: the free memory at the start does not make another.
+        assert "3 merged runs were made on 2 systems" in system
+        apple = next(line for line in system.splitlines() if "Apple M4" in line)
+        assert "mac, mac_second" in apple and "xeon" not in apple
+        assert "xeon" in next(line for line in system.splitlines() if "Intel Xeon" in line)
+        scope = sections["Run Scope"]
+        for field in ("Run name", "Created at UTC", "Config hash"):
+            assert f"| {field} (first merged run) |" in scope, field
+        assert "are the first merged run's" in sections["Manifest Excerpt"]
+        variants = pd.read_csv(tmp_path / f"{run}_report" / "configured_solver_variants.csv")
+        assert variants[["id", "timeout_seconds", "settings", "datasets"]].to_numpy().tolist() == [
+            ["scs", 60, '{"eps_abs": 0.0001}', "d"], ["scs", 900, '{"eps_abs": 1e-09}', "e"],
+            ["other", 60, "{}", "d"]]
+
+
+def test_report_of_a_merge_says_which_runs_recorded_no_system():
+    from solver_benchmarks.analysis.markdown_report import _merged_systems_lines
+
+    runs = [{"run_id": "new", "system": {"cpu": {"model": "Apple M4"}}}, {"run_id": "old"}]
+    text = "\n".join(_merged_systems_lines(runs))
+    assert "2 merged runs were made on one system; the row without fields" in text
+    assert "| Apple M4 | new |" in text and "|  | old |" in text
+    assert _merged_systems_lines([{"run_id": "old"}]) == []
+
+
+def test_report_of_a_merge_that_kept_no_source_manifests_says_whose_system_it_shows(tmp_path, repo_root):
+    from solver_benchmarks.analysis.derive import merge_runs
+
+    merge_runs([_shard(tmp_path, "mac", "a", cpu="Apple M4"), _shard(tmp_path, "xeon", "b", cpu="Intel Xeon")],
+               tmp_path / "merged")
+    path = tmp_path / "merged" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["derived"]["source_manifests"]
+    path.write_text(json.dumps(manifest))
+    write_run_report(tmp_path / "merged", output_dir=tmp_path / "report", repo_root=repo_root, max_value=100.0)
+    system = _sections(tmp_path / "report")["System"]
+    assert "Apple M4" in system and "The first merged run's" in system
+
+
+def test_report_of_a_plain_run_describes_it_without_merge_labels(tmp_path, repo_root):
+    run = _shard(tmp_path, "mac", "a", cpu="Apple M4")
+    write_run_report(run, output_dir=tmp_path / "report", repo_root=repo_root)
+    text = (tmp_path / "report" / "index.md").read_text()
+    assert "merged run" not in text
+    assert "| CPU model | Apple M4 |" in text and "| Run name | mac |" in text
+    variants = pd.read_csv(tmp_path / "report" / "configured_solver_variants.csv")
+    assert list(variants.columns) == ["id", "solver", "timeout_seconds", "settings"]
+
+
+def test_derived_run_block_shows_overrides_as_settings_not_tallies(tmp_path, repo_root):
+    from solver_benchmarks.analysis.derive import kkt_verify
+
+    run = _write_run(tmp_path, [_row("p1", "a")])
+    for name, overrides in (("plain", None), ("overridden", {"a": 1e-5})):
+        kkt_verify(run, tmp_path / name, requested_tol=overrides)
+        write_run_report(tmp_path / name, output_dir=tmp_path / f"{name}_report", repo_root=repo_root)
+    plain = _sections(tmp_path / "plain_report")
+    assert "requested_tol" not in plain["`bench kkt-verify`"] + plain["Rows per solver"]
+    overridden = _sections(tmp_path / "overridden_report")
+    assert "| requested_tol | a=1e-05 |" in overridden["`bench kkt-verify`"]
+    assert "requested_tol" not in overridden["Rows per solver"]
+
+
+def test_software_table_tells_builds_of_one_version_apart(tmp_path, repo_root):
+    def built(problem, commit):
+        runtime = {"solver_package_versions": {"cpo3": "0.6.0", "numpy": "2.0"}}
+        if commit:
+            runtime["solver_package_vcs"] = {"cpo3": {"vcs": "git", "url": "u", "commit_id": commit}}
+        return {**_row(problem, "a"), "metadata": {"runtime": runtime}}
+
+    run = _write_run(tmp_path, [built("p1", "aaaa111122223333"), built("p2", "bbbb222233334444"), built("p3", None)])
+    write_run_report(run, output_dir=tmp_path / "report", repo_root=repo_root)
+    table = pd.read_csv(tmp_path / "report" / "software_and_runtime.csv")
+    assert table.loc[0, "solver_packages"] == "cpo3=0.6.0,0.6.0@aaaa111,0.6.0@bbbb222; numpy=2.0"
+
+
+# --- what a comparison covers, and what it leaves out ---
+
+
+def test_report_says_when_not_attempted_solves_were_not_planned(tmp_path, repo_root):
+    from solver_benchmarks.analysis.derive import merge_runs
+
+    problems = ["one_variable_eq", "one_variable_lp"]
+    first = _shard(tmp_path, "first", "a", cpu="x", problems=problems)
+    second = _shard(tmp_path, "second", "b", cpu="x", problems=problems[:1], dataset="e")
+    merge_runs([first, second], tmp_path / "merged")
+    write_run_report(tmp_path / "merged", output_dir=tmp_path / "report", repo_root=repo_root)
+    headline = pd.read_csv(tmp_path / "report" / "headline_solver_metrics.csv").set_index("solver_id")
+    assert "not_attempted=1" in headline.loc["a", "statuses"] and "not_attempted=2" in headline.loc["b", "statuses"]
+    section = _sections(tmp_path / "report")["Headline Solver Metrics"]
+    assert "3 of the `not_attempted` solves, of 2 solvers, are not in the manifest's plan" in section
+    assert "By Dataset" in section
+    # A planned solve that was lost is not one of them.
+    write_run_report(first, output_dir=tmp_path / "plain", repo_root=repo_root)
+    (first / "results.jsonl").write_text((first / "results.jsonl").read_text().splitlines()[0] + "\n")
+    write_run_report(first, output_dir=tmp_path / "lost", repo_root=repo_root)
+    for name in ("plain", "lost"):
+        assert "not in the manifest's plan" not in (tmp_path / name / "index.md").read_text()
+
+
+def test_report_does_not_call_a_lost_solve_of_an_unknown_problem_list_unplanned(tmp_path):
+    # Both solvers were given netlib, whose files are not where the report is
+    # made: whether a problem the second solver lacks was planned is unknown.
+    solvers = [{"id": s, "solver": "scs", "settings": {}} for s in ("a", "b")]
+    synthetic = {"id": "d", "name": "synthetic_qp", "include": ["one_variable_eq"]}
+    netlib = {"id": "netlib", "name": "netlib", "data_root": str(tmp_path / "elsewhere")}
+    run = tmp_path / "run"
+    run.mkdir()
+    rows = [_row("one_variable_eq", "a"), _row("one_variable_eq", "b"), {**_row("adlittle", "a"), "dataset": "netlib"}]
+    (run / "results.jsonl").write_text("".join(json.dumps(with_passing_kkt(row)) + "\n" for row in rows))
+    for third in (False, True):
+        config = {"timeout_seconds": 60, "datasets": [synthetic, netlib], "solvers": solvers}
+        if third:
+            # A solver the config does not name is still outside the plan.
+            with (run / "results.jsonl").open("a") as handle:
+                handle.write(json.dumps(with_passing_kkt(_row("one_variable_eq", "c"))) + "\n")
+        (run / "manifest.json").write_text(json.dumps({"run_id": "run", "config": config}))
+        write_run_report(run, output_dir=tmp_path / f"report{third}", repo_root=tmp_path)
+        sections = _sections(tmp_path / f"report{third}")
+        assert "Expected problems are unknown for `netlib`" in sections["Run Completion"]
+        said = "1 of the `not_attempted` solves, of 1 solver, is not in the manifest's plan"
+        assert (said in sections["Headline Solver Metrics"]) == third
+        assert ("not in the manifest's plan" in sections["Headline Solver Metrics"]) == third
+
+
+def test_completion_table_shows_the_incomplete_pairs_first(tmp_path, repo_root):
+    problems = ["one_variable_eq", "one_variable_lp"]
+    solvers = [f"s{i:02d}" for i in range(24)]
+    rows = [_row(problem, solver) for solver in solvers for problem in problems]
+    rows.remove(_row(problems[1], "s23"))  # missing
+    rows.append(_row(problems[0], "s22"))  # duplicated
+    run = _write_run(tmp_path, rows, solvers=solvers, include=problems)
+    write_run_report(run, output_dir=tmp_path / "report", repo_root=repo_root)
+    completion = pd.read_csv(tmp_path / "report" / "completion.csv")
+    assert completion["solver_id"].tolist()[:3] == ["s23", "s22", "s00"]
+    # The report itself shows only the first 20.
+    section = _sections(tmp_path / "report")["Run Completion"]
+    assert "| s23 |" in section and "| s22 |" in section and "| s21 |" not in section
+
+
+def test_report_says_who_a_metric_leaves_out_and_names_no_winner_without_a_success(tmp_path, repo_root):
+    rows = [_row("p1", "good"), _row("p2", "good"),
+            _row("p1", "broken", "solver_error"), _row("p2", "broken", "solver_error")]
+    run = _write_run(tmp_path, [{**row, "solve_time_seconds": None} for row in rows])
+    write_run_report(run, metric="solve_time_seconds", output_dir=tmp_path / "report", repo_root=repo_root)
+    sections = _sections(tmp_path / "report")
+    note = "The solve_time_seconds comparison leaves out good: no successful solve reports a value for it."
+    for section in ("Executive Summary", "Headline Solver Metrics", "Performance Plots"):
+        assert note in sections[section], section
+    assert "The lowest penalized shifted geomean" not in sections["Executive Summary"]
+    assert "No solver of the comparison solved a problem." in sections["Executive Summary"]
+    write_run_report(run, output_dir=tmp_path / "default", repo_root=repo_root)
+    summary = _sections(tmp_path / "default")["Executive Summary"]
+    assert "The lowest penalized shifted geomean is `good`" in summary and "leaves out" not in summary
+
+
+def _feasible_and_infeasible():
+    """a solves both problems; b solves one and is stopped on the infeasible one."""
+    infeasible = {"metadata.expected_status": "infeasible"}
+    return pd.DataFrame([
+        _row("feas", "a", **{"kkt.primal_res_rel": 1e-9}),
+        _row("inf", "a", "primal_infeasible", **{"kkt.cert_res": 1e-8, **infeasible}),
+        _row("feas", "b", **{"kkt.primal_res_rel": 1e-9}),
+        _row("inf", "b", "time_limit", **infeasible),
+    ])
+
+
+def test_kkt_metrics_are_compared_where_the_right_answer_has_them(tmp_path, monkeypatch, caplog):
+    from solver_benchmarks.analysis import plots, profiles
+
+    profiles._warn_once.cache_clear()
+    frame = _feasible_and_infeasible()
+    expected = pd.DataFrame([{"dataset": "d", "problem": p, "solver_id": s}
+                             for p in ("feas", "inf", "never_run") for s in "ab"])
+    counts = shifted_geomean(frame, metric="kkt.primal_res_rel").set_index("solver_id")
+    assert counts.loc[["a", "b"], "success_count"].tolist() == [1, 1]
+    assert counts.loc[["a", "b"], "failure_count"].tolist() == [0, 0]
+    assert "1 problem known to be infeasible or unbounded" in caplog.text
+    certificates = shifted_geomean(frame, metric="kkt.cert_res").set_index("solver_id")
+    assert certificates.loc[["a", "b"], "success_count"].tolist() == [1, 0]
+    assert certificates.loc[["a", "b"], "failure_count"].tolist() == [0, 1]
+    # a planned problem nobody ran has no known outcome: it is charged
+    counts = shifted_geomean(frame, metric="kkt.primal_res_rel", expected=expected).set_index("solver_id")
+    assert counts.loc[["a", "b"], "failure_count"].tolist() == [1, 1]
+    assert (performance_profile(frame, metric="kkt.primal_res_rel")[["a", "b"]] == 1.0).all().all()
+    assert (performance_profile(frame, metric="kkt.primal_res_rel", expected=expected)[["a", "b"]] == 0.5).all().all()
+    heights = []
+    original = mpl_axes.Axes.step
+    monkeypatch.setattr(mpl_axes.Axes, "step",
+                        lambda self, x, y, **kwargs: heights.append(max(y)) or original(self, x, y, **kwargs))
+    assert plots._write_cactus(frame, tmp_path, "kkt.primal_res_rel") is not None
+    assert heights == [1.0, 1.0]
+    # Other metrics still cover every problem.
+    assert shifted_geomean(frame, max_value=100.0).set_index("solver_id")["failure_count"].tolist() == [0, 1]
+
+
+# --- the diagnostic tables read a row as verification does ---
+
+
+def test_threshold_buckets_count_what_verification_at_the_threshold_keeps():
+    from solver_benchmarks.analysis.verify import VerifyPolicy, verify_frame
+
+    good = {"kkt.primal_res_rel": 1e-9, "kkt.dual_res_rel": 1e-9, "kkt.duality_gap_rel": 1e-9}
+    frame = pd.DataFrame([
+        _row("ok", "a", **good),
+        # Recorded before the relative cone distances: verification uses the absolute one.
+        _row("old_cone", "a", **good, **{"kkt.form": "cone", "kkt.primal_cone_res": 3e-3, "kkt.dual_cone_res": 0.0}),
+        _row("hole", "a", **{**good, "kkt.primal_res_rel": None}),
+    ])
+    table = claimed_optimal_kkt_thresholds(frame).set_index("solver_id").loc["a"]
+    assert (table["claimed_optimal"], table["with_residuals"], table["missing_residuals"]) == (3, 2, 1)
+    assert table["worst_max"] == 3e-3
+    for threshold in (1e-8, 1e-6, 1e-4, 1e-2):
+        verified = verify_frame(frame, {}, VerifyPolicy(rule="fixed", tol=threshold))
+        assert table[f"count_le_{threshold:.0e}"] == (verified["status"] == "optimal").sum(), threshold
+
+
+def test_report_tables_say_what_each_solve_reported(tmp_path, repo_root):
+    loose = {"form": "qp", "primal_res_rel": 1e-1, "dual_res_rel": 1e-12, "duality_gap_rel": 1e-12}
+    run = _write_run(tmp_path, [_row("p1", "a", kkt=loose), _row("p2", "a"), _row("p1", "b"), _row("p2", "b")])
+    write_run_report(run, output_dir=tmp_path / "report", repo_root=repo_root)
+    report = tmp_path / "report"
+    assert "`status_reported` and `verify.reason`" in _sections(report)["Verification"]
+    solver = pd.read_csv(report / "solver_problem_tables" / "a.csv").set_index("problem")
+    failures = pd.read_csv(report / "failures_with_successful_alternatives_run_time_seconds.csv").set_index("problem")
+    for table in (solver, failures):
+        assert table.loc["p1", ["status", "status_reported"]].tolist() == ["optimal_inaccurate", "optimal"]
+        assert "primal_res_rel" in table.loc["p1", "verify.reason"]
+    assert solver.loc["p2", "status_reported"] == "optimal"

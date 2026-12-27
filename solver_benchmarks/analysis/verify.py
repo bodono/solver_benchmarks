@@ -136,6 +136,7 @@ VERIFY_COLUMNS = (
     "verify.worst",
     "verify.worst_field",
     "verify.reason",
+    "verify.certificate",
     "verify.objective_from",
 )
 # The tolerance tag make_campaign appends to solver ids (clarabel_1e-4).
@@ -364,6 +365,9 @@ class Verdict:
     # The objective a promotion gives a row without one, and where it came from.
     objective: float | None = None
     objective_from: str | None = None
+    # Whether the recorded certificate was accepted; None where there was none
+    # to judge or it could not be fully checked.
+    certificate: bool | None = None
 
 
 # The row's tolerance, asked for only when a residual is compared with it.
@@ -487,9 +491,10 @@ def _classify_promotable(
         if kkt.get("certificate") != target:
             return Verdict(
                 "kept", reported, reason=f"not promoted: the record holds a {kkt.get('certificate')} certificate",
-                **base,
+                certificate=False, **base,
             )
         judged = _judge_certificate(kkt, target, expected, tolerance, cert, complete)
+        base["certificate"] = judged.accepted
         if judged.accepted is True:
             return Verdict("promoted", target, reason=judged.reason, **base)
         return Verdict("kept", reported, reason=f"not promoted: {judged.reason}", **base)
@@ -630,10 +635,10 @@ def _classify_certificate(
         new_status = CERTIFICATE_DEMOTION[reported] if missing_is_failure else reported
         return Verdict("missing_residuals", new_status, reason=judged.reason, **base)
     if not judged.accepted:
-        return Verdict("demoted", CERTIFICATE_DEMOTION[reported], reason=judged.reason, **base)
+        return Verdict("demoted", CERTIFICATE_DEMOTION[reported], reason=judged.reason, certificate=False, **base)
     if not judged.complete:
         return Verdict("unverified_certificate", reported, reason=judged.reason, **base)
-    return Verdict("kept", reported, reason=judged.reason, **base)
+    return Verdict("kept", reported, reason=judged.reason, certificate=True, **base)
 
 
 def _classify_solution(
@@ -675,6 +680,20 @@ def _classify_solution(
     reason = "no KKT residuals recorded" if worst is None else "incomplete KKT residuals"
     new_status = status.OPTIMAL_INACCURATE if missing_is_failure else reported
     return Verdict("missing_residuals", new_status, reason=reason, **base)
+
+
+def worst_solution_residuals(df: pd.DataFrame) -> pd.Series:
+    """Each row's worst residual as :func:`classify` reads a claimed
+    solution's, NaN where it finds residuals missing."""
+    import pandas as pd
+
+    rows = _FrameRows(df, df["status"], pd.Series(None, index=df.index, dtype=object))
+    worst = []
+    for i in range(len(df)):
+        view = rows.view(i)
+        verdict = _classify_solution(view, view["kkt"], status.OPTIMAL, lambda: math.inf, True, KKT_FIELDS)
+        worst.append(math.nan if verdict.verdict == "missing_residuals" else verdict.worst)
+    return pd.Series(worst, index=df.index, dtype=float)
 
 
 # --- requested tolerances -----------------------------------------------------
@@ -1247,6 +1266,7 @@ def _store(columns: dict[str, Any], i: int, verdict: Verdict, tolerance: RowTole
     columns["verify.worst"][i] = verdict.worst
     columns["verify.worst_field"][i] = verdict.worst_field
     columns["verify.reason"][i] = verdict.reason
+    columns["verify.certificate"][i] = verdict.certificate
     columns["verify.objective_from"][i] = verdict.objective_from
 
 
@@ -1310,6 +1330,20 @@ def _unused_options_warnings(recorded: Mapping[str, Any], policy: VerifyPolicy) 
     ]
 
 
+def unmatched_overrides(policy: VerifyPolicy, solver_ids: Iterable[Any]) -> str | None:
+    """A warning naming the solver ids of ``policy.requested_tol`` that are
+    not among ``solver_ids``, those of the run's rows; None if all are."""
+    present = {str(solver_id) for solver_id in solver_ids}
+    unmatched = sorted(set(policy.requested_tol) - present)
+    if not unmatched:
+        return None
+    return (
+        f"--requested-tol names {', '.join(unmatched)}, which no row of this run has, so "
+        f"{'it was' if len(unmatched) == 1 else 'they were'} not applied; its solver ids are "
+        f"{', '.join(sorted(present))}"
+    )
+
+
 def _recorded_frame(df: pd.DataFrame, derived: Mapping[str, Any], policy: VerifyPolicy) -> pd.DataFrame:
     """A ``bench kkt-verify`` copy, as it recorded its verification."""
     import numpy as np
@@ -1333,7 +1367,7 @@ def _recorded_frame(df: pd.DataFrame, derived: Mapping[str, Any], policy: Verify
     n = len(out)
     annotated = {name: _column_values(out, f"metadata.kkt_verify.{name}") for name in (
         "verdict", "rule", "tol", "requested_tol", "requested_tol_source",
-        "worst", "worst_field", "reason", "objective_from", "original_status")}
+        "worst", "worst_field", "reason", "certificate", "objective_from", "original_status")}
     columns: dict[str, np.ndarray] = {name: np.full(n, None, dtype=object) for name in VERIFY_COLUMNS}
     all_rows = bool(derived.get("annotates_all_rows"))
     promote = bool(derived.get("promote"))
@@ -1353,6 +1387,7 @@ def _recorded_frame(df: pd.DataFrame, derived: Mapping[str, Any], policy: Verify
         columns["verify.tol"][i] = tol if tol is not None else old_tol
         for name in ("requested_tol", "requested_tol_source", "worst", "worst_field", "reason", "objective_from"):
             columns[f"verify.{name}"][i] = _clean(annotated[name][i])
+        columns["verify.certificate"][i] = _clean(_decoded(annotated["certificate"][i]))
     out["status_reported"] = _like(reported.to_numpy(dtype=object), out["status"])
     for name, values in columns.items():
         out[name] = _typed(name, values)
