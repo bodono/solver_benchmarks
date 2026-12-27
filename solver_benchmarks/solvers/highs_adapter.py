@@ -49,6 +49,7 @@ from .qp_split import (
     free_row_mask,
     normalize_qp_bounds,
     qp_certificate_kkt,
+    remaining_bound_dual,
     split_variable_bounds,
     with_bound_duals,
 )
@@ -221,7 +222,7 @@ class HighsSolverAdapter(SolverAdapter):
         if farkas is not None:
             # The ray covers the rows alone; what they leave of A'y = 0 is the
             # variables' bounds' part.
-            farkas = with_bound_duals(farkas, bounds, -(a.T @ farkas))
+            farkas = with_bound_duals(farkas, bounds, remaining_bound_dual(qp, farkas))
         y = None
         if solution.dual_valid:
             y = np.zeros(m)

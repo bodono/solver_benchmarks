@@ -76,25 +76,27 @@ class VariableBounds(NamedTuple):
     general: np.ndarray
 
 
-def split_variable_bounds(qp: dict, *, fixed: bool = True) -> VariableBounds:
+def split_variable_bounds(qp: dict, *, fixed: bool = True, crossed: bool = True) -> VariableBounds:
     """The ``variable_bounds`` rows of ``qp`` (see ``core.problem.check_qp_layout``)
     as bounds on its variables, for a solver that takes them.
 
     Nothing in ``A`` is searched for bounds: a row its loader does not
     declare stays a constraint. So does a second row for the same variable,
-    and with ``fixed=False`` one that fixes its variable (both sides equal,
-    as ``split_qp_bounds`` tests it), for a solver whose bounds need room
-    between them. :func:`with_bound_duals` puts the bounds' multipliers back
-    on the rows.
+    with ``fixed=False`` one that fixes its variable (both sides equal, as
+    ``split_qp_bounds`` tests it), for a solver whose bounds need room
+    between them, and with ``crossed=False`` one whose lower side is above
+    its upper, for a solver that does not say what it makes of such a bound.
+    :func:`with_bound_duals` puts the bounds' multipliers back on the rows.
     """
     lower, upper = normalize_qp_bounds(qp["l"], qp["u"])
     n = int(np.size(qp["q"]))
     declared = qp.get("variable_bounds") or {"rows": [], "columns": []}
     rows = np.asarray(declared["rows"], dtype=int)
     columns = np.asarray(declared["columns"], dtype=int)
-    if not fixed:
-        free_to_move = ~equal_bounds(lower[rows], upper[rows])
-        rows, columns = rows[free_to_move], columns[free_to_move]
+    equal = equal_bounds(lower, upper)
+    lower[equal] = upper[equal]  # not a rounding error apart, or crossed by one
+    keep = (fixed | ~equal[rows]) & (crossed | (lower[rows] <= upper[rows]))
+    rows, columns = rows[keep], columns[keep]
     first = np.sort(np.unique(columns, return_index=True)[1])
     rows, columns = rows[first], columns[first]
     x_lower, x_upper = np.full(n, -np.inf), np.full(n, np.inf)
@@ -122,6 +124,18 @@ def with_bound_duals(y, bounds: VariableBounds, bound_dual) -> np.ndarray | None
     )
     y[bounds.rows] = np.where(absent, 0.0, values)
     return y
+
+
+def remaining_bound_dual(qp: dict, y, x=None) -> np.ndarray:
+    """The multipliers the variables' bounds need, one per variable as
+    :func:`with_bound_duals` takes them, given ``y``, the multipliers of the
+    other rows (zero on the bounds' own): ``-(Px + q + A'y)`` at the point
+    ``x`` (minus its reduced costs), or ``-A'y`` for a Farkas certificate.
+    """
+    rest = sp.csc_matrix(qp["A"]).T @ np.asarray(y, dtype=float)
+    if x is not None:
+        rest = rest + sp.csc_matrix(qp["P"]) @ np.asarray(x, dtype=float) + np.asarray(qp["q"], dtype=float)
+    return -rest
 
 
 def split_qp_for_range_constraints(qp: dict, rows: np.ndarray | None = None):

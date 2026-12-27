@@ -13,7 +13,9 @@ infinity cutoff (``|bound| >= 1e19`` on the open side is infinite).
 
 An infeasibility claim carries MOSEK's certificate (the dual solution for a
 primal infeasibility certificate, the primal solution for a dual one),
-checked against the original problem. Cone problems use affine conic
+checked against the original problem. The rows of a QP that its loader
+declares to be bounds on variables are given as such
+(``qp_split.split_variable_bounds``). Cone problems use affine conic
 constraints for zero, nonnegative and second-order blocks.
 """
 
@@ -54,8 +56,12 @@ from .cone_layout import socp_data
 from .qp_split import (
     DUAL_CERTIFICATE_STATUSES,
     PRIMAL_CERTIFICATE_STATUSES,
+    VariableBounds,
     normalize_qp_bounds,
     qp_certificate_kkt,
+    scatter_rows,
+    split_variable_bounds,
+    with_bound_duals,
 )
 
 # MOSEK's interior-point termination tolerances (documented defaults; not
@@ -139,15 +145,20 @@ class MosekSolverAdapter(SolverAdapter):
                 task.putclist(list(range(n)), q.tolist())
                 task.putvarboundsliceconst(0, n, mosek.boundkey.fr, -np.inf, np.inf)
 
+            bounds = None
             if socp is not None:
                 _add_affine_cones(task, *socp[2:])
             else:
-                a_mat = sp.coo_matrix(data["A"])
+                # MOSEK's manual does not say what a crossed pair of bounds does.
+                bounds = split_variable_bounds(data, crossed=False)
+                for column in bounds.columns.tolist():
+                    task.putvarbound(column, *_mosek_bound(bounds.lower[column], bounds.upper[column], mosek))
+                a_mat = sp.coo_matrix(sp.csr_matrix(data["A"])[bounds.general])
                 lower, upper = normalize_qp_bounds(data["l"], data["u"])
                 task.appendcons(a_mat.shape[0])
                 task.putaijlist(a_mat.row, a_mat.col, a_mat.data)
-                for row in range(a_mat.shape[0]):
-                    task.putconbound(row, *_mosek_bound(lower[row], upper[row], mosek))
+                for index, row in enumerate(np.flatnonzero(bounds.general).tolist()):
+                    task.putconbound(index, *_mosek_bound(lower[row], upper[row], mosek))
                 p_mat = sp.tril(sp.coo_matrix(data["P"]), format="coo")
                 if p_mat.nnz:
                     task.putqobj(p_mat.row, p_mat.col, p_mat.data)
@@ -169,8 +180,8 @@ class MosekSolverAdapter(SolverAdapter):
                 )
             elapsed = time.perf_counter() - start
 
-            if socp is None:
-                soltype, kkt_dict, unavailable = _select_mosek_solution(task, mosek, data)
+            if bounds is not None:
+                soltype, kkt_dict, unavailable = _select_mosek_solution(task, mosek, data, bounds)
             else:
                 soltype = mosek.soltype.itr
                 kkt_dict, unavailable = _cone_solution(task, mosek, soltype, socp)
@@ -199,6 +210,7 @@ class MosekSolverAdapter(SolverAdapter):
                     "solver_reported_runtime": float(solver_reported_runtime),
                     "soltype": str(soltype),
                     "threads": threads,
+                    **({"variable_bounds": int(bounds.rows.size)} if bounds is not None else {}),
                     **certificate_info,
                     **({"settings_translated": translated} if translated else {}),
                 },
@@ -386,7 +398,7 @@ def _is_ill_posed(raw_status, mosek) -> bool:
     return raw_status in [getattr(mosek.solsta, name) for name in names if hasattr(mosek.solsta, name)]
 
 
-def _select_mosek_solution(task, mosek, qp):
+def _select_mosek_solution(task, mosek, qp, bounds: VariableBounds):
     """Select the point with the smallest worst relative KKT residual.
 
     A solution that is an infeasibility certificate is taken as it is, with
@@ -401,11 +413,12 @@ def _select_mosek_solution(task, mosek, qp):
             continue
         mapped = _map_mosek_status(task.getsolsta(soltype), None, mosek)
         if mapped in status.ANY_INFEASIBLE:
-            return (soltype, *_certificate_kkt(task, soltype, mapped, qp))
+            return (soltype, *_certificate_kkt(task, soltype, mapped, qp, bounds))
         if _is_ill_posed(task.getsolsta(soltype), mosek):
             continue
         x = np.asarray(task.getxx(soltype), dtype=float)
-        y = -np.asarray(task.gety(soltype), dtype=float)
+        y = scatter_rows(qp["A"].shape[0], bounds.general, -np.asarray(task.gety(soltype), dtype=float))
+        y = with_bound_duals(y, bounds, _mosek_bound_dual(task, soltype))
         if not finite_point(x, y):
             continue
         # Use the full original Hessian, not MOSEK's lower triangle.
@@ -420,15 +433,21 @@ def _select_mosek_solution(task, mosek, qp):
     return soltype, residuals, None
 
 
-def _certificate_kkt(task, soltype, mapped: str, qp):
+def _mosek_bound_dual(task, soltype) -> np.ndarray:
+    """``s_u^x - s_l^x``: MOSEK's multipliers of the variables' bounds, in the harness's sign."""
+    return np.asarray(task.getsux(soltype), dtype=float) - np.asarray(task.getslx(soltype), dtype=float)
+
+
+def _certificate_kkt(task, soltype, mapped: str, qp, bounds: VariableBounds):
     """The certificate check of the solution ``soltype`` holding a certificate.
 
     MOSEK reports a primal infeasibility certificate as the dual solution:
-    ``y`` with ``A'y = 0`` (the variables are free), ``y = s_l^c - s_u^c``,
-    ``s >= 0`` and ``(l^c)'s_l^c - (u^c)'s_u^c > 0`` (MOSEK's "Infeasibility
-    for linear optimization"). Its sign is that of MOSEK's duals, which the
-    adapter negates for solutions too: ``-y`` puts ``s_u^c`` on the upper
-    bounds and ``s_l^c`` on the lower ones, the harness's support. A dual
+    ``y`` with ``A'y + s_l^x - s_u^x = 0``, ``y = s_l^c - s_u^c``, ``s >= 0``
+    and ``(l^c)'s_l^c - (u^c)'s_u^c + (l^x)'s_l^x - (u^x)'s_u^x > 0`` (MOSEK's
+    "Infeasibility for linear optimization"). Its sign is that of MOSEK's
+    duals, which the adapter negates for solutions too: ``-y`` puts ``s_u^c``
+    on the upper bounds and ``s_l^c`` on the lower ones, the harness's
+    support, and ``s_u^x - s_l^x`` does so for the variables' bounds. A dual
     infeasibility certificate is the primal solution ``x`` (``c'x < 0``,
     ``Ax`` in the recession cone of the bounds), the harness's ray as it is.
     MOSEK computes both by default, for LPs and QPs alike, so no parameter
@@ -444,7 +463,8 @@ def _certificate_kkt(task, soltype, mapped: str, qp):
     farkas = ray = None
     try:
         if mapped in PRIMAL_CERTIFICATE_STATUSES:
-            farkas = -np.asarray(task.gety(soltype), dtype=float)
+            farkas = scatter_rows(qp["A"].shape[0], bounds.general, -np.asarray(task.gety(soltype), dtype=float))
+            farkas = with_bound_duals(farkas, bounds, _mosek_bound_dual(task, soltype))
         elif mapped in DUAL_CERTIFICATE_STATUSES:
             ray = np.asarray(task.getxx(soltype), dtype=float)
         else:

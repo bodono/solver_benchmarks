@@ -15,7 +15,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from conftest import qp_with_multipliers_of_both_signs
+from conftest import (
+    BOUND_MULTIPLIERS,
+    BOUND_OPTIMUM,
+    primal_infeasible_by_bounds,
+    qp_of_rows,
+    qp_with_every_kind_of_bound,
+    qp_with_multipliers_of_both_signs,
+)
 
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import CONE, QP, ProblemData
@@ -60,16 +67,18 @@ class _Error(Exception):
 
 
 def _fake_mosek(
-    *, optimize, solsta=_Solsta.optimal, x=(-1.0, -1.0), y=(0.0, 0.0), record=None, reject=()
+    *, optimize, solsta=_Solsta.optimal, x=(-1.0, -1.0), y=(0.0, 0.0), slx=None, sux=None, record=None, reject=()
 ):
     """A ``mosek`` stand-in whose ``Task.optimize`` runs ``optimize()``.
 
-    Parameters and row bounds the adapter sets go to ``record``; a parameter
-    named in ``reject`` is refused with ``mosek.Error``.
+    Parameters and the bounds of rows and variables the adapter sets go to
+    ``record``; a parameter named in ``reject`` is refused with
+    ``mosek.Error``. ``slx`` and ``sux`` are zero unless given.
     """
     record = {} if record is None else record
     record.setdefault("params", {})
     record.setdefault("bounds", [])
+    record.setdefault("variable_bounds", {})
 
     def put_param(name, value):
         if name in reject:
@@ -105,6 +114,11 @@ def _fake_mosek(
                 raise _Error(_Rescode.err_fixed_bound_values, "The lower and upper bound of a fixed row differ.")
             record["bounds"].append((key, lower, upper))
 
+        def putvarbound(self, column, key, lower, upper):
+            if key == "fx" and lower != upper:
+                raise _Error(_Rescode.err_fixed_bound_values, "The lower and upper bound of a fixed variable differ.")
+            record["variable_bounds"][column] = (key, lower, upper)
+
         def solutiondef(self, soltype):
             return soltype is _Soltype.itr
 
@@ -125,6 +139,12 @@ def _fake_mosek(
 
         def gety(self, soltype):
             return list(y)
+
+        def getslx(self, soltype):
+            return [0.0] * len(x) if slx is None else list(slx)
+
+        def getsux(self, soltype):
+            return [0.0] * len(x) if sux is None else list(sux)
 
         def getaccdotys(self, soltype):
             return list(y)
@@ -603,3 +623,56 @@ def test_mosek_does_not_drop_a_quadratic_cone_objective(tmp_path):
     result = MosekSolverAdapter().solve(problem, tmp_path)
     assert result.status == status.SKIPPED_UNSUPPORTED
     assert "linear objective" in result.info["reason"]
+
+
+# ---------------------------------------------------------------------------
+# bounds on variables
+
+
+@pytest.mark.parametrize("kind", list(BOUND_MULTIPLIERS))
+def test_mosek_gets_declared_bounds_and_their_multipliers_go_back_to_the_rows(kind, monkeypatch, tmp_path):
+    hessian, y = BOUND_MULTIPLIERS[kind]
+    qp = qp_with_every_kind_of_bound(hessian)
+    # s_l^x and s_u^x are the parts of each bound's multiplier, and both have
+    # a common part, as in an interior-point solution. A'y + s_l^x - s_u^x = c + Qx.
+    bound = np.zeros(6)
+    bound[qp["variable_bounds"]["columns"]] = np.array(y)[qp["variable_bounds"]["rows"]]
+    both = np.array([0, 0, 1e-9, 1e-9, 0, 1e-9])
+    record: dict = {}
+    fake = _fake_mosek(
+        optimize=lambda: _Rescode.ok, x=BOUND_OPTIMUM, y=[-y[1], 0.0, -y[6]], record=record,
+        slx=np.maximum(-bound, 0) + both, sux=np.maximum(bound, 0) + both,
+    )
+    result = _solve_with(monkeypatch, fake, tmp_path, {}, qp)
+    assert record["variable_bounds"] == {
+        0: ("lo", 1, np.inf), 1: ("up", -np.inf, 3), 2: ("ra", -1, 2), 3: ("fx", 2, 2), 5: ("ra", -10, 10),
+    }
+    # The free row stays: MOSEK takes it.
+    assert record["bounds"] == [("fx", 4, 4), ("fr", -np.inf, np.inf), ("fx", 0, 0)]
+    rows, columns, values = record["A"]
+    assert sp.coo_matrix((values, (rows, columns)), shape=(3, 6)).toarray().tolist() == (
+        qp["A"].toarray()[[1, 4, 6]].tolist()
+    )
+    assert result.status == status.OPTIMAL and result.info["variable_bounds"] == 5
+    for residual in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"):
+        assert abs(result.kkt[residual]) < 1e-12, residual
+
+
+@pytest.mark.parametrize("sign, correct", [(1.0, True), (-1.0, False)], ids=["documented sign", "flipped"])
+def test_mosek_infeasibility_certificate_covers_the_bounds(sign, correct, monkeypatch, tmp_path):
+    # x1 - x2 = 3, x1 <= 1, x2 >= 0: A'y + s_l^x - s_u^x = 0 with y = 1.
+    fake = _fake_mosek(
+        optimize=lambda: _Rescode.ok, solsta=_Solsta.prim_infeas_cer, y=[sign], slx=[0.0, sign], sux=[sign, 0.0]
+    )
+    result = _solve_with(monkeypatch, fake, tmp_path, {}, primal_infeasible_by_bounds())
+    assert result.status == status.PRIMAL_INFEASIBLE
+    assert result.kkt["valid"] is correct
+
+
+def test_mosek_keeps_crossed_bounds_as_a_row(monkeypatch, tmp_path):
+    record: dict = {}
+    qp = qp_of_rows(None, [1, 1], [[1, 1], [1, 0], [0, 1]], [0, 2, 0], [10, 1, np.inf], {1: 0, 2: 1})
+    fake = _fake_mosek(optimize=lambda: _Rescode.ok, y=(0.0, 0.0), record=record)
+    _solve_with(monkeypatch, fake, tmp_path, {}, qp)
+    assert record["variable_bounds"] == {1: ("lo", 0, np.inf)}
+    assert record["bounds"] == [("ra", 0, 10), ("ra", 2, 1)]

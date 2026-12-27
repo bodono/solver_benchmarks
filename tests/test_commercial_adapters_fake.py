@@ -17,7 +17,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from conftest import qp_with_multipliers_of_both_signs
+from conftest import (
+    BOUND_MULTIPLIERS,
+    BOUND_OPTIMUM,
+    primal_infeasible_by_bounds,
+    qp_of_rows,
+    qp_with_every_kind_of_bound,
+    qp_with_multipliers_of_both_signs,
+)
 
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import CONE, QP, ProblemData
@@ -1260,6 +1267,92 @@ def test_cplex_has_no_certificate_for_a_qp(monkeypatch, tmp_path):
     assert result.kkt is None
     assert len([entry for entry in log if entry[0] == "solve"]) == 1
     assert result.info["certificate_unavailable"] == "CPLEX gives a dual Farkas proof for LPs only"
+
+
+# ---------------------------------------------------------------------------
+# bounds on variables
+
+
+# The bounds of qp_with_every_kind_of_bound, one per variable.
+_LOWER = [1.0, None, -1.0, 2.0, None, -10.0]
+_UPPER = [None, 3.0, 2.0, 2.0, None, 10.0]
+
+
+def _with_infinity(bounds, infinity):
+    return [infinity if bound is None else bound for bound in bounds]
+
+
+@pytest.mark.parametrize("kind", list(BOUND_MULTIPLIERS))
+@pytest.mark.parametrize("primal, dual", [("X", "Pi"), ("BarX", "BarPi")])
+def test_gurobi_gets_declared_bounds_and_their_multipliers_go_back_to_the_rows(
+    monkeypatch, tmp_path, kind, primal, dual
+):
+    p, y = BOUND_MULTIPLIERS[kind]
+    models, _ = _install_fake_gurobipy(
+        monkeypatch,
+        [{"Status": _GRB.OPTIMAL, "values": {primal: BOUND_OPTIMUM, dual: [-y[1], -y[6]]}}],
+    )
+    result = _solve("gurobi", qp_with_every_kind_of_bound(p), tmp_path)
+    (model,) = models
+    assert [lb for _, lb, _ in model.vars] == _with_infinity(_LOWER, -_GRB.INFINITY)
+    assert [ub for _, _, ub in model.vars] == _with_infinity(_UPPER, _GRB.INFINITY)
+    assert [(c[0], c[1], c[3]) for c in model.constrs] == [("==", [0, 4], 4.0), ("==", [2, 5], 0.0)]
+    assert result.info["variable_bounds"] == 5
+    _assert_bounds_carry_their_multipliers(result)
+
+
+@pytest.mark.parametrize("kind", list(BOUND_MULTIPLIERS))
+def test_cplex_gets_declared_bounds_and_their_multipliers_go_back_to_the_rows(monkeypatch, tmp_path, kind):
+    p, y = BOUND_MULTIPLIERS[kind]
+    models, _ = _install_fake_cplex(
+        monkeypatch,
+        [{"status": _CplexStatus.optimal, "x": BOUND_OPTIMUM, "objective": 0.0, "duals": [-y[1], -y[6]]}],
+    )
+    result = _solve("cplex", qp_with_every_kind_of_bound(p), tmp_path)
+    (model,) = models
+    assert model.var_bounds == (_with_infinity(_LOWER, -1e20), _with_infinity(_UPPER, 1e20))
+    assert [(sense, rhs) for sense, rhs, _ in model.rows] == [("E", 4.0), ("E", 0.0)]
+    assert [indices for indices, _ in model.row_expressions] == [[0, 4], [2, 5]]
+    assert result.info["variable_bounds"] == 5
+    _assert_bounds_carry_their_multipliers(result)
+
+
+def _assert_bounds_carry_their_multipliers(result):
+    assert result.status == status.OPTIMAL
+    for residual in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"):
+        assert abs(result.kkt[residual]) < 1e-12, residual
+
+
+# x1 - x2 = 3 with x1 <= 1 and x2 >= 0. Gurobi: lambda = -1 on the row gives
+# -x1 + x2 <= -3, whose left side is at least -1 within the bounds. CPLEX:
+# y = 1 gives y'b - y'Az = 3 - 1 with x1 at its upper bound and x2 at its lower.
+@pytest.mark.parametrize("sign, correct", [(1.0, True), (-1.0, False)], ids=["documented sign", "flipped"])
+@pytest.mark.parametrize("which", ["gurobi", "cplex"])
+def test_infeasibility_certificate_covers_the_bounds(monkeypatch, tmp_path, which, sign, correct):
+    if which == "gurobi":
+        _install_fake_gurobipy(monkeypatch, [{"Status": _GRB.INFEASIBLE, "values": {"FarkasDual": [-sign]}}])
+    else:
+        _install_fake_cplex(monkeypatch, [{"status": _CplexStatus.infeasible, "farkas": ([sign], 2.0)}] * 2)
+    result = _solve(which, primal_infeasible_by_bounds(), tmp_path)
+    assert result.status == status.PRIMAL_INFEASIBLE
+    _assert_verdict(result, status.PRIMAL_INFEASIBLE, correct)
+
+
+def test_gurobi_and_cplex_keep_crossed_bounds_as_rows(monkeypatch, tmp_path):
+    qp = qp_of_rows(None, [1, 1], [[1, 1], [1, 0], [0, 1]], [0, 2, 0], [10, 1, np.inf], {1: 0, 2: 1})
+    models, _ = _install_fake_gurobipy(monkeypatch, [{"Status": _GRB.INFEASIBLE}])
+    assert _solve("gurobi", qp, tmp_path).info["variable_bounds"] == 1
+    assert [(lb, ub) for _, lb, ub in models[0].vars] == [(-_GRB.INFINITY, _GRB.INFINITY), (0.0, _GRB.INFINITY)]
+    assert [(c[0], c[3]) for c in models[0].constrs] == [("range", (0.0, 10.0)), ("range", (2.0, 1.0))]
+
+    # CPLEX proves it by the two rows of the pair, y = (0, 0, 1, -1).
+    models, _ = _install_fake_cplex(
+        monkeypatch, [{"status": _CplexStatus.infeasible, "farkas": ([0.0, 0.0, 1.0, -1.0], 1.0)}]
+    )
+    result = _solve("cplex", qp, tmp_path)
+    assert models[0].var_bounds == ([-1e20, 0.0], [1e20, 1e20])
+    assert [(sense, rhs) for sense, rhs, _ in models[0].rows] == [("G", 0.0), ("L", 10.0), ("G", 2.0), ("L", 1.0)]
+    _assert_verdict(result, status.PRIMAL_INFEASIBLE, True)
 
 
 def test_cuopt_records_no_certificate(fake_cuopt, tmp_path):

@@ -198,6 +198,63 @@ def qp_with_multipliers_of_both_signs() -> tuple[dict, np.ndarray, np.ndarray]:
     return qp, x, y
 
 
+# --- QPs whose loader declares bounds on variables ----------------------------
+
+
+def qp_of_rows(p, q, rows, l, u, bounds=None) -> dict:
+    a = sp.csc_matrix(np.asarray(rows, dtype=float))
+    n = len(q)
+    qp = {
+        "P": sp.csc_matrix((n, n)) if p is None else sp.csc_matrix(np.asarray(p, dtype=float)),
+        "q": np.asarray(q, dtype=float), "r": 0.0, "A": a,
+        "l": np.asarray(l, dtype=float), "u": np.asarray(u, dtype=float), "n": n, "m": a.shape[0],
+    }
+    if bounds is not None:
+        qp["variable_bounds"] = {"rows": np.array(list(bounds)), "columns": np.array(list(bounds.values()))}
+    return qp
+
+
+def qp_with_every_kind_of_bound(p=None) -> dict:
+    """Six variables with a lower bound, an upper bound, both, a fixed value
+    and none (twice), their bounds among the rows, and a row that is free."""
+    return qp_of_rows(
+        p, [2, -1, 1, 5, 1, 0],
+        [
+            [1, 0, 0, 0, 0, 0],   # x1 >= 1
+            [1, 0, 0, 0, 1, 0],   # x1 + x5 = 4
+            [0, 1, 0, 0, 0, 0],   # x2 <= 3
+            [0, 0, 1, 0, 0, 0],   # -1 <= x3 <= 2
+            [1, 1, 1, 1, 1, 1],   # free
+            [0, 0, 0, 1, 0, 0],   # x4 = 2
+            [0, 0, 1, 0, 0, 1],   # x3 + x6 = 0
+            [0, 0, 0, 0, 0, 1],   # -10 <= x6 <= 10, inactive
+        ],
+        [1, 4, -np.inf, -1, -np.inf, 2, 0, -10],
+        [np.inf, 4, 3, 2, np.inf, 2, 0, 10],
+        {0: 0, 2: 1, 3: 2, 5: 3, 7: 5},
+    )
+
+
+# The optimum of both problems is at BOUND_OPTIMUM; the multipliers follow by
+# hand, each minus what q + Px and the other rows leave in its column. The
+# LP's P is zero; the QP's changes every multiplier and not the optimum.
+BOUND_OPTIMUM = [1, 3, -1, 2, 3, 1]
+BOUND_MULTIPLIERS = {
+    "lp": (None, [-1, -1, 1, -1, 0, -5, 0, 0]),
+    "qp": (np.diag([0, 0.2, 0, 1, 0.1, 0.5]), [-0.7, -1.3, 0.4, -0.5, 0, -7, -0.5, 0]),
+}
+
+
+def primal_infeasible_by_bounds() -> dict:
+    # x1 - x2 = 3 with x1 <= 1 and x2 >= 0: the certificate needs both bounds.
+    return qp_of_rows(None, [0, 0], [[1, -1], [1, 0], [0, 1]], [3, -np.inf, 0], [3, 1, np.inf], {1: 0, 2: 1})
+
+
+def dual_infeasible_by_bounds() -> dict:
+    # min -x1 - x2 with x1 - x2 <= 1 and x >= 0.
+    return qp_of_rows(None, [-1, -1], [[1, -1], [1, 0], [0, 1]], [-np.inf, 0, 0], [1, np.inf, np.inf], {1: 0, 2: 1})
+
+
 # --- a stand-in for the worker subprocess -------------------------------------
 
 

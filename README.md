@@ -518,8 +518,8 @@ infeasibility rows have no KKT record; PDLP skips cone problems with a nonzero
 `P` (it solved the LP without it); and data SCS, cpo3 or SDPA refuses is
 `solver_error` instead of a `worker_error` retried on resume.
 
-HiGHS, PDLP, PIQP and cuOpt rows without `info.variable_bounds` were solved with
-the bounds on variables as ordinary rows. The problem is the same, so a resume
+HiGHS, PDLP, PIQP, cuOpt, Gurobi, CPLEX and MOSEK rows of a QP or LP without
+`info.variable_bounds` were solved with the bounds on variables as ordinary rows. The problem is the same, so a resume
 keeps them, but the times are not comparable: on the 62 smallest feasible NETLIB
 LPs PDLP took 2.5 times as long that way at `1e-4`, HiGHS and PIQP 1.2 times.
 cuOpt takes the same time either way, but as rows its presolve dropped the
@@ -986,15 +986,15 @@ dual is reported as zero. The nonnegative-cone form used by Clarabel, ECOS,
 CVXOPT, QTQP and cpo3 has no row for them.
 
 The form has no place for bounds on single variables, so loaders write them as
-rows of `A`. HiGHS, PDLP, PIQP and cuOpt get those rows as bounds, and the
-multipliers of the bounds go back to the rows, so every solver is checked on the
-same problem; `info.variable_bounds` counts them. Only rows the loader declares
+rows of `A`. The solvers with bounds on variables (HiGHS, PDLP, PIQP, cuOpt,
+Gurobi, CPLEX and MOSEK) get those rows as bounds, and the multipliers of the
+bounds go back to the rows, so every solver is checked on the same problem; `info.variable_bounds` counts them. Only rows the loader declares
 (`variable_bounds`, see [Adding a New Dataset](#adding-a-new-dataset)) are
 passed so: the bounds of the MPS datasets, QPLIB, the MPC and CUTEst `lb` /
 `ub`, the LIBSVM QPs and DC OPF. `A` is never searched for others, and
 Maros-Meszaros declares none, its files having rows alone. PIQP keeps a fixed
-variable as an equality. The remaining solvers take every bound as a row,
-Gurobi, CPLEX and MOSEK too, although they have bounds on variables.
+variable as an equality, and Gurobi, CPLEX and MOSEK a lower bound above the
+upper one as a row. The remaining solvers take every bound as a row.
 
 ### Multi-Dataset Runs
 
