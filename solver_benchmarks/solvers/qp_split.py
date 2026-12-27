@@ -141,38 +141,37 @@ def remaining_bound_dual(qp: dict, y, x=None) -> np.ndarray:
 
 def drop_far_bound_duals(x, bound_dual, bounds: VariableBounds) -> np.ndarray:
     """``bound_dual`` without the multipliers on bounds further from ``x`` than
-    ``x`` is from zero.
-
-    What an inexact solve leaves in a column is dual residual, whatever its
-    sign. Read as the multiplier of a far bound it is multiplied by the
-    distance to it, and a good point gets a large gap: a residual of 6e-9 and
-    bounds of 1e6 (NETLIB grow7) give a relative gap of 1e-5.
-    """
+    ``x`` is from zero (the bounds PDLP's stopping test takes as infinite)."""
     distance = np.where(bound_dual > 0, bounds.upper - x, x - bounds.lower)
     return np.where(np.abs(distance) > np.abs(x), 0.0, bound_dual)
 
 
-def bounded_solution_kkt(qp: dict, x, y, bounds: VariableBounds) -> dict | None:
-    """The KKT record of ``x`` for a solver that gives multipliers of the rows only.
+def bounded_solution_kkt(qp: dict, x, y, bounds: VariableBounds, bound_dual) -> dict | None:
+    """The KKT record of a point of a solver that got the variables' bounds.
 
-    The bounds take what the rows' multipliers ``y`` leave of the gradient,
-    all of it or all but the part on far bounds (:func:`drop_far_bound_duals`).
-    Either makes ``y`` a full set of multipliers, and the record is that of
-    the set with the smaller worst residual. None without a finite point.
+    ``y`` holds the multipliers of the rows and ``bound_dual`` those of the
+    bounds. What an inexact solve leaves in a column often comes back as the
+    multiplier of a bound far from ``x``, and multiplied by the distance to it
+    gives a good point a large gap: 6e-9 on a bound of 1e6 (NETLIB grow7), a
+    relative gap of 1e-5. So the point is checked with ``bound_dual`` and
+    without its part on far bounds (:func:`drop_far_bound_duals`), which then
+    counts as dual residual, and the record with the smaller worst residual is
+    returned. Both are full sets of multipliers, held to the residuals every
+    solver is held to. None without a finite point.
     """
-    if not finite_point(x, y):
+    if not finite_point(x, y, bound_dual):
         return None
-    rest = remaining_bound_dual(qp, y, x)
-    records = [
-        kkt.qp_residuals(qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, with_bound_duals(y, bounds, dual))
-        for dual in (rest, drop_far_bound_duals(x, rest, bounds))
-    ]
-
-    def worst(record: dict) -> float:
-        value = worst_relative_residual({"kkt": record})
-        return np.inf if value is None else value
-
-    return min(records, key=worst)
+    x, bound_dual = np.asarray(x, dtype=float), np.asarray(bound_dual, dtype=float)
+    best, least = None, np.inf
+    near = drop_far_bound_duals(x, bound_dual, bounds)
+    for dual in (bound_dual,) if np.array_equal(near, bound_dual) else (bound_dual, near):
+        record = kkt.qp_residuals(
+            qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, with_bound_duals(y, bounds, dual)
+        )
+        worst = worst_relative_residual({"kkt": record})
+        if best is None or (worst is not None and worst < least):
+            best, least = record, np.inf if worst is None else worst
+    return best
 
 
 def split_qp_for_range_constraints(qp: dict, rows: np.ndarray | None = None):

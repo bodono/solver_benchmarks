@@ -219,7 +219,9 @@ class CPLEXSolverAdapter(SolverAdapter):
                             row_duals = np.zeros(a.shape[0])
                             # CPLEX uses the opposite dual sign. Sum split rows.
                             np.add.at(row_duals, constraint_rows, -duals)
-                            kkt_dict = bounded_solution_kkt(qp, x, row_duals, bounds)
+                            kkt_dict = bounded_solution_kkt(
+                                qp, x, row_duals, bounds, remaining_bound_dual(qp, row_duals, x)
+                            )
                         else:
                             # Linking equations give one dual per original row.
                             slack = b - a @ x[:n]

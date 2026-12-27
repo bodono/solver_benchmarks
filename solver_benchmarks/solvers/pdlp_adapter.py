@@ -47,6 +47,7 @@ from .base import (
 )
 from .qp_split import (
     VariableBounds,
+    bounded_solution_kkt,
     drop_far_bound_duals,
     free_row_mask,
     normalize_qp_bounds,
@@ -150,10 +151,12 @@ class PDLPSolverAdapter(SolverAdapter):
         retained = np.flatnonzero(retained_rows)
 
         def compute_kkt(mapped_status, x, y, bound_dual, parameters):
-            bound_dual = _drop_far_bound_duals(x, bound_dual, bounds, parameters)
             # PDLP's dual has one entry per retained row; free rows get zero.
-            y = with_bound_duals(scatter_rows(row_count, retained, y), bounds, bound_dual)
-            return _qp_kkt(mapped_status, qp, x, y)
+            y = scatter_rows(row_count, retained, y)
+            if mapped_status in status.ANY_FEASIBLE:
+                return bounded_solution_kkt(qp, x, y, bounds, bound_dual)
+            y = with_bound_duals(y, bounds, _drop_far_bound_duals(x, bound_dual, bounds, parameters))
+            return _qp_certificate_kkt(mapped_status, qp, x, y)
 
         result = _solve_model(model, self.settings, artifacts_dir, compute_kkt)
         result.info["variable_bounds"] = int(bounds.rows.size)
@@ -546,15 +549,12 @@ def _apply_pure_pdlp_defaults(parameters) -> None:
 
 
 def _drop_far_bound_duals(x, bound_dual, bounds: VariableBounds, parameters):
-    """``bound_dual`` without the multipliers PDLP does not count as such.
+    """``bound_dual`` without the multipliers PDLP's infeasibility test ignores.
 
     By default (``handle_some_primal_gradients_on_finite_bounds_as_residuals``)
-    PDLP's optimality and infeasibility tests take a bound further from ``x``
-    than ``x`` is from zero as infinite: a multiplier on it is part of the dual
-    residual, not of the dual objective, where a far bound would multiply it.
-    Read otherwise, a point PDLP rightly stopped at has a gap it never saw
-    (NETLIB sierra at 1e-4: 3e-2 instead of 9e-5), and its certificate for the
-    infeasible mondou2 proves nothing.
+    PDLP takes a bound further from ``x`` than ``x`` is from zero as infinite,
+    and a multiplier on it as dual residual. Read otherwise, its certificate
+    for the infeasible NETLIB mondou2 proves nothing.
     """
     if bound_dual is None or not getattr(
         parameters, "handle_some_primal_gradients_on_finite_bounds_as_residuals", True
@@ -563,11 +563,7 @@ def _drop_far_bound_duals(x, bound_dual, bounds: VariableBounds, parameters):
     return drop_far_bound_duals(x, bound_dual, bounds)
 
 
-def _qp_kkt(mapped_status, qp, x, y):
-    if mapped_status in status.ANY_FEASIBLE:
-        if not finite_point(x, y):
-            return None
-        return kkt.qp_residuals(qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, y)
+def _qp_certificate_kkt(mapped_status, qp, x, y):
     if mapped_status in {status.PRIMAL_INFEASIBLE, status.PRIMAL_INFEASIBLE_INACCURATE}:
         if y is None:
             return None

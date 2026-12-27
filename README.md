@@ -519,9 +519,11 @@ infeasibility rows have no KKT record; PDLP skips cone problems with a nonzero
 `solver_error` instead of a `worker_error` retried on resume.
 
 HiGHS, PDLP, PIQP, cuOpt, Gurobi, CPLEX and MOSEK rows of a QP or LP without
-`info.variable_bounds` were solved with the bounds on variables as ordinary rows. The problem is the same, so a resume
-keeps them, but the times are not comparable: on the 62 smallest feasible NETLIB
-LPs PDLP took 2.5 times as long that way at `1e-4`, HiGHS and PIQP 1.2 times.
+`info.variable_bounds` were solved with the bounds on variables as ordinary
+rows. The problem is the same, so a resume keeps them, but the results are not
+comparable: on the 62 smallest feasible NETLIB LPs PDLP took 2.5 times as long
+that way at `1e-4`, HiGHS and PIQP 1.2 times, and HiGHS's QP solver finishes
+some Maros-Meszaros problems only one way or the other (QE226 only as rows).
 cuOpt takes the same time either way, but as rows its presolve dropped the
 bounds' multipliers, so correct solutions of its PDLP failed the check.
 
@@ -987,8 +989,12 @@ CVXOPT, QTQP and cpo3 has no row for them.
 
 The form has no place for bounds on single variables, so loaders write them as
 rows of `A`. HiGHS, PDLP, PIQP, cuOpt, Gurobi, CPLEX and MOSEK get those rows
-as bounds on variables, and the multipliers of the
-bounds go back to the rows, so every solver is checked on the same problem; `info.variable_bounds` counts them. Only rows the loader declares
+as bounds on variables, and the multipliers of the bounds go back to the rows,
+so every solver is checked on the same problem; `info.variable_bounds` counts
+them. For these seven the check reads the multiplier of a bound further from
+the variable's value than that value is from zero either as given or as dual
+residual, whichever proves the point better: an inexact solve leaves a little
+there, which a far bound would multiply into a large gap. Only rows the loader declares
 (`variable_bounds`, see [Adding a New Dataset](#adding-a-new-dataset)) are
 passed so: the bounds of the MPS datasets, Maros-Meszaros (whose files end in
 one row per variable), QPLIB, the MPC and CUTEst `lb` / `ub`, the LIBSVM QPs and

@@ -60,7 +60,6 @@ from pathlib import Path
 import numpy as np
 import scipy.sparse as sp
 
-from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import QP, ProblemData
 from solver_benchmarks.core.result import SolverResult
@@ -72,7 +71,6 @@ from .base import (
     SolverConfigError,
     WarmupModules,
     coerce_tolerance,
-    finite_point,
     loosest_tolerance,
     module_available,
     pop_max_iter,
@@ -83,11 +81,11 @@ from .base import (
     solver_import_failed,
 )
 from .qp_split import (
+    bounded_solution_kkt,
     free_row_mask,
     normalize_qp_bounds,
     scatter_rows,
     split_variable_bounds,
-    with_bound_duals,
 )
 
 # What _import_cuopt imports, the modules every cuOpt solve goes through.
@@ -339,9 +337,8 @@ class CuOptSolverAdapter(SolverAdapter):
             y = np.asarray(solution.get_dual_solution(), dtype=np.float64)
             # Needed only when a bound's multiplier is in it.
             z = np.asarray(solution.get_reduced_cost(), dtype=np.float64) if bounds.rows.size else np.zeros(n)
-            if x.size == n and y.size == a_kept.shape[0] and z.size == n and finite_point(x, y, z):
-                y_full = with_bound_duals(scatter_rows(m, kept, dual_sign * y), bounds, dual_sign * z)
-                kkt_dict = kkt.qp_residuals(p, q, sp.csc_matrix(a), l, u, x, y_full)
+            if x.size == n and y.size == a_kept.shape[0] and z.size == n:
+                kkt_dict = bounded_solution_kkt(qp, x, scatter_rows(m, kept, dual_sign * y), bounds, dual_sign * z)
         iterations = None
         stats = info.get("lp_stats") or {}
         for key in ("nb_iterations", "num_iterations", "iterations"):

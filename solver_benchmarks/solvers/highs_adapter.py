@@ -19,7 +19,6 @@ from pathlib import Path
 import numpy as np
 import scipy.sparse as sp
 
-from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import QP, ProblemData
 from solver_benchmarks.core.result import SolverResult
@@ -33,7 +32,6 @@ from .base import (
     ToleranceUnknown,
     coerce_int_setting,
     coerce_tolerance,
-    finite_point,
     loosest_tolerance,
     module_available,
     pop_max_iter,
@@ -46,6 +44,7 @@ from .base import (
     threads_or_default,
 )
 from .qp_split import (
+    bounded_solution_kkt,
     free_row_mask,
     normalize_qp_bounds,
     qp_certificate_kkt,
@@ -228,12 +227,11 @@ class HighsSolverAdapter(SolverAdapter):
         if solution.dual_valid:
             y = np.zeros(m)
             y[keep] = -np.asarray(solution.row_dual, dtype=float)
-            y = with_bound_duals(y, bounds, -np.asarray(solution.col_dual, dtype=float))
         x = np.asarray(solution.col_value, dtype=float) if solution.value_valid else None
         kkt_dict = None
         if mapped in status.ANY_FEASIBLE:
-            if finite_point(x, y):
-                kkt_dict = kkt.qp_residuals(p, q, a, l, u, x, y)
+            bound_dual = -np.asarray(solution.col_dual, dtype=float) if y is not None else None
+            kkt_dict = bounded_solution_kkt(qp, x, y, bounds, bound_dual)
         else:
             kkt_dict = qp_certificate_kkt(mapped, p, q, a, l, u, farkas=farkas, ray=ray)
         certificate_info: dict = {}

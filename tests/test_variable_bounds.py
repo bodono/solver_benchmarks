@@ -22,7 +22,11 @@ from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import QP, ProblemData
 from solver_benchmarks.datasets import get_dataset
 from solver_benchmarks.solvers import get_solver
-from solver_benchmarks.solvers.qp_split import split_variable_bounds, with_bound_duals
+from solver_benchmarks.solvers.qp_split import (
+    bounded_solution_kkt,
+    split_variable_bounds,
+    with_bound_duals,
+)
 
 INF = np.inf
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -178,6 +182,18 @@ def test_a_wrong_declaration_is_refused(matrix_format):
         with pytest.raises(ValueError, match=message) as refused:
             problem(bound_rows, columns)
         assert "'declared'" in str(refused.value)
+
+
+@pytest.mark.parametrize("error, passes", [(1e-8, True), (0.5, False)], ids=["inexact", "wrong"])
+def test_a_multiplier_on_a_far_bound_may_count_as_dual_residual(error, passes):
+    # min x1 + x2 with x1 + x2 = 1, x1 >= 0 and x2 >= -1e6: every feasible
+    # point is optimal, with the multiplier -1. ``error`` in it is left on both bounds.
+    qp = qp_of_rows(None, [1, 1], [[1, 1], [1, 0], [0, 1]], [1, 0, -1e6], [1, INF, INF], {1: 0, 2: 1})
+    y, bound_dual = np.array([-1.0 + error, 0, 0]), np.array([-error, -error])
+    record = bounded_solution_kkt(qp, np.array([0.0, 1.0]), y, split_variable_bounds(qp), bound_dual)
+    largest = max(record[f] for f in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"))
+    assert largest < 1e-7 if passes else largest > 0.1
+    assert bounded_solution_kkt(qp, np.array([np.nan, 1.0]), y, split_variable_bounds(qp), bound_dual) is None
 
 
 def test_pdlp_counts_a_multiplier_on_a_far_bound_as_residual():

@@ -292,7 +292,7 @@ def _solution_kkt(model, grb, qp, variables, constraints, constraint_rows, bound
         # Gurobi's row multipliers have the opposite sign to our convention.
         row_duals[constraint_rows] = -duals
         # Not Gurobi's ``RC``, which BarX has none of: it is what the rows leave.
-        return bounded_solution_kkt(qp, x, row_duals, bounds)
+        return bounded_solution_kkt(qp, x, row_duals, bounds, remaining_bound_dual(qp, row_duals, x))
     return None
 
 

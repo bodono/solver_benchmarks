@@ -28,6 +28,7 @@ from .base import (
     translate_eps_alias,
 )
 from .qp_split import (
+    bounded_solution_kkt,
     combine_qp_duals,
     dense_backend_requested,
     dual_from_lower_upper,
@@ -136,9 +137,13 @@ class PIQPSolverAdapter(SolverAdapter):
             ineq_dual,
         )
         bound_dual = dual_from_lower_upper(getattr(result, "z_bl", None), getattr(result, "z_bu", None))
-        y = with_bound_duals(y, bounds, bound_dual)
-        # Before a solve PIQP's vectors are only where it would have started.
-        kkt_dict = None if raw_status == piqp.PIQP_UNSOLVED else split_qp_kkt(mapped, qp, result.x, y)
+        if raw_status == piqp.PIQP_UNSOLVED:
+            # Before a solve PIQP's vectors are only where it would have started.
+            kkt_dict = None
+        elif mapped in status.ANY_FEASIBLE:
+            kkt_dict = bounded_solution_kkt(qp, result.x, y, bounds, bound_dual)
+        else:
+            kkt_dict = split_qp_kkt(mapped, qp, result.x, with_bound_duals(y, bounds, bound_dual))
         info = _info_dict(result.info)
         info["raw_status"] = info.get("status", str(raw_status))
         info["threads"] = threads_used

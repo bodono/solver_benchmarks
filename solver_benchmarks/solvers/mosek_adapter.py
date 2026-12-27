@@ -57,6 +57,7 @@ from .qp_split import (
     DUAL_CERTIFICATE_STATUSES,
     PRIMAL_CERTIFICATE_STATUSES,
     VariableBounds,
+    bounded_solution_kkt,
     normalize_qp_bounds,
     qp_certificate_kkt,
     scatter_rows,
@@ -421,13 +422,10 @@ def _select_mosek_solution(task, mosek, qp, bounds: VariableBounds):
             continue
         x = np.asarray(task.getxx(soltype), dtype=float)
         y = scatter_rows(qp["A"].shape[0], bounds.general, -np.asarray(task.gety(soltype), dtype=float))
-        y = with_bound_duals(y, bounds, _mosek_bound_dual(task, soltype))
-        if not finite_point(x, y):
+        # ``qp`` holds the full original Hessian, not MOSEK's lower triangle.
+        residuals = bounded_solution_kkt(qp, x, y, bounds, _mosek_bound_dual(task, soltype))
+        if residuals is None:
             continue
-        # Use the full original Hessian, not MOSEK's lower triangle.
-        residuals = kkt.qp_residuals(
-            qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, y,
-        )
         worst = worst_relative_residual({"kkt": residuals})
         candidates.append((float("inf") if worst is None else worst, soltype, residuals))
     if not candidates:
