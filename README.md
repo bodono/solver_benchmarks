@@ -523,9 +523,17 @@ HiGHS, PDLP, PIQP, cuOpt, Gurobi, CPLEX and MOSEK rows of a QP or LP without
 rows. The problem is the same, so a resume keeps them, but the results are not
 comparable: on the 62 smallest feasible NETLIB LPs PDLP took 2.5 times as long
 that way at `1e-4`, HiGHS and PIQP 1.2 times, and HiGHS's QP solver finishes
-some Maros-Meszaros problems only one way or the other (QE226 only as rows).
-cuOpt takes the same time either way, but as rows its presolve dropped the
-bounds' multipliers, so correct solutions of its PDLP failed the check.
+some Maros-Meszaros problems only one way or the other (QSCSD6 only as rows,
+QSHELL only as bounds). cuOpt's PDLP takes about the same time either way, but
+as rows its presolve dropped the bounds' multipliers, so correct solutions
+failed the check; its barrier took about twice as long as rows on the QPs that
+need more than a second.
+
+Two kinds of older rows keep a fault that verifying them again does not
+remove, so re-run them: QP and LP rows of Clarabel, QTQP and cpo3 whose
+`kkt.form` is `cone` were judged by the duality gap of the cone form, and SDPA
+rows without `info.solve_call_seconds` include sdpa-python's error check after
+the solve in `run_time_seconds` (`info.time.total` is the time without it).
 
 Comparing with runs recorded before the runner capped each worker's BLAS /
 OpenMP threads (see `threads` under
@@ -2429,7 +2437,8 @@ every number: those campaigns also counted solves up to 60 s late, and failed st
 figures drawn again have up to 3 solves fewer per series, and Clarabel up to 2 more in
 `scs332_2026-11` (`scs33_2026-09` needs `--verify-tol` or `--tol-from-solver-id`). `scs340_2026-12`
 was scored before failed stops were judged on their point too: drawn again, SDPA has 87 of the 94 SDPs
-at `1e-4`, not 61. The harness commit in a campaign's `MANIFEST.md` draws its published
+at `1e-4`, not 61. Its rows of HiGHS, PDLP, PIQP, cuOpt and ProxQP have other faults, which only a re-run
+removes; `scs340_2026-12_corrected` has them run again. The harness commit in a campaign's `MANIFEST.md` draws its published
 figures (before `scs340_2026-12`, from rows first verified there with `bench kkt-verify --promote --tol`
 at 10 x the figure's tolerance). Four options change what a figure
 shows:
@@ -2456,7 +2465,8 @@ shows:
 
 | Campaign | Content |
 |---|---|
-| [`scs340_2026-12`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs340_2026-12) | SCS 3.4.0 and 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and cpo3 on QP, LP, the Mittelmann LP set, SDP and infeasible problems, cpo3 on all but the SDPs (the [SCS benchmarks page](https://www.cvxgrp.org/scs/benchmarks/)) |
+| [`scs340_2026-12_corrected`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs340_2026-12_corrected) | `scs340_2026-12` without SCS 3.3.2, with the rows an audit of this harness affected run again and every row scored again (the [SCS benchmarks page](https://www.cvxgrp.org/scs/benchmarks/)) |
+| [`scs340_2026-12`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs340_2026-12) | SCS 3.4.0 and 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and cpo3 on QP, LP, the Mittelmann LP set, SDP and infeasible problems, cpo3 on all but the SDPs; replaced by `scs340_2026-12_corrected` |
 | [`scs332_2026-11`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs332_2026-11) | SCS 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT and SDPA on the same families; replaced by `scs340_2026-12` |
 | [`scs33_2026-09`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs33_2026-09) | SCS 3.3.1 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and QTQP on QP, LP, the Mittelmann LP set, SDP and infeasible problems; replaced by `scs332_2026-11` |
 
