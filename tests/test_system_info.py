@@ -350,6 +350,16 @@ def test_manifest_solver_snapshot_does_not_replace_per_solve_versions(tmp_path: 
     assert rewritten["system"]["library_versions"]["scs"] == "parent-version"
 
 
+def test_runtime_metadata_matches_the_solver_name_in_any_case():
+    """The registry does, so a config may say ``solver: SCS``."""
+    from solver_benchmarks.core.environment import runtime_metadata
+
+    upper, lower = runtime_metadata("SCS"), runtime_metadata("scs")
+    assert set(upper["solver_package_versions"]) == {"scs"}
+    for field in ("solver_package_versions", "solver_package_vcs"):
+        assert upper[field] == lower[field]
+
+
 def test_runtime_metadata_includes_cpu_model():
     from solver_benchmarks.core.environment import runtime_metadata
 
@@ -559,12 +569,16 @@ def test_cpu_metadata_records_the_cpus_this_process_may_use(monkeypatch):
 
     from solver_benchmarks.core.system_info import system_metadata
 
+    # macOS has no affinity mask, and Python counts it only from 3.13 on.
+    usable = os.cpu_count()
     if hasattr(os, "sched_getaffinity"):
         monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
+        usable = 1
     if hasattr(os, "process_cpu_count"):
         monkeypatch.setattr(os, "process_cpu_count", lambda: 1)
+        usable = 1
     cpu = system_metadata()["cpu"]
-    assert cpu["usable_count"] == 1
+    assert cpu["usable_count"] == usable
     assert cpu["logical_count"] == os.cpu_count()
 
 

@@ -49,6 +49,48 @@ def test_yaml_exponent_floats_parse_as_floats(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    "name, text, repeated",
+    [
+        ("sections.yaml",
+         "run: {dataset: synthetic_qp}\n"
+         "solvers:\n  - {id: a, solver: scs}\n"
+         "solvers:\n  - {id: b, solver: scs}\n",
+         r"'solvers' more than once\s.*line 4"),
+        ("setting.yaml",
+         "run: {dataset: synthetic_qp}\n"
+         "solvers:\n  - {id: a, solver: scs, settings: {eps_abs: 1e-6, 'eps_abs': 1e-3}}\n",
+         r"'eps_abs' more than once\s.*line 3"),
+        ("run.json",
+         '{"run": {"dataset": "synthetic_qp", "timeout_seconds": 60, "timeout_seconds": 600},'
+         ' "solvers": [{"id": "a", "solver": "scs"}]}',
+         "'timeout_seconds' more than once"),
+    ],
+)
+def test_a_repeated_key_is_an_error(tmp_path: Path, name: str, text: str, repeated: str):
+    """PyYAML and json keep the last value and drop the others silently."""
+    path = tmp_path / name
+    path.write_text(text)
+    with pytest.raises(ValueError, match=rf"(?s){name}.*{repeated}"):
+        load_run_config(path)
+
+
+def test_a_key_may_override_the_one_a_yaml_merge_brings_in(tmp_path: Path):
+    path = tmp_path / "merge.yaml"
+    path.write_text(
+        "run: {dataset: synthetic_qp}\n"
+        "solvers:\n"
+        "  - {id: a, solver: scs, settings: &loose {eps_abs: 1e-3, max_iters: 10}}\n"
+        "  - {id: b, solver: scs, settings: &tight {<<: *loose, eps_abs: 1e-6}}\n"
+        "  - {id: c, solver: scs, settings: {<<: *tight, max_iters: 99}}\n"
+    )
+    assert [solver.settings for solver in load_run_config(path).solvers] == [
+        {"eps_abs": 1e-3, "max_iters": 10},
+        {"eps_abs": 1e-6, "max_iters": 10},
+        {"eps_abs": 1e-6, "max_iters": 99},
+    ]
+
+
+@pytest.mark.parametrize(
     "raw, unknown, suggestion",
     [
         (_minimal(timeout=60), "timeout", "timeout_seconds"),

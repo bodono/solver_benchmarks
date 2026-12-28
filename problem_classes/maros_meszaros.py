@@ -36,6 +36,11 @@ class MarosMeszaros:
         self.P, self.q, self.r, self.A, self.l, self.u, self.n, self.m = \
             self._load_maros_meszaros_problem(file_name)
 
+        # The files write the constraints first, then one row x_j per variable
+        # for its bounds, absent ones included.
+        rows = self.A.shape[0]
+        self.variable_bounds = {"rows": np.arange(rows - self.n, rows), "columns": np.arange(self.n)}
+
         self.qp_problem = self._generate_qp_problem()
         self.prob_name = prob_name
 
@@ -73,6 +78,7 @@ class MarosMeszaros:
         problem['A'] = self.A
         problem['l'] = self.l
         problem['u'] = self.u
+        problem['variable_bounds'] = self.variable_bounds
         problem['n'] = self.n
         problem['m'] = self.m
 

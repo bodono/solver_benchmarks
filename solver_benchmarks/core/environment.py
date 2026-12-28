@@ -57,14 +57,15 @@ def runtime_metadata(solver_name: str, environ: Mapping[str, str] | None = None)
     one cross-row field worth keeping, since a heterogeneous run
     (multiple environments / hosts in one matrix) benefits from
     per-row provenance.
+
+    ``solver_name`` is matched whatever its case, as the solver registry
+    matches it: a config may say ``solver: OSQP``.
     """
-    package_versions = {
-        package: _package_version(package)
-        for package in SOLVER_PACKAGES.get(solver_name, ())
-    }
+    packages = SOLVER_PACKAGES.get(solver_name.lower(), ())
+    package_versions = {package: _package_version(package) for package in packages}
     package_vcs = {
         package: vcs
-        for package in SOLVER_PACKAGES.get(solver_name, ())
+        for package in packages
         if (vcs := _package_vcs(package)) is not None
     }
     # ``python_executable`` is recorded as the basename only (e.g.

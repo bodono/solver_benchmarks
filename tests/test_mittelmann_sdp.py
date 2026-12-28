@@ -73,20 +73,6 @@ def _write_dat_s(folder: Path, name: str, body: str) -> Path:
     return path
 
 
-class _FakeResponse:
-    def __init__(self, payload: bytes) -> None:
-        self._payload = payload
-
-    def read(self):
-        return self._payload
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
 def _local_dataset(folder: Path, **options):
     """Return a MittelmannSDPDataset reading from ``folder`` only."""
     from solver_benchmarks.datasets.mittelmann_sdp import MittelmannSDPDataset
@@ -507,7 +493,7 @@ def test_download_mittelmann_sdp_retries_primary_timeout(monkeypatch, tmp_path: 
         calls.append((url, timeout))
         if len(calls) == 1:
             raise urllib.error.URLError(TimeoutError("timed out"))
-        return _FakeResponse(payload)
+        return io.BytesIO(payload)
 
     monkeypatch.setattr(mittelmann_sdp.urllib.request, "urlopen", fake_urlopen)
 
@@ -535,7 +521,7 @@ def test_download_mittelmann_sdp_uses_kocvara_zip_fallback(monkeypatch, tmp_path
         if url == primary_url:
             raise urllib.error.URLError(TimeoutError("timed out"))
         if url == fallback_url:
-            return _FakeResponse(archive_body.getvalue())
+            return io.BytesIO(archive_body.getvalue())
         raise AssertionError(f"unexpected URL: {url}")
 
     monkeypatch.setattr(mittelmann_sdp.urllib.request, "urlopen", fake_urlopen)

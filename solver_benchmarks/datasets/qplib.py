@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import tempfile
 import urllib.error
-import urllib.request
 from pathlib import Path
+from typing import Any
 
-from problem_classes.qplib import QPLIB
+from problem_classes.qplib import QPLIB, UnsupportedQPLIBProblem
 from solver_benchmarks.core.problem import QP, ProblemData, ProblemSpec
 
 from .base import Dataset, atomic_write_bytes, normalize_name_subset
+from .download import prepare_each, read_url
 
 QPLIB_BASE_URL = "https://qplib.zib.de/qplib"
 QPLIB_DEFAULT_SUBSET = ("8790", "8515", "8495")
@@ -46,6 +47,18 @@ class QPLIBDataset(Dataset):
     subset_lists_problems = True
     option_names = frozenset({"subset"})
     selection_options = frozenset({"subset"})
+
+    @classmethod
+    def signature_options(cls, options: dict[str, Any]) -> dict[str, Any]:
+        """Results recorded before the objective was read as qplib.zib.de
+        defines it are not resumed.
+
+        Until then each listed off-diagonal entry counted twice, so 8 of the
+        convex instances were other problems. The marker makes the signatures
+        differ, so a run directory from before the change solves its QPLIB
+        problems again instead of keeping those rows.
+        """
+        return {**options, "objective": 2}
 
     @property
     def folder(self) -> Path:
@@ -119,8 +132,7 @@ class QPLIBDataset(Dataset):
             subset = _subset_ids(self.folder, self.options.get("subset"))
             names = sorted(subset) if subset is not None else list(QPLIB_DEFAULT_SUBSET)
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            download_qplib_problem(name, self.folder)
+        prepare_each(names, lambda name: download_qplib_problem(name, self.folder))
 
 
 def qplib_index(folder: Path) -> dict[str, str]:
@@ -166,19 +178,16 @@ def download_qplib_problem(name: str, folder: Path) -> Path:
         return target
     folder.mkdir(parents=True, exist_ok=True)
     url = f"{QPLIB_BASE_URL}/QPLIB_{problem_id}.qplib"
-    # Only a transport failure (no connection, a TLS failure, a timeout)
-    # falls back to plain HTTP. An HTTP error is the server's answer, and a
+    # Only a transport failure (no connection, a TLS failure, a timeout, a
+    # dropped body) falls back to plain HTTP. An HTTP error is the server's answer, and a
     # 404 for an unknown ID must stay an error rather than be retried
     # unauthenticated.
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            content = response.read()
+        content = read_url(url, timeout=60)
     except urllib.error.HTTPError:
         raise
-    except (urllib.error.URLError, TimeoutError, OSError):
-        fallback = f"http://qplib.zib.de/qplib/QPLIB_{problem_id}.qplib"
-        with urllib.request.urlopen(fallback, timeout=60) as response:
-            content = response.read()
+    except urllib.error.URLError:
+        content = read_url(f"http://qplib.zib.de/qplib/QPLIB_{problem_id}.qplib", timeout=60)
     # Parse before caching: an error page or a truncated body would
     # otherwise be cached and fail every later load, since preparation
     # skips files that exist.
@@ -193,6 +202,8 @@ def _validate_qplib_payload(content: bytes, problem_id: str) -> None:
         path.write_bytes(content)
         try:
             QPLIB(str(path), problem_id)
+        except UnsupportedQPLIBProblem as exc:
+            raise RuntimeError(f"{exc}; the download was not kept") from exc
         except (ValueError, IndexError, KeyError) as exc:
             raise RuntimeError(
                 f"QPLIB problem {problem_id} did not download as a readable QPLIB file: {exc}"

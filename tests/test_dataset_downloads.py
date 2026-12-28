@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -91,7 +92,7 @@ def test_external_dataset_prepare_downloads_real_problem_and_uses_cache(
     def fail_if_network_is_used(*args, **kwargs):
         raise AssertionError("cached prepare_data unexpectedly used the network")
 
-    _disable_dataset_network(monkeypatch, dataset_id, fail_if_network_is_used)
+    monkeypatch.setattr(urllib.request, "urlopen", fail_if_network_is_used)
     cached_result = runner.invoke(
         main,
         [
@@ -172,43 +173,6 @@ def test_external_dataset_downloaded_problem_loads_and_solves(
     result = solver_cls({"verbose": False, "max_iter": 200}).solve(problem, artifacts)
 
     assert result.status in TERMINAL_SOLVE_STATUSES
-
-
-def _disable_dataset_network(monkeypatch, dataset_id: str, replacement) -> None:
-    if dataset_id == "dc_opf":
-        from solver_benchmarks.datasets import dc_opf
-
-        monkeypatch.setattr(dc_opf.urllib.request, "urlopen", replacement)
-    elif dataset_id in {"miplib", "mittelmann"}:
-        from solver_benchmarks.datasets import mps
-
-        monkeypatch.setattr(mps.urllib.request, "urlopen", replacement)
-    elif dataset_id == "cblib":
-        from solver_benchmarks.datasets import cblib
-
-        monkeypatch.setattr(cblib.urllib.request, "urlopen", replacement)
-    elif dataset_id == "mpc_qpbenchmark":
-        from solver_benchmarks.datasets import mpc_qpbenchmark
-
-        monkeypatch.setattr(mpc_qpbenchmark.urllib.request, "urlopen", replacement)
-    elif dataset_id == "libsvm_qp":
-        from solver_benchmarks.datasets import libsvm_qp
-
-        monkeypatch.setattr(libsvm_qp.urllib.request, "urlopen", replacement)
-    elif dataset_id == "mittelmann_sdp":
-        from solver_benchmarks.datasets import mittelmann_sdp
-
-        monkeypatch.setattr(mittelmann_sdp.urllib.request, "urlopen", replacement)
-    elif dataset_id == "qplib":
-        from solver_benchmarks.datasets import qplib
-
-        monkeypatch.setattr(qplib.urllib.request, "urlopen", replacement)
-    elif dataset_id == "tsplib_sdp":
-        from solver_benchmarks.datasets import tsplib_sdp
-
-        monkeypatch.setattr(tsplib_sdp.urllib.request, "urlopen", replacement)
-    else:
-        raise AssertionError(f"Unhandled dataset {dataset_id!r}")
 
 
 def test_mittelmann_emps_download_loads_real_problem(tmp_path: Path):

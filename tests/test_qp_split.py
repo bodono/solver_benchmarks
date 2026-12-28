@@ -1,4 +1,5 @@
-"""Round-trip tests for the QP-split helpers used by piqp/proxqp.
+"""Round-trip tests for the QP-split helpers used by piqp/proxqp, and the KKT
+records of the adapters that solve a QP in cone form.
 
 These helpers were entirely uncovered before; a sign error in
 combine_qp_duals would silently feed the wrong dual into KKT.
@@ -10,6 +11,11 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
+from solver_benchmarks.analysis import kkt
+from solver_benchmarks.core import status
+from solver_benchmarks.core.problem import QP, ProblemData
+from solver_benchmarks.solvers import get_solver
+from solver_benchmarks.solvers.cone_layout import qp_kkt_from_cone
 from solver_benchmarks.solvers.qp_split import (
     combine_qp_duals,
     dual_from_lower_upper,
@@ -126,3 +132,63 @@ def test_split_qp_with_only_free_rows_has_no_inequalities():
     _, _, aeq, b, g, h_l, h_u, eq_idx, ineq_idx = split_qp_for_range_constraints(qp)
     assert aeq is None and g is None and h_l is None and h_u is None
     assert eq_idx.size == 0 and ineq_idx.size == 0
+
+
+# --- a QP solved in cone form ----------------------------------------------------
+
+
+def test_a_qp_solved_in_cone_form_is_held_to_the_qp_gap():
+    # min -1e-4 x, -1e4 <= x <= 1e4, at x = 1e4 with multiplier 5e-5 on both
+    # sides: they cancel in the stationarity condition, whose residual 1e-4 is
+    # small, and add 1 to the cone form's gap, which hides that the primal
+    # objective is -1 and the dual one 0.
+    box = 1e4
+    qp = {"P": sp.csc_matrix((1, 1)), "q": np.array([-1e-4]), "A": sp.eye(1, format="csc"),
+          "l": np.array([-box]), "u": np.array([box])}
+    x, y = np.array([box]), np.array([5e-5, 5e-5])
+    a, b = sp.csc_matrix([[1.0], [-1.0]]), np.array([box, box])
+    cone = kkt.cone_residuals(qp["P"], qp["q"], a, b, {"l": 2}, x, y, b - a @ x)
+    record = qp_kkt_from_cone(status.OPTIMAL, qp, x, y, 0)
+    assert cone["dual_res_rel"] < 1e-3 and record["dual_res_rel"] == pytest.approx(cone["dual_res_rel"])
+    assert cone["duality_gap_rel"] < 1e-12
+    assert record["duality_gap_rel"] == pytest.approx(0.5)
+
+
+def test_a_qp_solved_in_cone_form_gets_a_record_of_what_was_returned():
+    # Row 0 is an equality, row 1 has both bounds, row 2 only a lower one: the
+    # solver's rows are [eq 0; upper 1; lower 1; lower 2].
+    qp = {"P": sp.eye(2, format="csc"), "q": np.array([1.0, -1.0]),
+          "A": sp.csc_matrix([[1.0, 1.0], [1.0, 0.0], [0.0, 1.0]]),
+          "l": np.array([1.0, -1.0, -3.0]), "u": np.array([1.0, 2.0, np.inf])}
+    x, y = np.array([0.5, 0.5]), np.array([0.25, 0.5, 0.125, 2.0])
+    expected = kkt.qp_residuals(qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, np.array([0.25, 0.375, -2.0]))
+    for returned in status.ANY_FEASIBLE:
+        assert qp_kkt_from_cone(returned, qp, x, y, 1) == expected
+    primal = qp_kkt_from_cone(status.PRIMAL_INFEASIBLE_INACCURATE, qp, None, y, 1)
+    assert primal["certificate"] == status.PRIMAL_INFEASIBLE
+    dual = qp_kkt_from_cone(status.DUAL_INFEASIBLE, qp, np.array([-1.0, 1.0]), None, 1)
+    assert dual["certificate"] == status.DUAL_INFEASIBLE and dual["qtx"] == pytest.approx(-2.0)
+    # Nothing to judge: no answer, an ambiguous status, a missing or NaN vector.
+    for returned, x_given, y_given in [
+        (None, x, y), (status.PRIMAL_OR_DUAL_INFEASIBLE, x, y), (status.OPTIMAL, None, None),
+        (status.OPTIMAL, x, None), (status.OPTIMAL, x, y * np.nan), (status.PRIMAL_INFEASIBLE, x, None),
+    ]:
+        assert qp_kkt_from_cone(returned, qp, x_given, y_given, 1) is None
+
+
+@pytest.mark.parametrize("solver", ["clarabel", "qtqp", "cpo3", "ecos", "cvxopt"])
+@pytest.mark.parametrize("lower, upper", [
+    ([0.0, 0.0], [np.inf, np.inf]),
+    ([1.0, 1.0], [1.0, 1.0]),
+    ([1.0, -2.0], [1.0, -0.5]),
+])
+def test_cone_form_adapters_record_the_qp_residuals(solver, lower, upper, tmp_path):
+    adapter = get_solver(solver)
+    if not adapter.is_available():
+        pytest.skip(f"{solver} not installed")
+    qp = {"P": sp.csc_matrix([[2.0, 0.5], [0.5, 1.0]]), "q": np.array([1.0, 1.0]), "A": sp.eye(2, format="csc"),
+          "l": np.array(lower), "u": np.array(upper)}
+    result = adapter({"verbose": False}).solve(ProblemData("test", "p", QP, qp), tmp_path)
+    assert result.status == status.OPTIMAL
+    assert result.kkt["form"] == "qp"
+    assert max(result.kkt[key] for key in ("primal_res_rel", "dual_res_rel", "duality_gap_rel")) < 1e-3

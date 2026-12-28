@@ -134,7 +134,7 @@ def test_every_campaign_variant_requests_its_tag(family, tol):
 def test_campaign_solutions_and_certificates_are_verified_at_ten_times_the_tag(family):
     """The default verification of a make_campaign run: every variant's
     rows, solutions and infeasibility certificates alike, are held to 10 x
-    the tag its id ends in (HiGHS below 1e-7 excepted), so one figure's
+    the tag its id ends in, so one figure's
     claims are judged by one standard, the rule of the published figures
     (HiGHS's highs_1e-7, shown in the 1e-4 figure with make_figures
     --use-run, is verified there at 10 x the figure's tolerance)."""
@@ -184,11 +184,18 @@ def test_infeasibility_tolerances_do_not_change_the_request(solver, settings):
 
 
 def test_highs_below_its_residual_defaults_requests_them():
-    # make_campaign sets only HiGHS's feasibility tolerances; its residual
-    # and optimality tolerances stay at 1e-7.
+    # Its feasibility tolerances alone do not tighten its residual and
+    # optimality tests, which stay at 1e-7.
+    settings = {"primal_feasibility_tolerance": 1e-8, "dual_feasibility_tolerance": 1e-8}
+    assert _requested("highs", settings).optimality == pytest.approx(1e-7)
+
+
+@pytest.mark.parametrize("tol", [1e-8, 1e-9])
+def test_the_campaign_highs_below_1e_7_requests_its_tag(tol):
     campaign = _make_campaign()
-    highs = next(v for v in campaign.solver_variants("lp", 1e-8, 300.0) if v["solver"] == "highs")
-    assert _requested("highs", highs["settings"]).optimality == pytest.approx(1e-7)
+    highs = next(v for v in campaign.solver_variants("lp", tol, 300.0) if v["solver"] == "highs")
+    assert highs["id"] == f"highs_{campaign.tolerance_tag(tol)}"
+    assert _requested("highs", highs["settings"]).optimality == pytest.approx(tol)
 
 
 def test_highs_kkt_tolerance_overrides_every_knob():
@@ -244,6 +251,9 @@ def test_proxqp_duality_gap_check():
     # the adapter turns the gap check on and fills it from eps_abs / eps_rel
     assert _requested("proxqp", {"eps_abs": 1e-6, "eps_rel": 0.0}).optimality == pytest.approx(1e-6)
     assert _requested("proxqp", {"eps_abs": 1e-6, "eps_duality_gap_abs": 1e-3}).optimality == pytest.approx(1e-3)
+    # null counts as not given
+    nulls = {"check_duality_gap": None, "eps_duality_gap_abs": None, "eps_duality_gap_rel": None}
+    assert _requested("proxqp", {"eps_abs": 1e-6, **nulls}) == _requested("proxqp", {"eps_abs": 1e-6})
     # with the check off, the gap tolerances are not requested
     off = {"eps_abs": 1e-6, "check_duality_gap": False, "eps_duality_gap_abs": 1e-3}
     assert _requested("proxqp", off).optimality == pytest.approx(1e-6)

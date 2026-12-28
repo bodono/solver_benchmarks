@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import bz2
-import http.client
+import gzip
 import io
 import os
-import re
 import shutil
 import tempfile
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import warnings
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -32,6 +29,15 @@ from .base import (
     atomic_write_bytes,
     filter_problem_specs_by_size,
     group_problem_files,
+)
+from .download import (
+    index_names,
+    linked_files,
+    prepare_each,
+    read_url,
+    remote_size,
+    remote_sizes,
+    url_chunks,
     validate_gzip_payload,
 )
 
@@ -117,27 +123,28 @@ class MPSLPDataset(Dataset):
         # The minimisation the harness solves: for a file that states a
         # maximisation, the costs, the constant and a quadratic term are
         # minus the file's.
-        a, c, l, u, offset, maximise, hessian = qpsreader.readMpsProblem(str(spec.path))
-        a = sp.csc_matrix(a)
+        problem = qpsreader.readMpsProblem(str(spec.path))
+        a = sp.csc_matrix(problem.mat)
         n = a.shape[1]
         qp = {
             # A QPS quadratic objective section, as HiGHS reads it; zero for an LP.
-            "P": sp.csc_matrix(hessian) if hessian is not None else sp.csc_matrix((n, n)),
-            "q": np.asarray(c, dtype=float),
-            "r": float(offset),
+            "P": sp.csc_matrix(problem.hessian) if problem.hessian is not None else sp.csc_matrix((n, n)),
+            "q": np.asarray(problem.c, dtype=float),
+            "r": float(problem.offset),
             "A": a,
-            "l": np.asarray(l, dtype=float),
-            "u": np.asarray(u, dtype=float),
+            "l": np.asarray(problem.l, dtype=float),
+            "u": np.asarray(problem.u, dtype=float),
             "n": int(n),
             "m": int(a.shape[0]),
             "obj_type": "min",
+            "variable_bounds": problem.variable_bounds,
         }
         if self.options.get("add_quadratic", False):
             qp["P"] = sp.csc_matrix(qp["P"] + sp.eye(n, format="csc"))
         # As for QPLIB: the problem is always posed as a minimisation, and
         # the sense the file states is recorded beside it. For "max" the
         # recorded objective is minus the file's optimum.
-        metadata = {**spec.metadata, "original_obj_type": "max" if maximise else "min"}
+        metadata = {**spec.metadata, "original_obj_type": "max" if problem.maximise else "min"}
         return ProblemData(self.dataset_id, name, QP, qp, metadata=metadata)
 
 
@@ -147,6 +154,13 @@ NETLIB_SUBSETS = ("feasible", "infeasible")
 # (kkt.cert_proof): HiGHS's Farkas ray, and a recession direction d with
 # q'd = -1000 (min q'd over directions of the feasible rows with |d_j| <= 1).
 NETLIB_INFEASIBLE_OUTCOMES = {"cplex1": status.EXPECT_PRIMAL_AND_DUAL_INFEASIBLE}
+
+
+def _netlib_subset(options: dict[str, Any]) -> str:
+    subset = options.get("subset")
+    if subset is None:
+        subset = "infeasible" if options.get("infeasible", False) else "feasible"
+    return str(subset)
 
 
 class NetlibDataset(MPSLPDataset):
@@ -167,12 +181,23 @@ class NetlibDataset(MPSLPDataset):
                 f"Unknown NETLIB subset {subset!r}; expected one of {', '.join(NETLIB_SUBSETS)}"
             )
 
+    @classmethod
+    def signature_options(cls, options: dict[str, Any]) -> dict[str, Any]:
+        """Results recorded on the infeasible subset before a file's first
+        bound set was used alone are not resumed.
+
+        ``greenbea`` states two, which were merged. The marker is for the
+        whole subset, since a signature covers a dataset's options and not
+        one problem; the feasible subset, whose problems have not changed,
+        keeps its signatures.
+        """
+        if _netlib_subset(options) == "infeasible":
+            return {**options, "bound_sets": "first"}
+        return dict(options)
+
     @property
     def folder(self) -> Path:
-        subset = self.options.get("subset")
-        if subset is None:
-            subset = "infeasible" if self.options.get("infeasible", False) else "feasible"
-        return self.problem_classes_dir / "netlib_data" / str(subset)
+        return self.problem_classes_dir / "netlib_data" / _netlib_subset(self.options)
 
     def expected_metadata(self) -> dict:
         if self.folder.name == "infeasible":
@@ -237,10 +262,12 @@ class MiplibDataset(MPSLPDataset):
         the benchmark index, and with ``max_size_mb`` only its instances
         whose ``.mps.gz`` is at most that large: a file already on disk is
         sized on disk, and only the missing ones by a HEAD request. When the
-        index cannot be fetched but instances are on disk, those are used,
-        with a warning, so a machine without network can still run them.
+        index cannot be fetched, or names no instance, but instances are on
+        disk, those are used, with a warning, so a machine without network
+        can still run them.
         """
         names = list(problem_names or [])
+        failures: list[RuntimeError] = []
         max_size_mb = self.options.get("max_size_mb")
 
         if all_problems or (not names and max_size_mb is not None):
@@ -249,11 +276,10 @@ class MiplibDataset(MPSLPDataset):
             names = list(MIPLIB_DEFAULT_SUBSET)
 
         if max_size_mb is not None and (all_problems or not problem_names):
-            names = _miplib_names_under_size(names, max_size_mb, self.folder)
+            names, failures = _miplib_names_under_size(names, max_size_mb, self.folder)
 
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            _download_miplib_problem(name, self.folder)
+        prepare_each(names, lambda name: _download_miplib_problem(name, self.folder), failures)
 
     def _benchmark_index_names(self) -> list[str]:
         try:
@@ -290,16 +316,10 @@ class MittelmannDataset(MPSLPDataset):
         names = list(problem_names or [])
         if all_problems:
             names = _mittelmann_remote_problem_names()
-            if not names:
-                raise RuntimeError(
-                    "The Mittelmann problem index contained no .bz2 instances; "
-                    "refusing to replace an all-problems request with the default subset."
-                )
         if not names:
             names = ["qap15"]
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            _download_mittelmann_problem(name, self.folder)
+        prepare_each(names, lambda name: _download_mittelmann_problem(name, self.folder))
 
 
 def _mps_name(path: Path) -> str | None:
@@ -315,14 +335,6 @@ MITTELMANN_DOWNLOAD_ATTEMPTS = 3
 MITTELMANN_DOWNLOAD_TIMEOUT = 60
 MITTELMANN_INDEX_TIMEOUT = 30
 MITTELMANN_DOWNLOAD_RETRY_DELAY = 1.0
-
-_MITTELMANN_DOWNLOAD_ERRORS = (
-    urllib.error.HTTPError,
-    urllib.error.URLError,
-    http.client.HTTPException,
-    TimeoutError,
-    OSError,
-)
 
 
 def _is_retryable_download_error(exc: BaseException) -> bool:
@@ -348,10 +360,10 @@ def _download_mittelmann_url_to_stream(
         destination.seek(0)
         destination.truncate()
         try:
-            with urllib.request.urlopen(url, timeout=request_timeout) as response:
-                shutil.copyfileobj(response, destination)
+            for chunk in url_chunks(url, timeout=request_timeout):
+                destination.write(chunk)
             return
-        except _MITTELMANN_DOWNLOAD_ERRORS as exc:
+        except urllib.error.URLError as exc:
             if attempt + 1 >= max_attempts or not _is_retryable_download_error(exc):
                 raise
             if delay > 0:
@@ -365,12 +377,8 @@ def _mittelmann_remote_problem_names() -> list[str]:
         buffer,
         timeout=MITTELMANN_INDEX_TIMEOUT,
     )
-    html = buffer.getvalue()
-    names = []
-    for match in re.findall(rb'href="([^"]+\.bz2)"', html):
-        filename = match.decode("utf-8")
-        names.append(_strip_mittelmann_suffix(filename))
-    return sorted(set(names))
+    files = linked_files(buffer.getvalue(), "Mittelmann", ".bz2")
+    return sorted({_strip_mittelmann_suffix(filename) for filename in files})
 
 
 MIPLIB_DEFAULT_SUBSET = ("markshare_4_0",)
@@ -380,26 +388,25 @@ MIPLIB_INSTANCE_BASE_URL = "https://miplib.zib.de/WebData/instances"
 
 def _miplib_remote_problem_names() -> list[str]:
     try:
-        raw = urllib.request.urlopen(MIPLIB_BENCHMARK_LIST_URL, timeout=30).read()
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+        raw = read_url(MIPLIB_BENCHMARK_LIST_URL, timeout=30)
+    except urllib.error.URLError as exc:
         raise RuntimeError(f"Could not fetch MIPLIB benchmark index: {exc}") from exc
 
     names = []
-    for token in raw.decode("utf-8").split():
+    for token in raw.decode("utf-8", "replace").split():
         name = _mps_name(Path(token))
         if name is not None:
             names.append(name)
-    return sorted(set(names))
+    return index_names(names, "MIPLIB", ".mps.gz")
 
 
 def _miplib_names_under_size(
     names: list[str], max_size_mb: float, folder: Path | None = None
-) -> list[str]:
-    """The names whose ``.mps.gz`` is at most ``max_size_mb``.
+) -> tuple[list[str], list[RuntimeError]]:
+    """The names whose ``.mps.gz`` is at most ``max_size_mb``, and the errors of those without a size.
 
     A problem present in ``folder`` is sized on disk (the smaller copy, as
-    the listing sizes it); the others are asked for by HEAD request, a few
-    at a time.
+    the listing sizes it); the others are asked for by HEAD request.
     """
     threshold_bytes = float(max_size_mb) * 1.0e6
     local = (
@@ -415,29 +422,13 @@ def _miplib_names_under_size(
             sizes[name] = size["size_bytes"]
         else:
             missing.append(name)
-    if missing:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            sizes.update(zip(missing, pool.map(_miplib_remote_size_bytes, missing), strict=True))
-    return [name for name in names if sizes[name] <= threshold_bytes]
+    remote, failures = remote_sizes(missing, _miplib_remote_size_bytes)
+    sizes.update(remote)
+    return [name for name in names if name in sizes and sizes[name] <= threshold_bytes], failures
 
 
 def _miplib_remote_size_bytes(name: str) -> int:
-    filename = _miplib_problem_filename(name)
-    url = _miplib_problem_url(filename)
-    request = urllib.request.Request(url, method="HEAD")
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            content_length = response.headers.get("Content-Length")
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
-        raise RuntimeError(f"Could not fetch MIPLIB size for {name!r}: {exc}") from exc
-    if content_length is None:
-        raise RuntimeError(f"MIPLIB did not report a Content-Length for {name!r}")
-    try:
-        return int(content_length)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"MIPLIB reported an invalid Content-Length for {name!r}: {content_length!r}"
-        ) from exc
+    return remote_size(_miplib_problem_url(_miplib_problem_filename(name)), "MIPLIB", name)
 
 
 def _download_miplib_problem(name: str, folder: Path) -> None:
@@ -447,14 +438,17 @@ def _download_miplib_problem(name: str, folder: Path) -> None:
     if target.exists() or (folder / filename.removesuffix(".gz")).exists():
         return
     folder.mkdir(parents=True, exist_ok=True)
-    url = _miplib_problem_url(filename)
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            compressed = response.read()
-        _validate_gzip_payload(compressed, name)
-        atomic_write_bytes(target, compressed)
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+        compressed = read_url(_miplib_problem_url(filename), timeout=60)
+    except urllib.error.URLError as exc:
         raise RuntimeError(f"Could not download MIPLIB problem {name!r}: {exc}") from exc
+    try:
+        validate_gzip_payload(compressed)
+    except gzip.BadGzipFile as exc:
+        raise RuntimeError(
+            f"MIPLIB problem {name!r} did not download as gzip data: {exc}"
+        ) from exc
+    atomic_write_bytes(target, compressed)
 
 
 def _miplib_problem_filename(name: str) -> str:
@@ -469,16 +463,6 @@ def _miplib_problem_filename(name: str) -> str:
 def _miplib_problem_url(filename: str) -> str:
     quoted = urllib.parse.quote(filename, safe="")
     return f"{MIPLIB_INSTANCE_BASE_URL}/{quoted}"
-
-
-def _validate_gzip_payload(compressed: bytes, name: str) -> None:
-    try:
-        # Validate the full gzip stream (header + CRC + EOF marker), not
-        # just the header — see datasets/base.py::validate_gzip_payload
-        # for the rationale.
-        validate_gzip_payload(compressed)
-    except (EOFError, OSError) as exc:
-        raise RuntimeError(f"MIPLIB problem {name!r} did not download as gzip data") from exc
 
 
 def _download_mittelmann_problem(name: str, folder: Path) -> None:
@@ -500,7 +484,7 @@ def _download_mittelmann_problem(name: str, folder: Path) -> None:
             url = f"{MITTELMANN_BASE_URL}/{filename}"
             try:
                 _download_mittelmann_url_to_stream(url, compressed)
-            except _MITTELMANN_DOWNLOAD_ERRORS as exc:
+            except urllib.error.URLError as exc:
                 errors.append((filename, exc))
                 continue
             break

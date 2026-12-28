@@ -256,6 +256,28 @@ def test_ecos_solves_qp_via_socp_reformulation(tmp_path):
     assert result.kkt["dual_res_rel"] < 1e-4
 
 
+def test_ecos_qp_residuals_use_its_own_dual_point(tmp_path):
+    """ECOS's gap bounds the QP's dual residual and gap with the multiplier
+    of Rx it returns. With x in its place they are of the order of the square
+    root of the gap (2e-4 here at ECOS's 1e-8), which verification demoted."""
+    pytest.importorskip("ecos")
+    from solver_benchmarks.solvers.ecos_adapter import ECOSSolverAdapter
+
+    # HS51: (x1 - x2)^2 + (x2 + x3 - 2)^2 + (x4 - 1)^2 + (x5 - 1)^2 under
+    # three equalities; the optimum is x = 1, where the sum is 0.
+    r = sp.csc_matrix([[1, -1, 0, 0, 0], [0, 1, 1, 0, 0], [0, 0, 0, 1, 0], [0, 0, 0, 0, 1]], dtype=float)
+    rhs = np.array([4.0, 0.0, 0.0])
+    qp = {
+        "P": sp.csc_matrix(2 * r.T @ r), "q": -2 * r.T @ np.array([0.0, 2.0, 1.0, 1.0]),
+        "A": sp.csc_matrix([[1, 3, 0, 0, 0], [0, 0, 1, 1, -2], [0, 1, 0, 0, -1]], dtype=float), "l": rhs, "u": rhs,
+    }
+    result = ECOSSolverAdapter({"verbose": False}).solve(_make_qp_problem(qp), tmp_path)
+    assert result.status == status.OPTIMAL
+    assert result.objective_value == pytest.approx(-6.0, abs=1e-5)
+    assert result.kkt["quad_dual"] is True
+    assert max(result.kkt[k] for k in ("primal_res_rel", "dual_res_rel", "duality_gap_rel")) < 1e-6
+
+
 def test_ecos_solves_rank_deficient_psd_qp(tmp_path):
     """``P`` may be PSD but rank-deficient (e.g. diag(1, 0)). The
     adapter falls back from Cholesky to an eigendecomposition that
@@ -353,9 +375,13 @@ def test_ecos_psd_square_root_keeps_curvature_of_a_wide_spectrum():
 
     p, _ = _wide_spectrum_p([1e14, 50.0, 1.0, 0.0])
     r = _psd_square_root(sp.csc_matrix(p))
-    assert r.shape == (3, 4)  # rank 3: only the zero eigenvalue goes
+    # Rounding leaves the zero eigenvalue slightly below or above zero, by
+    # the BLAS: it is dropped, or P has a Cholesky factor.
+    assert r.shape in ((3, 4), (4, 4))
+    # Ten times the rounding unit: seeds other than this one reach 3, and the
+    # old cut-off 500.
     n = p.shape[0]
-    assert np.abs((r.T @ r).toarray() - p).max() <= n * np.finfo(float).eps * np.abs(p).max()
+    assert np.abs((r.T @ r).toarray() - p).max() <= 10 * n * np.finfo(float).eps * np.abs(p).max()
 
 
 def test_ecos_psd_square_root_keeps_small_diagonal_only_rows():

@@ -71,6 +71,17 @@ def test_qp_objective_is_passed_as_half_of_p(fake_cuopt, tmp_path: Path):
     assert result.kkt["dual_res_rel"] == pytest.approx(0.0, abs=1e-12)
 
 
+@pytest.mark.parametrize("termination, expected", [("PrimalInfeasible", 0), ("UnboundedOrInfeasible", 0), ("TimeLimit", None)])
+def test_an_unset_iteration_count_is_not_a_count(fake_cuopt, tmp_path: Path, termination, expected):
+    # cuOpt reports -1 when presolve settles the LP; a negative metric is
+    # charged as a failure (HiGHS records 0 for the same LPs).
+    fake_cuopt.returns(termination, x=[1.0], y=[1.0], objective=1.0, iterations=-1)
+    problem = _problem(np.zeros((1, 1)), [1.0], np.eye(1), [1.0], [10.0])
+    result = CuOptSolverAdapter({"verbose": False}).solve(problem, tmp_path)
+    assert result.iterations == expected
+    assert result.info["lp_stats"]["nb_iterations"] == -1
+
+
 def test_lp_sends_no_quadratic_objective(fake_cuopt, tmp_path: Path):
     fake = fake_cuopt.returns("Optimal", x=[1.0], y=[1.0], objective=1.0)
     problem = _problem(np.zeros((1, 1)), [1.0], np.eye(1), [1.0], [10.0])
@@ -215,3 +226,89 @@ def test_a_problem_without_free_rows_reaches_cuopt_unchanged(fake_cuopt, tmp_pat
     np.testing.assert_array_equal(fake.model_calls["set_constraint_upper_bounds"][0], u)
     assert result.info["free_rows_dropped"] == 0
     assert result.kkt is not None
+
+
+def _bounded_lp(declared=True) -> ProblemData:
+    """min 2 x1 - x2 + x3 with x1 + x2 = 4 between the bounds x1 >= 1,
+    x2 <= 5 (inactive), 0 <= x3 <= 2 and a free x4: x = (1, 3, 0, 0), and in
+    the harness's signs y = 1 on the equality and -3, 0, -1, 0 on the bounds."""
+    A = np.array([[1.0, 0, 0, 0], [1, 1, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+    problem = _problem(np.zeros((4, 4)), [2.0, -1.0, 1.0, 0.0], A,
+                       [1.0, 4.0, -1e20, 0.0, -np.inf], [np.inf, 4.0, 5.0, 2.0, 1e20])
+    if declared:
+        problem.data["variable_bounds"] = {"rows": np.array([0, 2, 3, 4]), "columns": np.arange(4)}
+    return problem
+
+
+def test_declared_bounds_go_to_cuopt_as_bounds_on_variables(fake_cuopt, tmp_path: Path):
+    # cuOpt's signs: its duals and reduced costs are minus the harness's.
+    fake = fake_cuopt.returns("Optimal", x=[1.0, 3.0, 0.0, 0.0], y=[-1.0], z=[3.0, 0.0, 1.0, 0.0], objective=-1.0)
+
+    result = CuOptSolverAdapter({"verbose": False}).solve(_bounded_lp(), tmp_path)
+
+    data, indices, indptr = fake.model_calls["set_csr_constraint_matrix"]
+    sent = sp.csr_matrix((data, indices, indptr), shape=(1, 4)).toarray()
+    np.testing.assert_array_equal(sent, [[1.0, 1.0, 0.0, 0.0]])
+    np.testing.assert_array_equal(fake.model_calls["set_constraint_lower_bounds"][0], [4.0])
+    np.testing.assert_array_equal(fake.model_calls["set_constraint_upper_bounds"][0], [4.0])
+    np.testing.assert_array_equal(fake.model_calls["set_variable_lower_bounds"][0], [1.0, -np.inf, 0.0, -np.inf])
+    np.testing.assert_array_equal(fake.model_calls["set_variable_upper_bounds"][0], [np.inf, 5.0, 2.0, np.inf])
+    assert result.info["variable_bounds"] == 4
+    # The free variable's row is one of the bounds, not a free row left out.
+    assert result.info["free_rows_dropped"] == 0
+    assert result.status == status.OPTIMAL
+    for residual in ("primal_res_rel", "dual_res_rel", "comp_slack_rel", "duality_gap_rel"):
+        assert result.kkt[residual] == pytest.approx(0.0, abs=1e-12), residual
+
+
+@pytest.mark.parametrize("z", [[-3.0, 0.0, -1.0, 0.0], [3.0, 0.0, 1.0, 0.5]],
+                         ids=["the other sign", "a multiplier on the free variable"])
+def test_reduced_costs_that_fit_no_bound_are_dual_residual(fake_cuopt, tmp_path: Path, z):
+    c_minus_aty = np.array([3.0, 0.0, 1.0, 0.0])
+    q_shift = np.asarray(z) - c_minus_aty if z[3] else np.zeros(4)
+    problem = _bounded_lp()
+    problem.data["q"] = problem.data["q"] + q_shift
+    fake_cuopt.returns("Optimal", x=[1.0, 3.0, 0.0, 0.0], y=[-1.0], z=z, objective=-1.0)
+
+    result = CuOptSolverAdapter({"verbose": False}).solve(problem, tmp_path)
+
+    assert result.kkt["dual_res_rel"] > 0.1
+
+
+def test_undeclared_bounds_stay_rows_and_reduced_costs_are_not_read(fake_cuopt, tmp_path: Path):
+    fake = fake_cuopt.returns("Optimal", x=[1.0, 3.0, 0.0, 0.0], y=[3.0, -1.0, 0.0, 1.0], z=[9.0] * 4, objective=-1.0)
+
+    result = CuOptSolverAdapter({"verbose": False}).solve(_bounded_lp(declared=False), tmp_path)
+
+    np.testing.assert_array_equal(fake.model_calls["set_constraint_lower_bounds"][0], [1.0, 4.0, -np.inf, 0.0])
+    assert np.isneginf(fake.model_calls["set_variable_lower_bounds"][0]).all()
+    assert np.isposinf(fake.model_calls["set_variable_upper_bounds"][0]).all()
+    assert result.info["variable_bounds"] == 0 and result.info["free_rows_dropped"] == 1
+    assert result.kkt["dual_res_rel"] == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("empty_row", [False, True])
+def test_bounds_alone_stay_rows(fake_cuopt, tmp_path: Path, empty_row):
+    # cuOpt 26.10.1 answers a constraint matrix without entries with a
+    # ValidationError. min x1 - x2 with x1 >= 1 and x2 <= 3.
+    A = np.vstack([np.eye(2), np.zeros((int(empty_row), 2))])
+    problem = _problem(np.zeros((2, 2)), [1.0, -1.0], A, [1.0, -np.inf, 0.0][:len(A)], [np.inf, 3.0, 1.0][:len(A)])
+    problem.data["variable_bounds"] = {"rows": np.arange(2), "columns": np.arange(2)}
+    fake = fake_cuopt.returns("Optimal", x=[1.0, 3.0], y=[1.0, -1.0, 0.0][:len(A)], z=[0.0, 0.0], objective=-2.0)
+
+    result = CuOptSolverAdapter({"verbose": False}).solve(problem, tmp_path)
+
+    assert fake.model_calls["set_csr_constraint_matrix"][0].size == 2
+    assert np.isneginf(fake.model_calls["set_variable_lower_bounds"][0]).all()
+    assert result.info["variable_bounds"] == 0
+    assert result.kkt["dual_res_rel"] == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("z", [[], [3.0, np.nan, 1.0, 0.0]], ids=["none", "not finite"])
+def test_a_point_without_the_bounds_multipliers_is_not_checked(fake_cuopt, tmp_path: Path, z):
+    fake_cuopt.returns("NumericalError", x=[1.0, 3.0, 0.0, 0.0], y=[-1.0], z=z)
+
+    result = CuOptSolverAdapter({"verbose": False}).solve(_bounded_lp(), tmp_path)
+
+    assert result.status == status.SOLVER_ERROR
+    assert result.kkt is None

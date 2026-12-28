@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import urllib.request
 from pathlib import Path
 
 from solver_benchmarks.core import status
@@ -12,6 +11,7 @@ from solver_benchmarks.core.problem import QP, ProblemData, ProblemSpec
 from solver_benchmarks.transforms.dc_opf import dc_opf_lp
 
 from .base import Dataset, atomic_write_bytes, loadmat, normalize_name_subset
+from .download import prepare_each, read_url
 
 MATPOWER_REVISION = "d295273485e88127d8b582927cfa0c54e5ce7279"
 MATPOWER_BASE_URL = (
@@ -107,8 +107,7 @@ class DCOPFDataset(Dataset):
                 # Case names given as the subset (one name is not passed in
                 # as problem names) are what the run will look for.
                 names = sorted(subset)
-        for name in names:
-            download_matpower_case(name, self.data_dir)
+        prepare_each(names, lambda name: download_matpower_case(name, self.data_dir))
 
 
 def _expected_metadata(label: str | None) -> dict:
@@ -124,8 +123,7 @@ def download_feasibility_labels(folder: Path) -> Path:
     """Download the pinned snapshot's feasibility labels unless cached."""
     target = folder / "feasibility.json"
     if not target.exists():
-        with urllib.request.urlopen(MATPOWER_FEASIBILITY_URL, timeout=30) as response:
-            body = response.read()
+        body = read_url(MATPOWER_FEASIBILITY_URL, timeout=30)
         # Checked before caching: a cached error page would make every
         # later listing of the dataset fail, and preparing again skips it.
         try:
@@ -146,8 +144,7 @@ def download_matpower_case(name: str, folder: Path) -> Path:
     """
     target = folder / f"{Path(name).name}.mat"
     if not target.exists():
-        with urllib.request.urlopen(f"{MATPOWER_BASE_URL}/{target.name}", timeout=120) as response:
-            body = response.read()
+        body = read_url(f"{MATPOWER_BASE_URL}/{target.name}", timeout=120)
         try:
             has_case = "mpc" in loadmat(io.BytesIO(body), struct_as_record=False)
         except Exception as exc:  # whatever loadmat fails with, the body is not a case

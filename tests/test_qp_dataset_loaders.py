@@ -107,7 +107,7 @@ def test_cutest_dataset_mirrors_a_triangular_hessian(tmp_path: Path):
 
 def _write_qplib_objective(folder: Path, name: str, entries: list[str]) -> None:
     """A 2-variable box QP whose objective lists ``entries`` (i j v)."""
-    lines = ["TINY", "QBN", "minimize", "2 variables", "0 constraints"]
+    lines = ["TINY", "CCB", "minimize", "2 variables", "0 constraints"]
     lines += [f"{len(entries)} quadratic objective"]
     lines += entries
     lines += ["0.0", "0", "0.0", "1.0e30", "-1.0", "0", "1.0", "0"]
@@ -196,6 +196,17 @@ def test_npz_one_dimensional_rows_and_scalar_rhs_are_one_constraint(tmp_path: Pa
     qp, _ = read_mpc_qpbenchmark_npz(path)
     assert qp["A"].shape == (1, 2)
     assert qp["l"].tolist() == [1.0] and qp["u"].tolist() == [1.0]
+    assert qp["variable_bounds"]["rows"].tolist() == []
+
+
+@pytest.mark.parametrize("bounds", [{"lb": np.zeros(2)}, {"ub": np.ones(2)}, {"lb": np.zeros(2), "ub": np.ones(2)}])
+def test_npz_bounds_are_declared_as_such(tmp_path: Path, bounds):
+    path = tmp_path / "bounds.npz"
+    # The rows of G are single variables too, but constraints of the file.
+    np.savez(path, P=np.eye(2), q=np.ones(2), G=np.eye(2), h=np.ones(2), **bounds)
+    qp, _ = read_mpc_qpbenchmark_npz(path)
+    assert qp["variable_bounds"]["rows"].tolist() == [2, 3]
+    assert qp["variable_bounds"]["columns"].tolist() == [0, 1]
 
 
 def test_npz_none_placeholders_load_as_missing(tmp_path: Path):
@@ -413,7 +424,7 @@ def test_prepare_downloads_a_single_named_subset(
 
 _QPLIB_BODY = "\n".join(
     [
-        "TINY", "QCB", "minimize", "1 variables", "0 constraints",
+        "TINY", "CCB", "minimize", "1 variables", "0 constraints",
         "1 quadratic objective", "1 1 2.0", "0.0", "0", "0.0", "1.0e30",
         "0.0", "0", "1.0", "0", "0.0", "0", "0.0", "0", "0.0", "0", "",
     ]
@@ -463,6 +474,38 @@ def test_qplib_download_falls_back_to_http_on_a_transport_error(tmp_path: Path, 
 
     assert [url.split(":", 1)[0] for url in calls] == ["https", "http"]
     assert path.read_bytes() == _QPLIB_BODY
+
+
+@pytest.mark.parametrize("code, reason", [
+    ("CML", "with integer variables;"),
+    ("LIL", "with integer variables;"),
+    ("CCQ", "with quadratic constraints;"),
+    ("QCL", "with a nonconvex objective;"),
+    ("QBC", "with a nonconvex objective and integer variables and quadratic constraints;"),
+])
+def test_qplib_problem_of_another_type_is_refused(tmp_path: Path, monkeypatch, code, reason):
+    """The reader skipped the type and loaded integer variables as their
+    relaxation and quadratic constraints as rows of A."""
+    body = _QPLIB_BODY.replace(b"CCB", code.encode())
+    _fake_urlopen(monkeypatch, {"https": body})
+    with pytest.raises(RuntimeError, match=f"QPLIB problem 2456 is of type {code}, {reason}"):
+        qplib_module.download_qplib_problem("2456", tmp_path)
+    assert not (tmp_path / "QPLIB_2456.qplib").exists()
+
+    # One that is on disk already is refused when it is loaded.
+    (_folder(tmp_path, "qplib_data") / "QPLIB_2456.qplib").write_bytes(body)
+    with pytest.raises(ValueError, match=f"QPLIB problem 2456 is of type {code}, {reason}"):
+        _dataset("qplib", tmp_path).load_problem("2456")
+
+
+def test_qplib_types_of_the_convex_list_are_read(tmp_path: Path):
+    folder = _folder(tmp_path, "qplib_data")
+    for code in (b"CCB", b"CCL", b"DCL", b"LCN", b"dcb  # comment"):
+        (folder / "QPLIB_1.qplib").write_bytes(_QPLIB_BODY.replace(b"CCB", code))
+        assert _dataset("qplib", tmp_path).load_problem("1").qp["n"] == 1
+    (folder / "QPLIB_1.qplib").write_bytes(_QPLIB_BODY.replace(b"CCB", b"minimize"))
+    with pytest.raises(ValueError, match="'minimize' is not a problem type"):
+        _dataset("qplib", tmp_path).load_problem("1")
 
 
 def test_qplib_download_rejects_a_body_that_is_not_qplib(tmp_path: Path, monkeypatch):

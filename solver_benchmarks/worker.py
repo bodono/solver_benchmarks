@@ -8,7 +8,10 @@ import math
 import os
 import signal
 import sys
+import threading
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from solver_benchmarks.core import memory_limit, solve_start, status, warmup
@@ -84,6 +87,44 @@ def _limit_memory(limit_mb: int, artifacts_dir: Path) -> None:
     warmup.write_state(artifacts_dir / memory_limit.STATE_FILE, memory_limit.apply(limit_mb))
 
 
+# How long before the runner's deadline the worker looks where its solve is.
+_LAST_LOOK_SECONDS = 0.5
+_RESIDUALS_MODULE = "solver_benchmarks.analysis.kkt"
+
+
+@contextmanager
+def _residuals_noted_before_the_kill(kill_after: float | None, state: Path) -> Iterator[None]:
+    """Note in ``state`` (core/solve_start.py) if this worker is computing
+    residuals shortly before the runner kills it, ``kill_after`` seconds from
+    now: the solver had returned, and the runner's row says so.
+
+    A timer thread looks at the Python stack of the solve while it holds the
+    interpreter lock. The residuals give that up often enough, LAPACK's
+    factorizations included; a solver that never does is not in the residuals.
+    ``faulthandler`` would read the stack without the lock: while Python code
+    runs, it can follow a stale frame without end, and the solve then never
+    returns."""
+    if kill_after is None:
+        yield
+        return
+    solving = threading.get_ident()
+
+    def look() -> None:
+        frame = sys._current_frames().get(solving)
+        while frame is not None and frame.f_globals.get("__name__") != _RESIDUALS_MODULE:
+            frame = frame.f_back
+        if frame is not None:
+            solve_start.note_residuals(state)
+
+    timer = threading.Timer(kill_after - _LAST_LOOK_SECONDS, look)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
 def run_payload(payload: dict) -> ProblemResult:
     artifacts_dir = Path(payload["artifacts_dir"])
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -104,9 +145,11 @@ def run_payload(payload: dict) -> ProblemResult:
         warmup_record = _warm_up(payload, solver, problem, artifacts_dir)
         before_solve = set(sys.modules.copy())
         # The runner's deadline counts from here (core/solve_start.py).
-        solve_start.mark(artifacts_dir / solve_start.STATE_FILE)
+        solve_state = artifacts_dir / solve_start.STATE_FILE
+        solve_start.mark(solve_state)
         try:
-            solver_result = solver.solve(problem, artifacts_dir)
+            with _residuals_noted_before_the_kill(payload.get("kill_after_seconds"), solve_state):
+                solver_result = solver.solve(problem, artifacts_dir)
         finally:
             # Modules first imported during the adapter's whole ``solve`` call
             # (its timed region and its own post-processing): what the
@@ -145,6 +188,10 @@ def run_payload(payload: dict) -> ProblemResult:
         point_objective = _point_objective(problem, kkt)
         if point_objective is not None and kkt is not None:
             kkt["primal_obj_reported"] = point_objective
+        info = to_jsonable(solver_result.info)
+        difference = _objective_difference(objective, point_objective, metadata["requested_tolerance"])
+        if difference is not None:
+            info["objective_difference_rel"] = difference
         return ProblemResult(
             run_id=payload["run_id"],
             dataset=payload["dataset"],
@@ -161,7 +208,7 @@ def run_payload(payload: dict) -> ProblemResult:
             error=error,
             artifact_dir=str(artifacts_dir),
             metadata=metadata,
-            info=to_jsonable(solver_result.info),
+            info=info,
             kkt=kkt,
         )
     except Exception as exc:
@@ -248,6 +295,21 @@ def _point_objective(problem, kkt):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return _reported_objective(problem, value)
+
+
+def _objective_difference(objective, point_objective, requested_tolerance) -> float | None:
+    """``|objective_value - kkt.primal_obj_reported|`` relative to the latter,
+    or None unless it exceeds the tolerance the solve was asked for.
+
+    ``objective_value`` stays what the solver reported: cuOpt's concurrent mode
+    reports, on some LPs, one that misses a constant (240.8 for MIPLIB
+    ``seymour``'s relaxation, where the returned point has the right 403.8).
+    """
+    tolerance = requested_tolerance.get("optimality")
+    if objective is None or point_objective is None or tolerance is None or not math.isfinite(objective):
+        return None
+    difference = abs(objective - point_objective) / (1.0 + abs(point_objective))
+    return difference if difference > tolerance else None
 
 
 def _problem_dimensions(problem):

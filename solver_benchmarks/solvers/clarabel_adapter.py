@@ -63,10 +63,13 @@ from .base import (
     threads_or_default,
     translate_tolerance_aliases,
 )
+from .cone_layout import qp_kkt_from_cone
 
 # Clarabel's defaults (DefaultSettings, checked on clarabel 0.11.1): feasibility
 # and absolute and relative gap tolerances.
 CLARABEL_DEFAULT_TOLERANCES = {"tol_feas": 1e-8, "tol_gap_abs": 1e-8, "tol_gap_rel": 1e-8}
+# ``direct_solve_method`` values Clarabel documents but not every wheel has.
+_OPTIONAL_BACKENDS = ("mkl", "panua")
 
 
 class ClarabelSolverAdapter(SolverAdapter):
@@ -163,13 +166,16 @@ class ClarabelSolverAdapter(SolverAdapter):
             solver = clarabel.DefaultSolver(p, q, sp.csc_matrix(a), b, cones, settings)
         except Exception as exc:
             # Clarabel checks enum-valued settings (direct_solve_method, ...)
-            # when the solver is built and raises a bare Exception. A valid
-            # backend whose library is not on this host ("Problem with mkl
-            # solver (not available)") is a broken environment, not a typo.
+            # when the solver is built and raises a bare Exception. An
+            # optional backend that is not on this host is a broken
+            # environment, not a typo: "Problem with panua solver (not
+            # available)" if the wheel supports it, and the same "Bad value for
+            # field "direct_solve_method"" as a typo if it was built without.
             text = str(exc)
-            if text.startswith("Bad settings") and "(not available)" in text:
-                raise SolverUnavailable(f"Clarabel backend not available: {exc}") from exc
             if text.startswith("Bad settings"):
+                backend = getattr(settings, "direct_solve_method", None)
+                if "(not available)" in text or ("direct_solve_method" in text and backend in _OPTIONAL_BACKENDS):
+                    raise SolverUnavailable(f"Clarabel backend {backend!r} is not available: {exc}") from exc
                 raise SolverConfigError(f"Clarabel rejected a setting: {exc}") from exc
             raise
         solution = solver.solve()
@@ -179,9 +185,11 @@ class ClarabelSolverAdapter(SolverAdapter):
             hit_iteration_limit=_at_least(getattr(solution, "iterations", None), settings.max_iter),
             hit_time_limit=_at_least(getattr(solution, "solve_time", None), settings.time_limit),
         )
-        kkt_dict = _compute_kkt(
-            mapped, solution, problem, p, q, a, b, cone_dict
-        )
+        # Clarabel's own status says what its vectors are: at a limit they may
+        # be an "Almost" certificate, and an "Unsolved" solution holds only
+        # where it would have started.
+        returned = None if str(solution.status) == "Unsolved" else _map_clarabel_status(str(solution.status))
+        kkt_dict = _compute_kkt(returned, solution, problem, p, q, a, b, cone_dict)
         info: dict = {
             "raw_status": str(solution.status),
             "r_prim": getattr(solution, "r_prim", None),
@@ -274,13 +282,15 @@ def _compute_kkt(mapped_status, solution, problem, p, q, a, b, cone_dict):
     s_slack = getattr(solution, "s", None)
     if x is None:
         return None
+    if problem.kind == QP:
+        return qp_kkt_from_cone(mapped_status, problem.qp, x, y, cone_dict.get("z", 0))
 
     # Clarabel returns y, s in row-major lower PSD ordering and the matrices
     # ``a``/``b`` passed in were already permuted to that ordering. The KKT
-    # helpers expect canonical (col-major lower) layout, so for cone problems
-    # with PSD blocks we rebuild the canonical ``a``/``b`` from the original
+    # helpers expect canonical (col-major lower) layout, so for problems with
+    # PSD blocks we rebuild the canonical ``a``/``b`` from the original
     # problem and permute Clarabel's ``y``/``s`` back.
-    if problem.kind == CONE and "s" in cone_dict:
+    if "s" in cone_dict:
         a_canonical = sp.csc_matrix(problem.cone["A"])
         b_canonical = np.asarray(problem.cone["b"], dtype=float)
         a_for_kkt = a_canonical

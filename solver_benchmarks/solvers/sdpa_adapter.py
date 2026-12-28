@@ -32,7 +32,18 @@ otherwise. sdpa-python reports a primal or dual error of ``None`` when its
 eigenvalue computation does not converge (common for PSD blocks of order 40
 and up); that error is then unknown and left out, not treated as a failure.
 A run that stops at ``maxIteration`` without SDPA declaring a solution or a
-certificate is ``max_iter_reached``.
+certificate is ``max_iter_reached``. SDPA has no phase for a stop on numerical
+trouble: it ends with the phase it had reached (``pFEAS``, ``dFEAS``,
+``noINFO``), which is ``solver_error``. The point and its KKT residuals are
+recorded, so the verification judges the point.
+
+Time: ``run_time_seconds`` is sdpa-python's own ``total`` (conversion to
+SDPA's form, solve and retrieval; checked on 0.2.2 and 0.2.3). Once it has
+the solution, its ``solve`` also recomputes the primal and dual errors with an
+ARPACK eigenvalue search on every PSD block, which often runs to its iteration
+limit and can take many times the solve. The harness checks every solver's
+point itself outside the timer, so that part is left out; the time of the
+whole call is kept as ``info.solve_call_seconds``.
 
 sdpa-python refuses a problem with no constraint rows ("Inconsistent Size");
 that refusal is recorded as ``solver_error``, the solver failing that problem.
@@ -162,7 +173,7 @@ class SDPASolverAdapter(SolverAdapter):
             status=mapped,
             objective_value=reported_objective(mapped, sdpap_info.get("primalObj")),
             iterations=_maybe_int(sdpa_info.get("iteration")),
-            run_time_seconds=elapsed,
+            run_time_seconds=_solve_seconds(time_info, elapsed),
             solve_time_seconds=_maybe_float(time_info.get("sdpa")),
             info={
                 "raw_status": sdpap_info.get("phasevalue"),
@@ -173,6 +184,7 @@ class SDPASolverAdapter(SolverAdapter):
                 "primalError": sdpap_info.get("primalError"),
                 "dualError": sdpap_info.get("dualError"),
                 "time": time_info,
+                "solve_call_seconds": elapsed,
                 "sdpa": sdpa_info,
                 "optimality_tolerance": float(optimality_tolerance),
                 "numThreads": option.get("numThreads"),
@@ -183,6 +195,13 @@ class SDPASolverAdapter(SolverAdapter):
             },
             kkt=kkt_dict,
         )
+
+
+def _solve_seconds(time_info: dict, elapsed: float) -> float:
+    """sdpa-python's ``total`` time, or that of the whole call if it is missing
+    or not a part of it (it is read from the system clock, which can jump)."""
+    total = _maybe_float(time_info.get("total"))
+    return total if total is not None and 0.0 < total <= elapsed else elapsed
 
 
 def _compute_kkt(cone_problem: dict, mapped: str, x: np.ndarray, y: np.ndarray):

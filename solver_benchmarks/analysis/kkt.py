@@ -64,6 +64,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from solver_benchmarks.core.problem import as_list, cone_items_in_row_order, cone_row_count
+from solver_benchmarks.transforms.cones import _INF_CUT, equal_bounds
 
 _EPS = 1.0e-16
 # Shortest run of equal-sized second-order cones projected as one batch.
@@ -105,11 +106,22 @@ def qp_residuals(
     u,
     x,
     y,
+    *,
+    quad_dual=None,
 ) -> dict[str, Any]:
     """KKT residuals for ``min ½ x'Px + q'x  s.t.  l ≤ Ax ≤ u``.
 
     ``y`` follows the sign convention ``y = λ_u − λ_l`` with
     ``λ_u, λ_l ≥ 0`` (i.e. positive on upper bound, negative on lower).
+
+    The QP's dual has a point of its own for the quadratic term: it maximizes
+    ``−½ w'Pw − (u'y⁺ − l'y⁻)`` subject to ``Pw + q + A'y = 0``, and every
+    ``w`` and ``y`` that satisfy this bound the optimum from below. Solvers of
+    the QP itself return no ``w``, so ``x`` is used. One that solves it as a
+    cone problem with ``P = R'R`` returns a multiplier of ``Rx`` instead;
+    given as ``quad_dual = (R, v)``, ``R'v`` stands for ``Pw`` and ``v'v`` for
+    ``w'Pw`` (``½ |Rx|² ≥ v'Rx − ½ v'v`` for every ``x``, so the bound is as
+    valid), and the record says so under ``quad_dual``.
     """
     x = _as_dense(x)
     y = _as_dense(y)
@@ -122,12 +134,18 @@ def qp_residuals(
     Ax = A @ x
     Px = P @ x
     Aty = A.T @ y
+    if quad_dual is None:
+        Pw, wPw = Px, x @ Px
+    else:
+        factor, v = quad_dual
+        v = _as_dense(v)
+        Pw, wPw = factor.T @ v, v @ v
 
     primal_violation = np.maximum(l - Ax, 0.0) + np.maximum(Ax - u, 0.0)
     r_pri = float(np.linalg.norm(primal_violation, ord=np.inf))
     r_pri_l2 = float(np.linalg.norm(primal_violation))
 
-    stationarity = Px + q + Aty
+    stationarity = Pw + q + Aty
     r_dual = float(np.linalg.norm(stationarity, ord=np.inf))
     r_dual_l2 = float(np.linalg.norm(stationarity))
 
@@ -145,22 +163,26 @@ def qp_residuals(
 
     primal_obj = float(0.5 * x @ Px + q @ x)
     dual_obj = float(
-        -0.5 * x @ Px
+        -0.5 * wPw
         + np.where(finite_l, l, 0.0) @ y_neg
         - np.where(finite_u, u, 0.0) @ y_pos
     )
     gap = primal_obj - dual_obj
     gap_norm = 1.0 + abs(primal_obj) + abs(dual_obj)
 
+    # Rows without a finite bound constrain nothing and no solver is given
+    # them, so their Ax (the free variables themselves in the datasets that
+    # write one row per variable) is not a scale for the violations.
     norm_pri = 1.0 + max(
-        _inf_norm(Ax),
+        _inf_norm(np.where(finite_l | finite_u, Ax, 0.0)),
         _inf_norm(np.where(finite_l, l, 0.0)),
         _inf_norm(np.where(finite_u, u, 0.0)),
     )
-    norm_dual = 1.0 + max(_inf_norm(Px), _inf_norm(Aty), _inf_norm(q))
+    norm_dual = 1.0 + max(_inf_norm(Pw), _inf_norm(Aty), _inf_norm(q))
 
     return {
         "form": "qp",
+        **({} if quad_dual is None else {"quad_dual": True}),
         "primal_res": r_pri,
         "primal_res_l2": r_pri_l2,
         "primal_res_rel": r_pri / norm_pri,
@@ -387,14 +409,31 @@ def qp_primal_infeasibility_cert(
     bounds. Scaled so that the support is −1, ``‖A'y‖∞`` and
     ``dual_bound_res`` must be at most ``tol``. ``cert_proof`` and the
     fields beside it say whether ``y`` is a proof (see :func:`_primal_proof`).
+
+    A row with ``l_i > u_i`` proves it whatever ``y`` is: its certificate has
+    a multiplier on both sides, which one ``y_i`` cannot hold.
     """
     y = _as_dense(y)
     A = _as_sparse(A)
     l = np.asarray(l, dtype=float).ravel()
     u = np.asarray(u, dtype=float).ravel()
-    Aty = A.T @ y
     finite_l = _finite_bounds(l)
     finite_u = _finite_bounds(u)
+    crossed = finite_l & finite_u & (l > u) & ~equal_bounds(l, u)
+    if crossed.any():
+        support = float(np.min((u - l)[crossed]))
+        return {
+            "certificate": "primal_infeasible",
+            "Aty_inf": 0.0,
+            "Aty_rel": 0.0,
+            "support": support,
+            "dual_bound_res": 0.0,
+            **_certificate_verdict(support, (0.0, 0.0), tol),
+            "cert_proof": True,
+            "cert_proof_gap": 1.0,
+            "cert_proof_open": 0,
+        }
+    Aty = A.T @ y
     y_pos = np.maximum(y, 0.0)
     y_neg = np.maximum(-y, 0.0)
     support = (
@@ -860,14 +899,16 @@ def _qp_dual_proof(P, q: np.ndarray, A, l: np.ndarray, u: np.ndarray, x: np.ndar
     of ``[l, u]``, i.e. ``(Ax)_i ≤ 0`` where ``u_i`` is present and ``≥ 0``
     where ``l_i`` is.
 
-    A bound counts as present unless it is infinite, including one of
-    ``_INF_BOUND`` or more, which the residuals read as absent: a solver may
-    hold the row to it (HiGHS keeps bounds below 1e20), and a direction that
-    leaves a bound of 5e18 behind (``min −x`` subject to ``x ≤ 5e18``) is no
-    proof. The primal proof reads such bounds as absent instead, the safe
-    side for it (it then puts no weight on them and does not use them in
-    the box), so both proofs hold whichever way such a bound is meant."""
-    return _dual_proof(P, q, A, x, u != np.inf, l != -np.inf)
+    A bound beyond the cutoff every adapter shares (``transforms.cones``,
+    1e19) is absent: the datasets write absent bounds as ±1e20 and no solver
+    is given them. One between ``_INF_BOUND`` and that cutoff, which the
+    residuals read as absent, counts as present here: the solvers are given
+    it, and a direction that leaves a bound of 5e18 behind (``min −x``
+    subject to ``x ≤ 5e18``) is no proof. The primal proof reads such bounds
+    as absent instead, the safe side for it (it then puts no weight on them
+    and does not use them in the box), so both proofs hold whichever way such
+    a bound is meant."""
+    return _dual_proof(P, q, A, x, ~(u >= _INF_CUT), ~(l <= -_INF_CUT))
 
 
 def _cone_dual_proof(P, q: np.ndarray, A, cone: dict[str, Any], x: np.ndarray) -> dict[str, Any]:
@@ -1183,7 +1224,8 @@ def _exp_constraint(v: np.ndarray, mu: np.ndarray) -> np.ndarray:
     """``x₁ + x₂ log(x₂ / x₃)`` at the minimizer for multiplier ``mu``."""
     x2, x3 = _exp_inner(v[:, 1], v[:, 2], mu)
     with np.errstate(divide="ignore", invalid="ignore"):
-        entropy = np.where(x2 > 0, x2 * np.log(x2 / x3), 0.0)
+        # Two logarithms: the quotient underflows for a subnormal x2.
+        entropy = np.where(x2 > 0, x2 * (np.log(x2) - np.log(x3)), 0.0)
     return v[:, 0] - mu + entropy
 
 
@@ -1229,9 +1271,32 @@ def _exp_inner(s: np.ndarray, t: np.ndarray, mu: np.ndarray) -> tuple[np.ndarray
 
 
 def _project_exp_dual(v: np.ndarray) -> np.ndarray:
-    """Projection onto K_exp* by Moreau: ``Π_K*(v) = v + Π_K(−v)``."""
+    """Projection onto K_exp* by Moreau: ``Π_K*(v) = v + Π_K(−v)``.
+
+    For ``v`` on or next to the boundary of K_exp* the exact ``Π_K(−v)`` is
+    about zero, and what is computed is its absolute error (up to 6e-7 of
+    ``v``). The points of K_exp* reached by raising ``v``'s second or third
+    coordinate, or on its face ``u = 0``, bound the distance from above and
+    are near-optimal exactly there, so the closest point is kept (as
+    :func:`_project_exp_general` does for K_exp).
+    """
     v = np.asarray(v, dtype=float).reshape(-1, 3)
-    return v + _project_exp(-v)
+    r, s, t = v[:, 0], v[:, 1], v[:, 2]
+    negative = r < 0
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        raised_t = np.where(negative, np.maximum(t, -r * np.exp(s / r - 1.0)), np.inf)
+        raised_s = np.where(negative & (t > 0), np.maximum(s, r * (1.0 + np.log(t / -r))), np.inf)
+        candidates = np.stack([
+            v + _project_exp(-v),
+            np.column_stack([r, s, raised_t]),
+            np.column_stack([r, raised_s, t]),
+            np.column_stack([np.zeros_like(r), np.maximum(s, 0.0), np.maximum(t, 0.0)]),
+        ])
+        distances = np.sum((candidates - v[None, :, :]) ** 2, axis=2)
+    # A candidate without a finite distance is never the closest (the first
+    # one is kept for a non-finite v).
+    best = np.argmin(np.where(np.isfinite(distances), distances, np.inf), axis=0)
+    return candidates[best, np.arange(v.shape[0])]
 
 
 # Power cone K_a = {(x, y, z): x^a y^(1-a) >= |z|, x, y >= 0} for 0 < a < 1,

@@ -11,6 +11,11 @@ from pathlib import Path
 import pandas as pd
 
 from solver_benchmarks import __version__ as BENCHMARK_VERSION
+from solver_benchmarks.analysis.derive import (
+    SOURCE_CONFIG_FILES,
+    solver_variants,
+    source_run_manifests,
+)
 from solver_benchmarks.analysis.load import load_results, status_counts
 from solver_benchmarks.analysis.outcomes import success_mask as solved_mask
 from solver_benchmarks.analysis.outcomes import with_expected_outcomes
@@ -19,8 +24,14 @@ from solver_benchmarks.analysis.plots import (
     penalized_geomean_options,
     write_analysis_plots,
 )
-from solver_benchmarks.analysis.profiles import performance_profile, shifted_geomean
+from solver_benchmarks.analysis.profiles import (
+    comparable_solves,
+    complete_results,
+    performance_profile,
+    shifted_geomean,
+)
 from solver_benchmarks.analysis.tables import (
+    NOT_ATTEMPTED,
     claimed_optimal_kkt_thresholds,
     completion_summary,
     difficulty_scaling,
@@ -37,6 +48,8 @@ from solver_benchmarks.analysis.tables import (
     problem_dimensions,
     problem_solver_comparison,
     report_file_names,
+    rows_outside_manifest,
+    rows_outside_manifest_text,
     setup_solve_breakdown,
     slowest_solves,
     solver_metrics,
@@ -76,12 +89,12 @@ def write_run_report(
     """
     run_dir = Path(run_dir)
     output_dir = Path(output_dir) if output_dir is not None else run_dir / "report"
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     if results is None:
         results = load_results(run_dir, verify=verify)
     if results.empty:
         return []
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     expected = expected_results(run_dir, repo_root=repo_root, data_root=data_root)
     # Without a recorded time limit only the penalized time geomean is left
@@ -108,6 +121,7 @@ def write_run_report(
         "status_counts.csv": status_counts(results),
         "completion.csv": completion_summary(run_dir, results, repo_root=repo_root, data_root=data_root),
         "missing_results.csv": missing_results(run_dir, results, repo_root=repo_root, data_root=data_root),
+        "rows_outside_manifest.csv": rows_outside_manifest(run_dir, results, repo_root=repo_root, data_root=data_root),
         f"performance_profile_{metric}.csv": performance_profile(solves, metric=metric, expected=expected),
         f"pairwise_speedups_{metric}.csv": pairwise_speedups(solves, metric=metric),
         f"performance_ratios_{metric}.csv": performance_ratio_matrix(
@@ -212,6 +226,8 @@ def write_run_report(
         artifact_outputs=outputs,
         geomean_options=geomean_options,
         artifact_labels=artifact_labels,
+        left_out=comparable_solves(solves, metric, expected=expected)[2],
+        unplanned=_unplanned_solves(solves, expected, tables["completion.csv"]),
     )
     # Write the rendered markdown once as both index.md (default
     # GitHub directory landing page) and README.md (rendered on web
@@ -290,7 +306,7 @@ def _derived_report_tables(
             metric=metric,
         ),
         "software_and_runtime.csv": _software_versions_table(results, config),
-        "configured_solver_variants.csv": _configured_solvers_table(config),
+        "configured_solver_variants.csv": _configured_solvers_table(manifest),
         "runtime_environments.csv": _runtime_environments_table(results),
     }
     prefixes = _per_dataset_artifact_prefixes(dataset_entries)
@@ -323,8 +339,14 @@ def _render_markdown_report(
     artifact_outputs: list[Path],
     geomean_options: dict | None = None,
     artifact_labels: dict[Path, str] | None = None,
+    left_out: list[str] | None = None,
+    unplanned: pd.DataFrame | None = None,
 ) -> str:
     """Compose the per-section render helpers.
+
+    ``left_out`` says what the comparisons on ``metric`` leave out (see
+    ``comparable_solves``) and ``unplanned`` holds the pairs they charge
+    although the manifest does not plan them (see :func:`_unplanned_solves`).
 
     Each helper returns a list[str] of markdown lines for that section
     so the orchestration here stays linear and readable. Helpers accept
@@ -336,7 +358,9 @@ def _render_markdown_report(
     dataset_label = _dataset_label(dataset_entries)
 
     lines: list[str] = []
-    lines.extend(_render_summary_block(dataset_entries, results, tables, metric, manifest=manifest))
+    lines.extend(
+        _render_summary_block(dataset_entries, results, tables, metric, manifest=manifest, left_out=left_out)
+    )
     lines.extend(_render_verification_block(results, tables))
     lines.extend(_render_warmup_block(results))
     lines.extend(
@@ -349,10 +373,12 @@ def _render_markdown_report(
             results=results,
             tables=tables,
             unavailable_penalty=(geomean_options or {}).get("unavailable_reason"),
+            left_out=left_out,
+            unplanned=unplanned,
         )
     )
     lines.extend(_render_completion_block(tables))
-    lines.extend(_render_performance_plots_block(output_dir, plot_outputs, metric))
+    lines.extend(_render_performance_plots_block(output_dir, plot_outputs, metric, left_out=left_out))
     lines.extend(_render_setup_solve_block(tables, output_dir, plot_outputs))
     lines.extend(_render_pairwise_block(tables, output_dir, plot_outputs, metric))
     lines.extend(_render_difficulty_scaling_block(tables, output_dir, plot_outputs, metric))
@@ -372,6 +398,7 @@ def _render_summary_block(
     metric: str,
     *,
     manifest: dict | None = None,
+    left_out: list[str] | None = None,
 ) -> list[str]:
     return [
         "# Benchmark Report",
@@ -388,6 +415,7 @@ def _render_summary_block(
             tables=tables,
             metric=metric,
             manifest=manifest,
+            left_out=left_out,
         ),
         "",
     ]
@@ -407,7 +435,8 @@ def _render_verification_block(results: pd.DataFrame, tables: dict[str, pd.DataF
             "claims kept, demoted (`no_residuals`: no complete residuals or no certificate), promoted, "
             "returned after the time limit (`over_limit`) and kept without a full check (`unverified`). "
             "`verification_changes.csv` counts each reported status against the verified one, and "
-            "`status_reported` in the per-solve tables keeps the reported status."
+            "`status_reported` and `verify.reason` in the per-solver problem tables and the failures "
+            "table give each row's reported status and the reason."
         )
     lines = _section_table(
         "Verification",
@@ -448,6 +477,8 @@ def _render_scope_block(
     results: pd.DataFrame,
     tables: dict[str, pd.DataFrame],
     unavailable_penalty: str | None = None,
+    left_out: list[str] | None = None,
+    unplanned: pd.DataFrame | None = None,
 ) -> list[str]:
     lines: list[str] = []
     run_scope = _run_scope_table(
@@ -475,20 +506,32 @@ def _render_scope_block(
         config=config,
         metric=metric,
     )
+    intro = (
+        "Sorted by penalized shifted geomean when available. Lower "
+        "geomean and median values are better. A solve succeeds with "
+        "an accurate `optimal`, or, on a problem known to be infeasible "
+        "or unbounded, with the matching infeasibility certificate (see "
+        "Known outcomes in the README). Every solver is counted on every "
+        "problem of the run: `not_attempted` ones are those it has no result "
+        "for, planned or not. Median and maximum times and iterations cover "
+        "successful solves only."
+    )
+    if unplanned is not None and not unplanned.empty:
+        solver_count = unplanned["solver_id"].nunique()
+        intro += (
+            f" {len(unplanned)} of the `not_attempted` solves, of {solver_count} "
+            f"solver{'' if solver_count == 1 else 's'}, {'is' if len(unplanned) == 1 else 'are'} not in the "
+            "manifest's plan: the solvers do not share one problem list, and each of these solves counts as "
+            "a failure."
+        )
+        if len(manifest_dataset_entries(config)) > 1:
+            intro += " The tables under By Dataset compare the solvers of each dataset only."
+    intro += _sentences(left_out)
     lines.extend(
         _section_table(
             "Headline Solver Metrics",
             headline,
-            intro=(
-                "Sorted by penalized shifted geomean when available. Lower "
-                "geomean and median values are better. A solve succeeds with "
-                "an accurate `optimal`, or, on a problem known to be infeasible "
-                "or unbounded, with the matching infeasibility certificate (see "
-                "Known outcomes in the README). Counts and rates are per solve "
-                "and include planned solves never attempted (`not_attempted`); "
-                "median and maximum times and iterations cover successful "
-                "solves only."
-            ),
+            intro=intro,
             max_rows=50,
             max_cols=20,
             source_link="headline_solver_metrics.csv",
@@ -519,6 +562,33 @@ def _render_scope_block(
     return lines
 
 
+def _sentences(notes: list[str] | None) -> str:
+    return "".join(f" {note}." for note in notes or [])
+
+
+def _unplanned_solves(
+    solves: pd.DataFrame, expected: pd.DataFrame | None, completion: pd.DataFrame
+) -> pd.DataFrame:
+    """The ``not_attempted`` pairs of the comparison that the manifest does not plan.
+
+    Every solver is compared on every problem (``complete_results``), so a
+    merge of runs that covered different problems charges solves nobody
+    planned. Empty when the plan is unknown (``expected`` None); a solver's
+    pairs on a dataset it was planned on, but whose expected problems are
+    unknown (see ``completion_summary``), are left out.
+    """
+    if expected is None or expected.empty:
+        return pd.DataFrame(columns=["solver_id"])
+    compared = complete_results(solves, expected=expected)
+    keys = [key for key in ("dataset", "problem", "solver_id") if key in compared and key in expected]
+    absent = compared.loc[compared["status"] == NOT_ATTEMPTED, keys]
+    if "dataset" in keys and not completion.empty:
+        unknown = pd.MultiIndex.from_frame(completion.loc[completion["expected"].isna(), ["dataset", "solver_id"]])
+        absent = absent[~pd.MultiIndex.from_frame(absent[["dataset", "solver_id"]]).isin(unknown)]
+    planned = absent.merge(expected[keys].drop_duplicates(), how="left", on=keys, indicator="planned")
+    return planned.loc[planned["planned"] == "left_only", keys].reset_index(drop=True)
+
+
 def _render_completion_block(tables: dict[str, pd.DataFrame]) -> list[str]:
     completion = tables.get("completion.csv", pd.DataFrame())
     intro = (
@@ -533,6 +603,9 @@ def _render_completion_block(tables: dict[str, pd.DataFrame]) -> list[str]:
             + ": none of its problems were found where the report was made (pass `--repo-root` or "
             "`--data-root`), so its `expected`, `missing` and `unexpected` cells are empty."
         )
+    outside = rows_outside_manifest_text(tables.get("rows_outside_manifest.csv", pd.DataFrame()))
+    if outside:
+        intro += f" {outside} `rows_outside_manifest.csv` lists every pair."
     lines: list[str] = []
     lines.extend(_section_table("Run Completion", completion, source_link="completion.csv", intro=intro))
     return lines
@@ -581,8 +654,11 @@ def _render_performance_plots_block(
     output_dir: Path,
     plot_outputs: list[Path],
     metric: str,
+    left_out: list[str] | None = None,
 ) -> list[str]:
     lines: list[str] = ["## Performance Plots", ""]
+    if left_out:
+        lines.extend([_sentences(left_out).strip(), ""])
     lines.extend(
         _plot_block(
             output_dir,
@@ -803,8 +879,9 @@ def _render_provenance_block(
             "Software and Runtime",
             software_versions,
             intro=(
-                "Benchmark package and solver package versions captured in "
-                "result metadata."
+                "Solver package versions as each result recorded them, with the "
+                "commit of a build from source (`package=version@commit`). "
+                "`solver_benchmarks` is the version that wrote this report."
             ),
             max_rows=50,
             max_cols=8,
@@ -812,12 +889,18 @@ def _render_provenance_block(
             source_link="software_and_runtime.csv",
         )
     )
-    configured_solvers = _configured_solvers_table(config)
+    merge = _first_merge_step(manifest.get("derived"))
+    configured_solvers = _configured_solvers_table(manifest)
     if not configured_solvers.empty:
         lines.extend(
             _section_table(
                 "Configured Solver Variants",
                 configured_solvers,
+                intro=None if merge is None else (
+                    "One row per configuration of a solver id in the merged runs, with the datasets it ran on."
+                    if _merge_input_manifests(merge)
+                    else "Each solver id as the first merged run that has it configured it."
+                ),
                 max_rows=50,
                 level=3,
                 source_link="configured_solver_variants.csv",
@@ -839,6 +922,11 @@ def _render_provenance_block(
         [
             "### Manifest Excerpt",
             "",
+            *(
+                ["`run_id`, `created_at_utc` and `config_hash` are the first merged run's.", ""]
+                if merge is not None
+                else []
+            ),
             "```json",
             json.dumps(_manifest_excerpt(manifest), indent=2, sort_keys=True, default=str),
             "```",
@@ -1092,10 +1180,11 @@ _FIXED_SORTS: dict[str, list[tuple[str, bool]]] = {
         ("solver_id", True),
     ],
     "completion.csv": [
-        ("complete", False),
-        ("missing", True),
-        ("unexpected", True),
-        ("duplicate_rows", True),
+        # What needs attention first: the report shows the first 20 rows.
+        ("complete", True),
+        ("missing", False),
+        ("unexpected", False),
+        ("duplicate_rows", False),
         ("solver_id", True),
         ("dataset", True),
     ],
@@ -1350,6 +1439,7 @@ def _executive_summary_text(
     tables: dict[str, pd.DataFrame],
     metric: str,
     manifest: dict | None = None,
+    left_out: list[str] | None = None,
 ) -> str:
     solver_count = results["solver_id"].nunique() if "solver_id" in results else 0
     problem_count = _problem_count(results)
@@ -1367,12 +1457,18 @@ def _executive_summary_text(
         summary += f" {derived_sentence}"
     geomean = tables.get(f"shifted_geomean_{metric}.csv", pd.DataFrame())
     if not geomean.empty and metric in geomean:
-        ranked = geomean.sort_values(metric, na_position="last")
-        best = ranked.iloc[0]
-        summary += (
-            f" The lowest penalized shifted geomean is `{best['solver_id']}` "
-            f"at `{_format_cell(best[metric])}`."
-        )
+        # A solver that solved nothing has a geomean, all of it penalties.
+        ranked = geomean[geomean["success_count"] > 0].sort_values(metric, na_position="last")
+        if ranked.empty:
+            summary += " No solver of the comparison solved a problem."
+        else:
+            best = ranked.iloc[0]
+            summary += (
+                f" The lowest penalized shifted geomean is `{best['solver_id']}` "
+                f"at `{_format_cell(best[metric])}`."
+            )
+    summary += _sentences(left_out)
+    outside = rows_outside_manifest_text(tables.get("rows_outside_manifest.csv", pd.DataFrame()))
     completion = tables.get("completion.csv", pd.DataFrame())
     if not completion.empty:
         missing = _int_sum(completion, "missing")
@@ -1388,13 +1484,16 @@ def _executive_summary_text(
             )
         if missing == 0 and unexpected == 0 and duplicates == 0:
             if not unknown:
-                summary += " Completion checks found no missing, unexpected, or duplicate rows."
+                summary += " Completion checks found no missing, unexpected, or duplicate rows"
+                summary += " among the solves the manifest plans." if outside else "."
         else:
             summary += (
                 " Completion checks found "
                 f"{missing} missing, {unexpected} unexpected, and "
                 f"{duplicates} duplicate row entries."
             )
+    if outside:
+        summary += f" {outside}"
     return summary
 
 
@@ -1410,10 +1509,14 @@ def _run_scope_table(
 ) -> pd.DataFrame:
     solver_count = results["solver_id"].nunique() if "solver_id" in results else 0
     completion = tables.get("completion.csv", pd.DataFrame())
+    # A merge's manifest is the first merged run's, with the datasets and
+    # solvers of all of them.
+    whose = "" if _first_merge_step(manifest.get("derived")) is None else " (first merged run)"
+    outside = tables.get("rows_outside_manifest.csv", pd.DataFrame())
     rows = [
-        ("Run name", config.get("name") or manifest.get("run_id") or run_dir.name),
+        (f"Run name{whose}", config.get("name") or manifest.get("run_id") or run_dir.name),
         ("Run directory", str(run_dir)),
-        ("Created at UTC", manifest.get("created_at_utc") or _unknown()),
+        (f"Created at UTC{whose}", manifest.get("created_at_utc") or _unknown()),
         ("Datasets", dataset_label),
         ("Primary metric", metric),
         ("Result rows", len(results)),
@@ -1440,7 +1543,9 @@ def _run_scope_table(
                 ("Duplicate rows", _int_sum(completion, "duplicate_rows")),
             ]
         )
-    rows.append(("Config hash", config.get("config_hash", _unknown())))
+    if not completion.empty or not outside.empty:
+        rows.append(("Rows outside the manifest", 0 if outside.empty else int(outside["rows"].sum())))
+    rows.append((f"Config hash{whose}", config.get("config_hash", _unknown())))
     return pd.DataFrame(rows, columns=["field", "value"])
 
 
@@ -1594,17 +1699,25 @@ def _metric_aggregates(results: pd.DataFrame, metric: str) -> pd.DataFrame:
     )
 
 
-def _configured_solvers_table(config: dict) -> pd.DataFrame:
-    solvers = pd.DataFrame(config.get("solvers", []))
-    if solvers.empty:
-        return solvers
-    if "settings" in solvers:
-        solvers["settings"] = solvers["settings"].map(_compact_json)
-    columns = [
-        column
-        for column in ("id", "solver", "timeout_seconds", "settings")
-        if column in solvers
-    ]
+def _configured_solvers_table(manifest: dict) -> pd.DataFrame:
+    """The solver configurations of a run, in configured order.
+
+    A merge has a row per distinct configuration of an id in the merged
+    runs, with the datasets of the runs that used it.
+    """
+    runs = source_run_manifests(manifest)
+    variants = solver_variants(runs)
+    if not variants:
+        return pd.DataFrame()
+    ids = [variant["id"] for variant in variants]
+    solvers = pd.DataFrame(sorted(variants, key=lambda variant: ids.index(variant["id"])))
+    solvers["settings"] = solvers["settings"].map(_compact_json)
+    solvers["datasets"] = solvers["datasets"].map(", ".join)
+    columns = ["id", "solver", "timeout_seconds", "settings"]
+    if solvers["timeout_seconds"].isna().all():
+        columns.remove("timeout_seconds")
+    if len(runs) > 1:
+        columns.append("datasets")
     return solvers[columns]
 
 
@@ -1676,13 +1789,55 @@ def _system_summary_lines(manifest: dict) -> list[str]:
     question "what hardware made these timings"; surface the most
     relevant fields up-front (CPU model and count, total RAM, OS,
     Python version) so a reviewer can size up the timing data
-    without scrolling to the manifest. Older runs without a
-    ``system`` block render as an empty section so downstream
-    parsing doesn't break on legacy data.
+    without scrolling to the manifest. A merge has a table with a row per
+    distinct system of the merged runs, naming the runs made on it. Older
+    runs without a ``system`` block render as an empty section so
+    downstream parsing doesn't break on legacy data.
     """
-    system = manifest.get("system") or {}
-    if not system:
+    merge = _first_merge_step(manifest.get("derived"))
+    if merge is not None and _merge_input_manifests(merge):
+        return _merged_systems_lines(source_run_manifests(manifest))
+    rows = _system_rows(manifest.get("system") or {})
+    if not rows:
         return []
+
+    # Route both field name and value through ``_escape_cell`` so a
+    # CPU model / platform / library string with a literal ``|`` or
+    # newline doesn't break the Markdown table layout. Other report
+    # tables (``_section_table``) do this routing already; pre-fix
+    # ``_system_summary_lines`` was the one place that didn't.
+    lines = ["### System", ""]
+    if merge is not None:
+        lines.extend(["The first merged run's: this merge did not keep the others'.", ""])
+    lines.extend(["| Field | Value |", "| --- | --- |"])
+    for field, value in rows:
+        lines.append(f"| {_escape_cell(field)} | {_escape_cell(value)} |")
+    lines.append("")
+    return lines
+
+
+def _merged_systems_lines(runs: list[dict]) -> list[str]:
+    """The System section of a merge: one row per distinct system of ``runs``."""
+    systems: dict[tuple[tuple[str, str], ...], list[str]] = {}
+    for run in runs:
+        # The free memory differs between runs on one machine.
+        fields = tuple(row for row in _system_rows(run.get("system") or {}) if row[0] != "RAM available at start")
+        names = systems.setdefault(fields, [])
+        name = str(run.get("run_id") or (run.get("config") or {}).get("name") or _unknown())
+        if name not in names:
+            names.append(name)
+    if not any(systems):
+        return []
+    table = pd.DataFrame([dict(fields) for fields in systems])
+    table["Runs"] = [", ".join(names) for names in systems.values()]
+    known = len(systems) - (() in systems)
+    intro = f"The {len(runs)} merged runs were made on {'one system' if known == 1 else f'{known} systems'}"
+    intro += "; the row without fields is of runs that recorded none." if () in systems else "."
+    return _section_table("System", table, level=3, max_rows=50, intro=intro)
+
+
+def _system_rows(system: dict) -> list[tuple[str, str]]:
+    """The fields of a ``system`` block a report shows, as ``(name, value)``."""
     cpu = system.get("cpu") or {}
     memory = system.get("memory") or {}
 
@@ -1725,20 +1880,7 @@ def _system_summary_lines(manifest: dict) -> list[str]:
         )
         if formatted:
             rows.append(("Libraries", formatted))
-
-    if not rows:
-        return []
-
-    # Route both field name and value through ``_escape_cell`` so a
-    # CPU model / platform / library string with a literal ``|`` or
-    # newline doesn't break the Markdown table layout. Other report
-    # tables (``_section_table``) do this routing already; pre-fix
-    # ``_system_summary_lines`` was the one place that didn't.
-    lines = ["### System", "", "| Field | Value |", "| --- | --- |"]
-    for field, value in rows:
-        lines.append(f"| {_escape_cell(field)} | {_escape_cell(value)} |")
-    lines.append("")
-    return lines
+    return rows
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -1788,7 +1930,8 @@ def _source_config_section(run_dir: Path, manifest: dict) -> list[str]:
     lines.extend(
         [
             "No copied source config file was found in this run directory. "
-            "The normalized manifest config is shown instead.",
+            "The normalized manifest config is shown instead"
+            + ("." if merge is None else ": the first merged run's, with the datasets and solvers of all of them."),
             "",
             "```json",
             json.dumps(config, indent=2, sort_keys=True, default=str),
@@ -1894,7 +2037,12 @@ def _derived_run_lines(manifest: dict) -> list[str]:
         counts: dict[str, dict] = {}
         tables: dict[str, list[dict]] = {}
         for key, value in step.items():
-            if key in {"source_derived", "source_manifests", "selections"}:
+            if key in {"source_derived", "source_manifests", "selections", "tolerances"}:
+                continue  # tolerances: in the report's Verification table
+            if key == "requested_tol" and isinstance(value, dict):
+                if value:
+                    overrides = ", ".join(f"{solver}={_format_cell(tol)}" for solver, tol in sorted(value.items()))
+                    settings.append((key, overrides))
                 continue
             if _is_count_table(value):
                 counts[key] = value
@@ -1943,15 +2091,7 @@ def _derived_run_lines(manifest: dict) -> list[str]:
 
 
 def _source_config_paths(run_dir: Path) -> list[Path]:
-    candidates = [
-        "run_config.yaml",
-        "run_config.yml",
-        "run_config.json",
-        "environment_config.yaml",
-        "environment_config.yml",
-        "environment_config.json",
-    ]
-    return [run_dir / name for name in candidates if (run_dir / name).exists()]
+    return [run_dir / name for name in SOURCE_CONFIG_FILES if (run_dir / name).exists()]
 
 
 def _fence_language(path: Path) -> str:
@@ -1990,7 +2130,13 @@ def _package_versions_summary(results: pd.DataFrame) -> str:
     parts = []
     for column in sorted(column for column in results.columns if column.startswith(prefix)):
         package = column[len(prefix):]
-        values = _unique_series_values(results[column])
+        versions = results[column]
+        commit = f"metadata.runtime.solver_package_vcs.{package}.commit_id"
+        if commit in results:
+            # A version number does not identify a build from source.
+            built = results[commit].map(lambda value: f"@{value[:7]}" if isinstance(value, str) else "")
+            versions = (versions.astype(object).astype(str) + built.astype(str)).where(versions.notna())
+        values = _unique_series_values(versions)
         if values:
             parts.append(f"{package}={','.join(values)}")
     return "; ".join(parts)

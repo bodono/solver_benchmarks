@@ -9,6 +9,7 @@ keep counting, also after those options change.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -18,7 +19,11 @@ import pytest
 
 from solver_benchmarks.analysis.load import load_results
 from solver_benchmarks.core import runner as runner_module
-from solver_benchmarks.core.config import parse_run_config, solve_signature
+from solver_benchmarks.core.config import (
+    parse_environment_run_config,
+    parse_run_config,
+    solve_signature,
+)
 from solver_benchmarks.core.problem import QP, ProblemSpec
 from solver_benchmarks.core.result import ProblemResult
 from solver_benchmarks.core.runner import run_benchmark
@@ -539,6 +544,29 @@ def test_unsupported_kind_skips_stay_complete(fake_worker, monkeypatch, tmp_path
     assert fake_worker.calls == []
 
 
+def test_rows_of_other_settings_that_nothing_replaces_are_named(
+    fake_worker, tmp_path: Path, repo_root: Path, capsys
+):
+    """The resume changes the settings and drops a problem: that problem's
+    old row stays, and the run says so."""
+    store = run_benchmark(_config(tmp_path, settings={"eps": 1e-4}), run_dir=tmp_path / "run",
+                          repo_root=repo_root)
+    changed = _config(tmp_path, settings={"eps": 1e-8})
+    narrowed = dataclasses.replace(changed, include=["p1"])
+    run_benchmark(narrowed, run_dir=store.run_dir, repo_root=repo_root, stream_output=True)
+
+    warnings = [event for event in _rows(store.events_path) if event["level"] == "warning"]
+    (warning,) = [event for event in warnings if "under other settings" in event["message"]]
+    assert warning["results"] == [{"dataset": "resume_fixture", "problem": "p2", "solver_id": "s"}]
+    assert "resume_fixture/p2" in capsys.readouterr().err
+    assert sorted(row["problem"] for row in _rows(store.results_jsonl_path)) == ["p1", "p2"]
+
+    # Selected again, it is solved again, and there is nothing to warn about.
+    run_benchmark(changed, run_dir=store.run_dir, repo_root=repo_root)
+    assert [event for event in _rows(store.events_path) if event["level"] == "warning"] == warnings
+    assert [call["problem"] for call in fake_worker.calls] == ["p1", "p2", "p1", "p2"]
+
+
 def test_resume_false_refuses_a_run_directory_with_results(
     fake_worker, tmp_path: Path, repo_root: Path
 ):
@@ -550,6 +578,19 @@ def test_resume_false_refuses_a_run_directory_with_results(
     assert store.results_jsonl_path.read_bytes() == original
     assert store.manifest_path.read_bytes() == manifest
     assert len(fake_worker.calls) == 2
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_a_run_never_replaces_results_left_only_in_the_parquet(
+    fake_worker, tmp_path: Path, repo_root: Path, resume
+):
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    store.results_jsonl_path.unlink()
+    kept = {path: path.read_bytes() for path in (store.results_parquet_path, store.manifest_path)}
+    config = _config(tmp_path, settings={"eps_abs": 1e-3}, resume=resume)
+    with pytest.raises(RuntimeError, match="has results.parquet but no results.jsonl"):
+        run_benchmark(config, run_dir=store.run_dir, repo_root=repo_root)
+    assert {path: path.read_bytes() for path in kept} == kept
 
 
 def test_resume_false_still_adds_other_solvers_to_a_shared_run_directory(
@@ -565,6 +606,192 @@ def test_resume_false_still_adds_other_solvers_to_a_shared_run_directory(
     )
     run_benchmark(other, run_dir=store.run_dir, repo_root=repo_root)
     assert [row["solver_id"] for row in _rows(store.results_jsonl_path)] == ["s", "s", "other", "other"]
+
+
+def test_resume_false_may_not_change_the_warm_up_switch(fake_worker, tmp_path: Path, repo_root: Path):
+    """The rows of the directory's other solvers stay, so theirs must agree."""
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    manifest = store.manifest_path.read_bytes()
+    other = parse_run_config(
+        {
+            "run": {"dataset": "resume_fixture", "resume": False, "warmup": False},
+            "solvers": [{"id": "other", "solver": "toggle"}],
+        }
+    )
+    with pytest.raises(RuntimeError, match="recorded with run.warmup: true"):
+        run_benchmark(other, run_dir=store.run_dir, repo_root=repo_root)
+    assert store.manifest_path.read_bytes() == manifest
+    assert len(fake_worker.calls) == 2
+
+
+@pytest.fixture
+def matrix_children(fake_worker, monkeypatch):
+    """Run the `bench run` of a matrix's environments in this process; one
+    whose python is ``missing`` cannot start. Returns the environments run."""
+    from solver_benchmarks import cli
+    from solver_benchmarks.core import env_runner
+
+    ran = []
+
+    def run_child(cmd, *, cwd):
+        if cmd[0] == "missing":
+            raise FileNotFoundError(cmd[0])
+        ran.append(cmd[cmd.index("--environment-id") + 1])
+        cli.main(cmd[cmd.index("run"):], standalone_mode=False)
+
+    monkeypatch.setattr(env_runner, "_run_child", run_child)
+    return ran
+
+
+def _matrix(solvers: dict[str, dict], *, missing=()):
+    """One environment per solver id, with that solver's settings."""
+    return parse_environment_run_config(
+        {
+            "run": {"dataset": "resume_fixture"},
+            "environments": [
+                {
+                    "id": f"env_{solver_id}",
+                    "python": "missing" if solver_id in missing else "python",
+                    "solvers": [{"id": solver_id, "solver": "toggle", "settings": settings}],
+                }
+                for solver_id, settings in solvers.items()
+            ],
+        }
+    )
+
+
+def _files(run_dir: Path) -> dict[str, bytes]:
+    return {
+        path.name: path.read_bytes()
+        for path in run_dir.iterdir() if path.is_file() and path.name != ".bench.lock"
+    }
+
+
+def test_an_environment_matrix_may_not_change_the_warm_up_switch(
+    fake_worker, matrix_children, tmp_path: Path, repo_root: Path
+):
+    """Rows from before the warm-up have no record of it: only the manifest,
+    which the matrix rewrites before its environments run, says they are cold."""
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    fake_worker.outcome["metadata"] = {}
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    manifest = json.loads(store.manifest_path.read_text())
+    del manifest["config"]["warmup"]
+    store.manifest_path.write_text(json.dumps(manifest))
+    before = _files(store.run_dir)
+
+    with pytest.raises(RuntimeError, match="its manifest predates the warm-up"):
+        run_environment_matrix(
+            _matrix({"s": {}, "other": {}}), run_dir=store.run_dir, repo_root=repo_root,
+            stream_output=False,
+        )
+    assert matrix_children == []
+    assert _files(store.run_dir) == before
+
+
+def test_an_environment_matrix_leaves_a_directory_in_use_alone(
+    matrix_children, tmp_path: Path, repo_root: Path
+):
+    pytest.importorskip("fcntl")
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    store = run_benchmark(_config(tmp_path), run_dir=tmp_path / "run", repo_root=repo_root)
+    before = _files(store.run_dir)
+    lock = runner_module.RunDirLock()
+    lock.acquire(store.run_dir)
+    try:
+        with pytest.raises(RuntimeError, match="in use by another bench run"):
+            run_environment_matrix(
+                _matrix({"other": {}}), run_dir=store.run_dir, repo_root=repo_root,
+                stream_output=False,
+            )
+    finally:
+        lock.release()
+    assert matrix_children == []
+    assert _files(store.run_dir) == before
+
+
+def _without_signatures(run_dir: Path) -> None:
+    """Make the rows those of the first releases."""
+    rows = _rows(run_dir / "results.jsonl")
+    for row in rows:
+        del row["metadata"]["resume_signature"]
+    (run_dir / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize("manifest", [True, False])
+def test_an_interrupted_resume_does_not_adopt_unsigned_rows_of_other_settings(
+    fake_worker, monkeypatch, tmp_path: Path, repo_root: Path, manifest: bool
+):
+    """The settings of a row without a resume signature are in the manifest
+    alone, which a run replaces before it has solved the row again."""
+    store = run_benchmark(
+        _config(tmp_path, settings={"eps": 1e-4}), run_dir=tmp_path / "run", repo_root=repo_root
+    )
+    _without_signatures(store.run_dir)
+    if not manifest:
+        store.manifest_path.unlink()
+    changed = _config(tmp_path, settings={"eps": 1e-8})
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_module, "_run_one", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run_benchmark(changed, run_dir=store.run_dir, repo_root=repo_root)
+    fake_worker.calls.clear()
+
+    run_benchmark(changed, run_dir=store.run_dir, repo_root=repo_root)
+    assert [call["problem"] for call in fake_worker.calls] == ["p1", "p2"]
+
+
+def test_an_environment_matrix_compares_unsigned_rows_with_the_manifest_it_found(
+    fake_worker, matrix_children, tmp_path: Path, repo_root: Path
+):
+    """Also after an environment that did not start, and so left its rows."""
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    first = {"a": {"eps": 1e-4}, "b": {"eps": 1e-4}}
+    run_dir = run_environment_matrix(
+        _matrix(first), run_dir=tmp_path / "run", repo_root=repo_root, stream_output=False
+    )
+    _without_signatures(run_dir)
+    fake_worker.calls.clear()
+
+    changed = {"a": {"eps": 1e-4}, "b": {"eps": 1e-8}}
+    with pytest.raises(RuntimeError, match="env_b"):
+        run_environment_matrix(
+            _matrix(changed, missing=["b"]), run_dir=run_dir, repo_root=repo_root, stream_output=False
+        )
+    assert fake_worker.calls == []
+    run_environment_matrix(_matrix(changed), run_dir=run_dir, repo_root=repo_root, stream_output=False)
+    assert [(call["solver"]["id"], call["problem"]) for call in fake_worker.calls] == [
+        ("b", "p1"), ("b", "p2")
+    ]
+
+
+@pytest.mark.parametrize("missing", ["a", "b"])
+def test_results_parquet_is_absent_when_an_environment_failed(
+    matrix_children, tmp_path: Path, repo_root: Path, missing: str
+):
+    """Its presence marks a completed run, whichever environment failed."""
+    from solver_benchmarks.core.env_runner import run_environment_matrix
+
+    solvers = {"a": {}, "b": {}}
+    with pytest.raises(RuntimeError, match=f"env_{missing} \\(run\\)"):
+        run_environment_matrix(
+            _matrix(solvers, missing=[missing]), run_dir=tmp_path / "run", repo_root=repo_root,
+            stream_output=False,
+        )
+    assert len(matrix_children) == 1
+    assert not (tmp_path / "run" / "results.parquet").exists()
+
+    run_environment_matrix(
+        _matrix(solvers), run_dir=tmp_path / "run", repo_root=repo_root, stream_output=False
+    )
+    assert (tmp_path / "run" / "results.parquet").exists()
 
 
 def test_append_after_a_torn_line_starts_a_new_line(fake_worker, tmp_path: Path):
@@ -738,6 +965,24 @@ def test_selection_options_leave_the_signature_but_netlib_subset_does_not():
     assert signature("libsvm_qp", {"subset": "heart"}) == signature("libsvm_qp", {})
     assert signature("libsvm_qp", {"kind": "markowitz"}) != signature("libsvm_qp", {})
     assert signature("libsvm_qp", {"C": 10.0}) != signature("libsvm_qp", {})
+
+
+@pytest.mark.parametrize("dataset, changed, unchanged", [
+    # The objective of 8 QPLIB instances, and the bounds of the infeasible
+    # ``greenbea``, were read otherwise before; DIMACS and SDPLIB have their
+    # own tests.
+    ("qplib", [{}, {"subset": "ccb"}], []),
+    ("netlib", [{"subset": "infeasible"}, {"infeasible": True}], [{}, {"subset": "feasible"}]),
+])
+def test_results_on_problems_read_otherwise_before_are_not_resumed(dataset, changed, unchanged):
+    from solver_benchmarks.core.config import _signature_dataset_options
+
+    # Signatures recorded before hashed the options as given.
+    for options in changed:
+        assert _signature_dataset_options(dataset, options, legacy_selection=True) != options
+        assert _signature_dataset_options(dataset, options) not in (options, {})
+    for options in unchanged:
+        assert _signature_dataset_options(dataset, options) == options
 
 
 def test_a_row_in_the_form_that_hashed_the_subset_counts_without_a_manifest_mapping(

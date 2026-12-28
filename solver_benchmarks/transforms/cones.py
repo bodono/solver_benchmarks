@@ -68,6 +68,21 @@ def _warn_bound_hygiene(l: np.ndarray, u: np.ndarray, inf_l, inf_u) -> None:
         )
 
 
+def equal_bounds(l: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Rows whose two bounds are finite and equal: ``l <= a'x <= u`` is an equality.
+
+    The tolerance is relative to the larger of |l|, |u|, falling back to an
+    absolute one for tiny bounds. The previous fixed |u-l| < 1e-8 silently
+    treated tiny but distinct bounds (e.g. 0 vs 1e-9) as equality and
+    conversely missed legitimate equalities at scale 1e10 (where 1e-8 of slack
+    is well below floating-point precision of the bounds themselves).
+    """
+    finite = (u < _INF_CUT) & (l > -_INF_CUT)
+    scale = np.maximum(np.maximum(np.abs(l), np.abs(u)), 1.0)
+    with np.errstate(invalid="ignore"):  # inf - inf
+        return finite & (np.abs(u - l) <= 1.0e-12 * scale)
+
+
 def split_qp_bounds(qp: dict):
     a = sp.csc_matrix(qp["A"])
     l = np.asarray(qp["l"], dtype=float)
@@ -75,15 +90,7 @@ def split_qp_bounds(qp: dict):
     inf_u = u >= _INF_CUT
     inf_l = l <= -_INF_CUT
     _warn_bound_hygiene(l, u, inf_l, inf_u)
-    # Equality detection uses a relative tolerance against the larger
-    # of |l|, |u|, falling back to an absolute tolerance for tiny
-    # bounds. The previous fixed |u-l| < 1e-8 silently treated tiny
-    # but distinct bounds (e.g. 0 vs 1e-9) as equality and conversely
-    # missed legitimate equalities at scale 1e10 (where 1e-8 of slack
-    # is well below floating-point precision of the bounds themselves).
-    abs_diff = np.abs(u - l)
-    scale = np.maximum(np.maximum(np.abs(l), np.abs(u)), 1.0)
-    eq = (abs_diff <= 1.0e-12 * scale) & ~inf_u & ~inf_l
+    eq = equal_bounds(l, u)
     finite_u = (~eq) & ~inf_u
     finite_l = (~eq) & ~inf_l
     return a, l, u, eq, finite_l, finite_u

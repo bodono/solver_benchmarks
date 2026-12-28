@@ -15,7 +15,7 @@ Settings are the one-shot function's keywords, with their meaning there
 ``default_H_eigenvalue_estimate`` go to ``init``, the last as its
 ``manual_minimal_H_eigenvalue``), and any other field of
 ``proxqp.Settings``; ``sparse_backend`` only with the sparse backend. A
-setting given as None is left at ProxQP's default. ``run_time_seconds``
+setting given as None counts as not given. ``run_time_seconds``
 covers building the QP object, ``init`` and ``solve``, the work the one-shot
 call did.
 """
@@ -96,6 +96,7 @@ class ProxQPSolverAdapter(SolverAdapter):
 
         qp = problem.qp
         p, q, aeq, b, g, h_l, h_u, eq_idx, ineq_idx = split_qp_for_range_constraints(qp)
+        g, h_l, h_u, row_sign = _one_sided_rows_as_lower_bounds(g, h_l, h_u)
         settings = settings_with_defaults(self.settings)
         use_dense = dense_backend_requested(settings, "ProxQP")
         # ProxQP has no native time-limit / threads knobs; record the
@@ -163,9 +164,14 @@ class ProxQPSolverAdapter(SolverAdapter):
             eq_idx,
             getattr(result, "y", None),
             ineq_idx,
-            getattr(result, "z", None),
+            None if row_sign is None else row_sign * np.asarray(result.z, dtype=float).reshape(-1),
         )
-        kkt_dict = split_qp_kkt(mapped, qp, result.x, y)
+        # Before a solve ProxQP's vectors are only where it would have started.
+        not_run = getattr(proxsuite.proxqp, "PROXQP_NOT_RUN", None)
+        kkt_dict = (
+            None if not_run is not None and result.info.status == not_run
+            else split_qp_kkt(mapped, qp, result.x, y)
+        )
         info = _info_dict(result.info)
         info["raw_status"] = info.get("status", str(result.info.status))
         info["threads"] = None
@@ -184,6 +190,31 @@ class ProxQPSolverAdapter(SolverAdapter):
             info=info,
             kkt=kkt_dict,
         )
+
+
+def _one_sided_rows_as_lower_bounds(g, h_l, h_u):
+    """``(g, h_l, h_u, row_sign)`` with every ``g_i x <= u_i`` given as ``-g_i x >= -u_i``.
+
+    ProxSuite's primal infeasibility test (``global_primal_residual_infeasibility``
+    in 0.7.3, sparse and dense) subtracts ``l_i min(dz_i, 0)`` where a
+    certificate needs it added. For a row without a lower bound ``l_i`` is
+    -1e20, so any negative ``dz_i`` of a dual step makes the test's objective
+    condition hold, and feasible problems came back primal infeasible. As a
+    lower bound alone, a row has ``l_i = -u_i`` there instead, or 0 for a bound
+    of zero. The two forms are the same constraint. ``row_sign`` times
+    ProxQP's multipliers gives those of the rows as they were; rows with both
+    bounds are not changed.
+    """
+    if g is None:
+        return None, None, None, None
+    upper_only = np.isneginf(h_l)
+    row_sign = np.where(upper_only, -1.0, 1.0)
+    return (
+        sp.csc_matrix(sp.diags(row_sign) @ g),
+        np.where(upper_only, -h_u, h_l),
+        np.where(upper_only, np.inf, h_u),
+        row_sign,
+    )
 
 
 # ProxSuite's documented defaults, used if its Settings class is unavailable.
@@ -210,8 +241,8 @@ def _duality_gap_settings(settings: dict, proxsuite) -> dict:
     ``eps_rel`` 0, ``eps_abs`` is therefore also the gap's relative tolerance.
     Returns what was used, for ``info``.
     """
-    check = bool(settings.setdefault("check_duality_gap", True))
-    if not check:
+    settings["check_duality_gap"] = _given(settings, "check_duality_gap", True)
+    if not settings["check_duality_gap"]:
         return {"check_duality_gap": False}
     settings_class = getattr(proxsuite.proxqp, "Settings", None)
     defaults = settings_class() if settings_class is not None else None
@@ -219,8 +250,8 @@ def _duality_gap_settings(settings: dict, proxsuite) -> dict:
     default_rel = getattr(defaults, "eps_rel", _PROXQP_DEFAULT_EPS_REL)
     eps_abs = float(_given(settings, "eps_abs", default_abs))
     eps_rel = float(_given(settings, "eps_rel", default_rel))
-    settings.setdefault("eps_duality_gap_abs", eps_abs)
-    settings.setdefault("eps_duality_gap_rel", eps_rel if eps_rel > 0 else eps_abs)
+    settings["eps_duality_gap_abs"] = _given(settings, "eps_duality_gap_abs", eps_abs)
+    settings["eps_duality_gap_rel"] = _given(settings, "eps_duality_gap_rel", eps_rel if eps_rel > 0 else eps_abs)
     return {
         "check_duality_gap": True,
         "eps_duality_gap_abs": float(settings["eps_duality_gap_abs"]),

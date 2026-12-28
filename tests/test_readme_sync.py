@@ -9,7 +9,9 @@ undocumented.
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -168,3 +170,35 @@ def test_every_solver_row_says_which_infeasibility_knobs_campaigns_set(solver_na
     else:
         named = re.findall(r"`([a-z_]+)`", cell.split("(", 1)[0])
         assert named == list(knobs[solver_name]), solver_name
+
+
+def test_the_example_adapter_solves_and_its_rows_can_be_verified(tmp_path, monkeypatch):
+    """The class of "Adding a New Solver" as written, on a stand-in for its solver."""
+    import pandas as pd
+
+    from solver_benchmarks.analysis.verify import verify_frame
+    from solver_benchmarks.datasets import get_dataset
+    from solver_benchmarks.solvers.registry import SOLVERS
+
+    (example,) = [code for code in re.findall(r"```python\n(.*?)```", _section("## Adding a New Solver"), re.DOTALL)
+                  if "class MySolverAdapter" in code]
+    namespace: dict = {"__name__": "my_solver_adapter"}
+    exec(compile(example, "README.md", "exec"), namespace)
+    adapter = namespace["MySolverAdapter"]
+    my_solver = ModuleType("my_solver")
+    # min x with 1 <= x <= 2, solved to the 1e-4 asked for below and no further.
+    my_solver.solve = lambda P, q, A, l, u, **settings: SimpleNamespace(
+        x=l - 1e-4, y=-q, status="solved", objective=0.9999, iterations=3, runtime=0.01, trace=[])
+    monkeypatch.setitem(sys.modules, "my_solver", my_solver)
+    monkeypatch.setitem(SOLVERS, "my_solver", adapter)
+    settings = {"eps_abs": 1e-4}
+
+    result = adapter(settings).solve(get_dataset("synthetic_qp")().load_problem("one_variable_lp"), tmp_path)
+
+    row = {"dataset": "synthetic_qp", "problem": "one_variable_lp", "problem_kind": "qp", "solver": "my_solver",
+           "solver_id": "mine", "status": result.status, "objective_value": result.objective_value,
+           **{f"kkt.{name}": value for name, value in result.kkt.items()}}
+    manifest = {"config": {"solvers": [{"id": "mine", "solver": "my_solver", "settings": settings}]}}
+    (verified,) = verify_frame(pd.DataFrame([row]), manifest).to_dict("records")
+    assert verified["status"] == "optimal" and verified["verify.verdict"] == "kept"
+    assert verified["verify.requested_tol"] == 1e-4

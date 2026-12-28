@@ -28,11 +28,14 @@ from .base import (
     translate_eps_alias,
 )
 from .qp_split import (
+    bounded_solution_kkt,
     combine_qp_duals,
     dense_backend_requested,
     dual_from_lower_upper,
     split_qp_for_range_constraints,
     split_qp_kkt,
+    split_variable_bounds,
+    with_bound_duals,
 )
 
 # PIQP's defaults (checked on piqp 0.6.4 and 0.8.1). The duality-gap tolerances apply
@@ -70,7 +73,10 @@ class PIQPSolverAdapter(SolverAdapter):
             ) from exc
 
         qp = problem.qp
-        p, q, aeq, b, g, h_l, h_u, eq_idx, ineq_idx = split_qp_for_range_constraints(qp)
+        # PIQP is an interior-point method: a fixed variable stays an equality.
+        bounds = split_variable_bounds(qp, fixed=False)
+        p, q, aeq, b, g, h_l, h_u, eq_idx, ineq_idx = split_qp_for_range_constraints(qp, bounds.general)
+        x_l, x_u = (bounds.lower, bounds.upper) if bounds.rows.size else (None, None)
         settings = settings_with_defaults(self.settings)
         use_dense = dense_backend_requested(settings, "PIQP")
         # PIQP has no time limit; record a configured one as ignored. Its
@@ -101,11 +107,11 @@ class PIQPSolverAdapter(SolverAdapter):
                 None if g is None else g.toarray(),
                 h_l,
                 h_u,
-                None,
-                None,
+                x_l,
+                x_u,
             )
         else:
-            solver.setup(p, q, aeq, b, g, h_l, h_u, None, None)
+            solver.setup(p, q, aeq, b, g, h_l, h_u, x_l, x_u)
         raw_status = solver.solve()
         elapsed = time.perf_counter() - start
         if raw_status == piqp.PIQP_INVALID_SETTINGS:
@@ -130,10 +136,18 @@ class PIQPSolverAdapter(SolverAdapter):
             ineq_idx,
             ineq_dual,
         )
-        kkt_dict = split_qp_kkt(mapped, qp, result.x, y)
+        bound_dual = dual_from_lower_upper(getattr(result, "z_bl", None), getattr(result, "z_bu", None))
+        if raw_status == piqp.PIQP_UNSOLVED:
+            # Before a solve PIQP's vectors are only where it would have started.
+            kkt_dict = None
+        elif mapped in status.ANY_FEASIBLE:
+            kkt_dict = bounded_solution_kkt(qp, result.x, y, bounds, bound_dual)
+        else:
+            kkt_dict = split_qp_kkt(mapped, qp, result.x, with_bound_duals(y, bounds, bound_dual))
         info = _info_dict(result.info)
         info["raw_status"] = info.get("status", str(raw_status))
         info["threads"] = threads_used
+        info["variable_bounds"] = int(bounds.rows.size)
         mark_time_limit_ignored(info, time_limit)
         mark_threads_ignored(info, threads)
         if translated:

@@ -42,13 +42,24 @@ from solver_benchmarks.analysis.verify import (  # noqa: F401
     classify,
     residual_summary,
     row_info_from_record,
+    unmatched_overrides,
     worst_relative_residual,
 )
 from solver_benchmarks.core.config import manifest_dataset_entries
 
 logger = logging.getLogger(__name__)
 
-_COPIED_FILES = ("run_config.yaml", "run_config.json", "events.jsonl")
+# The source configs a run directory may hold: ``RunStore.copy_source_config``
+# keeps the suffix the config had.
+SOURCE_CONFIG_FILES = (
+    "run_config.yaml",
+    "run_config.yml",
+    "run_config.json",
+    "environment_config.yaml",
+    "environment_config.yml",
+    "environment_config.json",
+)
+_COPIED_FILES = (*SOURCE_CONFIG_FILES, "events.jsonl")
 
 
 def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -169,12 +180,60 @@ def _check_is_run(run_dir: Path) -> None:
     """Refuse a source that is not a run, rather than derive an empty run.
 
     A run that planned no solves has a manifest but no results.jsonl; it is
-    accepted, with no rows.
+    accepted, with no rows. One whose results.jsonl is gone but whose
+    results.parquet is not did have rows, which would be lost.
     """
-    if not ((run_dir / "results.jsonl").is_file() or (run_dir / "manifest.json").is_file()):
+    if (run_dir / "results.jsonl").is_file():
+        return
+    if (run_dir / "results.parquet").is_file():
+        raise DeriveInputError(
+            f"{run_dir} has results.parquet but no results.jsonl; its rows are only read from results.jsonl"
+        )
+    if not (run_dir / "manifest.json").is_file():
         raise DeriveInputError(
             f"{run_dir} is not a run directory: it has neither results.jsonl nor manifest.json"
         )
+
+
+def source_run_manifests(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """The manifests of the runs whose rows a run holds.
+
+    Its own for a plain run or a verified copy of one, and for a merge
+    those of the merged runs (``derived.source_manifests``), a merge among
+    them opened in turn. A merge written before they were kept gives its
+    own, which is the first merged run's.
+    """
+    sources = (manifest.get("derived") or {}).get("source_manifests")
+    if not sources:
+        return [manifest]
+    return [run for source in sources if isinstance(source, dict) for run in source_run_manifests(source)]
+
+
+def solver_variants(manifests: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every distinct configuration the runs of ``manifests`` gave a solver id.
+
+    One entry per ``(id, solver, settings, timeout_seconds)``, with the time
+    limit the solver ran under (its own, else the run's) and the ``datasets``
+    of the runs that used it.
+    """
+    variants: list[dict[str, Any]] = []
+    for manifest in manifests:
+        config = manifest.get("config") or {}
+        datasets = [entry["id"] for entry in manifest_dataset_entries(config)]
+        for entry in config.get("solvers") or []:
+            timeout = entry.get("timeout_seconds")
+            variant = {
+                "id": str(entry.get("id")),
+                "solver": entry.get("solver"),
+                "timeout_seconds": config.get("timeout_seconds") if timeout is None else timeout,
+                "settings": entry.get("settings") or {},
+            }
+            known = next((v for v in variants if all(v[key] == value for key, value in variant.items())), None)
+            if known is None:
+                known = {**variant, "datasets": []}
+                variants.append(known)
+            known["datasets"].extend(dataset for dataset in datasets if dataset not in known["datasets"])
+    return variants
 
 
 @contextmanager
@@ -213,7 +272,9 @@ def merge_runs(
     Intended for runs sharded across machines (one solver or dataset per
     run). Rows are kept as they are; duplicates of the same
     ``(dataset, problem, solver_id)`` across shards are reported, not
-    resolved. The manifest of the first shard seeds the merged manifest.
+    resolved, and so are the solver ids that shards configured differently
+    (``mixed_settings``). The manifest of the first shard seeds the merged
+    manifest.
     """
     sources = [Path(d) for d in run_dirs]
     if not sources:
@@ -274,6 +335,7 @@ def merge_runs(
                 }
             )
     mixed_verification = _mixed_verification(manifests)
+    mixed_settings = _solver_ids_configured_differently(manifests)
     manifest["derived"] = {
         "kind": "merge",
         "sources": per_source,
@@ -281,6 +343,7 @@ def merge_runs(
         "selections": selections,
         "duplicate_keys": duplicates,
         "mixed_forms": mixed_forms,
+        "mixed_settings": mixed_settings,
     }
     if mixed_verification:
         manifest["derived"]["mixed_verification"] = mixed_verification
@@ -295,6 +358,7 @@ def merge_runs(
         "sources": len(sources),
         "duplicate_keys": duplicates,
         "mixed_forms": mixed_forms,
+        "mixed_settings": mixed_settings,
         "mixed_verification": mixed_verification,
         "skipped_lines": skipped,
     }
@@ -326,6 +390,13 @@ def _mixed_verification(manifests: list[dict[str, Any]]) -> list[str]:
     if len(counts) < 2:
         return []
     return [f"{count} input(s) {state}" for state, count in counts.items()]
+
+
+def _solver_ids_configured_differently(manifests: Iterable[dict[str, Any]]) -> list[str]:
+    """Solver ids the merged runs gave different solvers, settings or time limits."""
+    runs = [run for manifest in manifests for run in source_run_manifests(manifest)]
+    ids = [variant["id"] for variant in solver_variants(runs)]
+    return sorted({solver_id for solver_id in ids if ids.count(solver_id) > 1})
 
 
 def _problems_posed_in_several_forms(records: Iterable[dict[str, Any]]) -> list[str]:
@@ -394,9 +465,10 @@ def kkt_verify(
     ``optimal_inaccurate``, claimed certificates whose scaled residual exceeds
     it, or that are neither proofs nor of a kind the problem's known outcome
     confirms, the matching ``*_inaccurate`` status, and with ``promote`` (the
-    default) inaccurate, iteration- and time-limited stops whose point or
-    certificate passes become accurate, except a row returned after the run's
-    time limit. Claimed optima with residuals missing, and claimed
+    default) inaccurate, iteration- and time-limited and failed
+    (``solver_error``) stops whose point passes, and inaccurate and limit stops
+    whose certificate does, become accurate, except a row returned after the
+    run's time limit. Claimed optima with residuals missing, and claimed
     certificates whose adapter recorded none, are demoted unless
     ``missing_is_failure`` is False; claims whose only unknown residuals are
     distances to cones the harness cannot project are kept and counted under
@@ -414,7 +486,8 @@ def kkt_verify(
     Every checked row gets ``metadata.kkt_verify``: its ``verdict``, the
     ``rule``, tolerance and policy (``slack``, ``promote``,
     ``missing_is_failure``), the fields checked and the worst one, the reason,
-    and the ``original_status`` it was reported with (kept from an earlier
+    whether a recorded certificate was accepted (``certificate``), and the
+    ``original_status`` it was reported with (kept from an earlier
     verification, so verifying a verified run starts again from the reported
     status and, under the same policy, writes the same rows; a copy of a copy
     written before this version records the status of the step before, which
@@ -445,6 +518,7 @@ def kkt_verify(
     manifest = _read_manifest(src)
     resolver = ToleranceResolver(manifest, policy)
     records, skipped = _read_jsonl(src / "results.jsonl")
+    unmatched = unmatched_overrides(policy, {row.get("solver_id") for row in records}) if records else None
     tallies: dict[str, dict[str, int]] = {
         key: {}
         for key in ("kept", "demoted", "promoted", "over_time_limit", "missing_residuals",
@@ -519,6 +593,8 @@ def kkt_verify(
             reason=verdict.reason,
             original_status=reported,
         )
+        if verdict.certificate is not None:
+            annotation["certificate"] = verdict.certificate
         if verdict.objective_from:
             annotation["objective_from"] = verdict.objective_from
         if not isinstance(metadata, dict):
@@ -552,6 +628,8 @@ def kkt_verify(
         },
         "skipped_lines": skipped,
     }
+    if unmatched:
+        summary["warnings"] = [unmatched]
     if prior:
         summary["source_derived"] = prior
         for key in ("selections", "source_manifests"):

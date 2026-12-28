@@ -182,6 +182,14 @@ def check_qp_layout(name: str, qp: dict[str, Any]) -> None:
     present are checked. Without this, a loader's mismatch shows up as a
     broadcasting error inside each solver adapter instead of naming the
     problem.
+
+    A loader that writes bounds on single variables as rows of ``A`` says so
+    under ``variable_bounds``: ``{"rows": rows, "columns": columns}``, where
+    row ``rows[k]`` of ``A x`` is ``x[columns[k]]`` itself. The statement
+    changes nothing about the problem; the adapters of solvers that take
+    variable bounds pass those rows as bounds
+    (``solvers.qp_split.split_variable_bounds``). It is checked here: distinct
+    rows of ``A``, each with the entry 1 in its column and no other.
     """
     q = qp.get("q")
     if q is None:
@@ -211,6 +219,37 @@ def check_qp_layout(name: str, qp: dict[str, Any]) -> None:
             )
         if np.isnan(bound).any():
             raise ValueError(f"Problem {name!r}: {key} has NaN entries")
+    if qp.get("variable_bounds") is not None:
+        _check_variable_bounds(name, qp["A"], qp["variable_bounds"])
+
+
+def _check_variable_bounds(name: str, a: Any, declared: dict[str, Any]) -> None:
+    rows, columns = np.asarray(declared["rows"]), np.asarray(declared["columns"])
+    if rows.ndim != 1 or rows.shape != columns.shape:
+        raise ValueError(
+            f"Problem {name!r}: variable_bounds has rows of shape {rows.shape} and columns of "
+            f"shape {columns.shape}; they must be two lists of one length"
+        )
+    if not rows.size:
+        return
+    for kind, index, size in (("rows", rows, a.shape[0]), ("columns", columns, a.shape[1])):
+        if index.dtype.kind not in "iu" or index.min() < 0 or index.max() >= size:
+            raise ValueError(f"Problem {name!r}: variable_bounds {kind} must be integers from 0 to {size - 1}")
+    if np.unique(rows).size != rows.size:
+        raise ValueError(f"Problem {name!r}: variable_bounds names a row more than once")
+    if sp.issparse(a) and a.format not in ("csr", "csc"):
+        a = a.tocsr()
+    block = sp.csr_matrix(a[rows, :])
+    block.sum_duplicates()
+    single = np.diff(block.indptr) == 1
+    if single.all():
+        single = (block.indices == columns) & (block.data == 1.0)
+    if not single.all():
+        k = int(np.flatnonzero(~single)[0])
+        raise ValueError(
+            f"Problem {name!r}: variable_bounds says row {int(rows[k])} of A is variable "
+            f"{int(columns[k])}, but the row is not a single 1 in that column"
+        )
 
 
 def as_list(value: Any) -> list[Any]:

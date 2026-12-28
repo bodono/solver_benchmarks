@@ -217,8 +217,7 @@ def _no_ray(self):
     # and 1.16.0).
     (_unbounded_qp, status.DUAL_INFEASIBLE, "HiGHS returned no primal ray"),
     # Which LP claims get no dual ray depends on the HiGHS release (1.15.1:
-    # none after interior point or PDLP; NETLIB cplex2, klein1 and qual in
-    # 1.15.1 and 1.16.0), so this one is made to have none.
+    # none after interior point or PDLP), so this one is made to have none.
     (_infeasible_lp, status.PRIMAL_INFEASIBLE, "HiGHS returned no dual ray"),
 ])
 def test_highs_claim_without_a_ray_is_not_verified(make, claim, reason, monkeypatch, tmp_path):
@@ -236,8 +235,7 @@ def test_highs_claim_without_a_ray_is_not_verified(make, claim, reason, monkeypa
 
 def test_highs_attempt_without_a_ray_does_not_count_in_the_run_time(monkeypatch, tmp_path):
     # The claim is unverified whatever the attempt cost; counting it turned a
-    # claim made in time into a time_limit row (NETLIB gosh with a 1 s limit:
-    # the claim in 0.01 s, the ray's re-solve cut at the limit).
+    # claim made in time into a time_limit row.
     import highspy
 
     def slow_no_ray(self):
@@ -325,18 +323,20 @@ def test_piqp_certificate_is_verified(make, claim, corrupt, monkeypatch, tmp_pat
             @property
             def result(self):
                 result = self._solver.result
-                # The adapter's dual is z_u - z_l on inequality rows, y on
-                # equality rows: corrupt that combination.
-                m_eq, m_in = len(result.y), len(result.z_u)
-                dual = corrupt(np.concatenate([result.y, result.z_u - result.z_l]))
+                if claim == status.DUAL_INFEASIBLE:
+                    vectors = {name: getattr(result, name) for name in ("y", "z_u", "z_l", "z_bu", "z_bl")}
+                    return types.SimpleNamespace(x=corrupt(result.x), info=result.info, **vectors)
+                # The adapter's dual is y on equality rows, z_u - z_l on
+                # inequality rows and z_bu - z_bl on the variables' bounds:
+                # corrupt that combination.
+                parts = [result.y, result.z_u - result.z_l, result.z_bu - result.z_bl]
+                y, z, z_b = np.split(
+                    corrupt(np.concatenate(parts)), np.cumsum([len(part) for part in parts])[:-1]
+                )
                 return types.SimpleNamespace(
-                    x=corrupt(result.x) if claim == status.DUAL_INFEASIBLE else result.x,
-                    y=dual[:m_eq] if claim == status.PRIMAL_INFEASIBLE else result.y,
-                    z_u=(np.maximum(dual[m_eq:m_eq + m_in], 0.0)
-                         if claim == status.PRIMAL_INFEASIBLE else result.z_u),
-                    z_l=(np.maximum(-dual[m_eq:m_eq + m_in], 0.0)
-                         if claim == status.PRIMAL_INFEASIBLE else result.z_l),
-                    info=result.info,
+                    x=result.x, y=y, info=result.info,
+                    z_u=np.maximum(z, 0.0), z_l=np.maximum(-z, 0.0),
+                    z_bu=np.maximum(z_b, 0.0), z_bl=np.maximum(-z_b, 0.0),
                 )
 
         monkeypatch.setattr(piqp, "SparseSolver", Corrupted)
@@ -351,13 +351,90 @@ def test_piqp_certificate_is_verified(make, claim, corrupt, monkeypatch, tmp_pat
         assert (verdict.verdict, verdict.status) == ("demoted", f"{claim}_inaccurate")
 
 
+# ---------------------------------------------------------------------------
+# A limit stop that holds a certificate (an inaccurate one, by the solver's
+# reduced tolerances): the row keeps the limit as its status, and its record
+# must hold the certificate, not the certificate's residuals as a solution.
+# Which cap leaves one depends on the release, so each library solves the
+# problem and its answer is relabelled as such a stop.
+
+LIMIT_STOP_CLAIMS = [
+    pytest.param(_infeasible_lp, status.PRIMAL_INFEASIBLE, id="infeasible"),
+    pytest.param(_unbounded_lp, status.DUAL_INFEASIBLE, id="unbounded"),
+]
+
+
+def _scs_limit_stop(monkeypatch, claim):
+    import scs
+
+    real = scs.solve
+    code, text = (-7, "infeasible") if claim == status.PRIMAL_INFEASIBLE else (-6, "unbounded")
+
+    def solve(data, cone, **settings):
+        raw = real(data, cone, **settings)
+        limit = {"status_val": code, "status": f"{text} (inaccurate - reached max_iters)"}
+        return {**raw, "info": {**raw["info"], **limit}}
+
+    monkeypatch.setattr(scs, "solve", solve)
+
+
+def _ecos_limit_stop(monkeypatch, claim):
+    import ecos
+
+    real = ecos.solve
+    flag = 11 if claim == status.PRIMAL_INFEASIBLE else 12
+
+    def solve(*args, **kwargs):
+        raw = real(*args, **kwargs)
+        return {**raw, "info": {**raw["info"], "exitFlag": flag, "iter": 100}}
+
+    monkeypatch.setattr(ecos, "solve", solve)
+
+
+def _clarabel_limit_stop(monkeypatch, claim):
+    import clarabel
+
+    real = clarabel.DefaultSolver
+    raw_status = "AlmostPrimalInfeasible" if claim == status.PRIMAL_INFEASIBLE else "AlmostDualInfeasible"
+
+    class Solver:
+        def __init__(self, *args):
+            self._solver = real(*args)
+
+        def solve(self):
+            solution = self._solver.solve()
+            return types.SimpleNamespace(status=raw_status, x=solution.x, z=solution.z, s=solution.s,
+                                         obj_val=solution.obj_val, iterations=200, solve_time=solution.solve_time)
+
+    monkeypatch.setattr(clarabel, "DefaultSolver", Solver)
+
+
+@pytest.mark.parametrize("make, claim", LIMIT_STOP_CLAIMS)
+@pytest.mark.parametrize("name, stop_at_limit, settings", [
+    ("scs", _scs_limit_stop, {"verbose": False}),
+    ("ecos", _ecos_limit_stop, {"verbose": False, "max_iters": 100}),
+    ("clarabel", _clarabel_limit_stop, {"verbose": False, "max_iter": 200}),
+])
+def test_a_limit_stop_keeps_the_certificate_it_returned(
+    name, stop_at_limit, settings, make, claim, monkeypatch, tmp_path
+):
+    adapter = _adapter(name, settings)
+    stop_at_limit(monkeypatch, claim)
+    result = adapter.solve(_problem(make()), tmp_path)
+    assert result.status == status.MAX_ITER_REACHED
+    assert result.kkt["certificate"] == claim and "primal_res_rel" not in result.kkt
+    view = {"status": result.status, "kkt": result.kkt, "expected_status": KNOWN_OUTCOME[claim]}
+    verdict = classify(view, tolerance=lambda: BUG_TOL)
+    assert (verdict.verdict, verdict.status) == ("promoted", claim), verdict.reason
+
+
 PROXQP_SETTINGS = {"verbose": False}
 
 
 @pytest.mark.parametrize("corrupt", [None, *CORRUPTIONS.values()], ids=["as returned", *CORRUPTIONS])
 def test_proxqp_certificate_is_verified(corrupt, monkeypatch, tmp_path):
-    # ProxSuite writes its certificate (the last step of its iterates) into
-    # x, y and z (proxqp/sparse/solver.hpp, "certificate of infeasibility").
+    # ProxSuite writes its certificate (its last Newton step) into x, y and z
+    # (proxqp/sparse/solver.hpp, "certificate of infeasibility").
     # It detects no unbounded problem here, so only a Farkas certificate is
     # checked.
     adapter = _adapter("proxqp", PROXQP_SETTINGS)
@@ -397,6 +474,17 @@ def test_proxqp_certificate_is_verified(corrupt, monkeypatch, tmp_path):
         assert (verdict.verdict, verdict.status) == ("kept", status.PRIMAL_INFEASIBLE), verdict.reason
     else:
         assert (verdict.verdict, verdict.status) == ("demoted", status.PRIMAL_INFEASIBLE_INACCURATE)
+
+
+def test_proxqp_certificate_of_a_badly_scaled_problem_without_the_preconditioner(tmp_path):
+    # 100 x1 + 100 x2 = -100, x >= 0. ProxSuite 0.7.3 unscales its certificate
+    # twice (cert_res 98 here with its preconditioner on, the default);
+    # compute_preconditioner: false, which the README names, avoids it.
+    lp = _qp(None, [1.0, 1.0], [[100, 100], [1, 0], [0, 1]], [-100, 0, 0], [-100, INF, INF])
+    result = _adapter("proxqp", {**PROXQP_SETTINGS, "compute_preconditioner": False}).solve(_problem(lp), tmp_path)
+    assert result.status == status.PRIMAL_INFEASIBLE
+    assert result.kkt["valid"]
+    assert result.kkt["cert_res"] < 1e-4
 
 
 def _cone(q, a, b, cone) -> ProblemData:

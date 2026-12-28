@@ -262,6 +262,17 @@ def test_proxqp_relative_gap_tolerance_falls_back_to_eps_abs(settings, tmp_path)
     assert result.info["eps_duality_gap_rel"] == 1e-9
 
 
+def test_proxqp_null_gap_settings_count_as_not_given(tmp_path):
+    # A null tolerance raised TypeError on every problem, and a null
+    # check_duality_gap turned the check off.
+    nulls = {"check_duality_gap": None, "eps_duality_gap_abs": None, "eps_duality_gap_rel": None}
+    result = _solve("proxqp", {"eps_abs": 1e-7, "eps_rel": 1e-6, **nulls}, tmp_path, _one_variable_lp())
+    assert result.status == status.OPTIMAL
+    assert result.objective_value == pytest.approx(1.0, abs=1e-4)
+    assert {key: result.info[key] for key in nulls} == {
+        "check_duality_gap": True, "eps_duality_gap_abs": 1e-7, "eps_duality_gap_rel": 1e-6}
+
+
 def test_proxqp_duality_gap_check_can_be_turned_off(tmp_path):
     result = _solve("proxqp", {"check_duality_gap": False}, tmp_path, _one_variable_lp())
     assert result.status == status.OPTIMAL
@@ -311,11 +322,13 @@ def test_proxqp_object_api_solves_as_the_one_shot_solve_did(settings, one_shot, 
     one-shot solve; a setting the one-shot solve takes gives the same solve,
     to the last bit of its iterates' residuals and objective."""
     proxsuite = pytest.importorskip("proxsuite")
+    from solver_benchmarks.solvers.proxqp_adapter import _one_sided_rows_as_lower_bounds
     from solver_benchmarks.solvers.qp_split import split_qp_for_range_constraints
 
     qp = _proxqp_test_qp()
     result = _solve("proxqp", settings, tmp_path, qp)
     p, q, aeq, b, g, h_l, h_u, _, _ = split_qp_for_range_constraints(qp)
+    g, h_l, h_u, _ = _one_sided_rows_as_lower_bounds(g, h_l, h_u)
     if settings.get("dense"):
         reference = proxsuite.proxqp.dense.solve(p.toarray(), q, aeq.toarray(), b, g.toarray(), h_l, h_u,
                                                  verbose=False, compute_timings=True, **one_shot)

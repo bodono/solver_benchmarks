@@ -186,8 +186,10 @@ def test_data_status_of_every_dataset_gives_each_only_the_options_it_takes(linke
         cli.main, ["data", "status", "--repo-root", str(linked_repo_root), "--option", "subset=all"]
     )
     assert result.exit_code == 0, result.output
-    rows = {line.split("\t")[0]: line.split("\t") for line in result.output.splitlines()}
-    assert set(rows) == set(dataset_registry.DATASETS) - {"miplib_lp_relaxation"} | {"miplib"}
+    lines = [line.split("\t") for line in result.output.splitlines()]
+    # One row per registered name: miplib and miplib_lp_relaxation share a loader.
+    assert [line[0] for line in lines] == dataset_registry.list_datasets()
+    rows = {line[0]: line for line in lines}
     # SDPLIB reads subset=all: the feasible problems and the four infeasible ones.
     assert rows["sdplib"][2] == "92"
     # Maros-Meszaros has no subset; NETLIB rejects the value and keeps its default.
@@ -202,6 +204,22 @@ def test_data_status_of_one_dataset_rejects_an_option_it_does_not_take(repo_root
     assert result.exit_code == 1
     assert "Unknown dataset option for 'maros_meszaros': 'subset'" in result.output
     assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("dataset", ["dimacs", "sdplib", "cutest_qp", "cblib"])
+def test_data_status_prints_the_command_that_prepares_the_folder_it_looked_in(tmp_path, dataset):
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    result = CliRunner().invoke(
+        cli.main,
+        ["data", "status", dataset, "--repo-root", str(tmp_path), "--option", f"data_root={data_root}"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "\tmissing\t" in result.output
+    command = f"bench data prepare {dataset} --repo-root {tmp_path} --option data_root={data_root}"
+    assert command in result.output.split("\t")
+    # No second command beside it, for another folder.
+    assert "scripts/" not in result.output and result.output.count("bench data prepare") == 1
 
 
 def test_data_status_of_every_dataset_skips_one_that_rejects_the_value(linked_repo_root):

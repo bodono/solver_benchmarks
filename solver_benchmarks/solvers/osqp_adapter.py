@@ -159,7 +159,7 @@ class OSQPSolverAdapter(SolverAdapter):
         }
         info["raw_status"] = getattr(raw.info, "status", None)
         kkt_dict = _compute_kkt(
-            _certificate_kind(raw.info.status_val, osqp) or mapped, raw, qp, p, a, l, u, kept
+            _returned_kind(raw.info.status_val, mapped, osqp), raw, qp, p, a, l, u, kept
         )
         info["threads"] = None
         mark_threads_ignored(info, threads)
@@ -258,26 +258,29 @@ def _map_osqp_status(status_val, osqp, *, hit_iteration_limit: bool) -> str:
     return status_map.get(status_val, status.SOLVER_ERROR)
 
 
-def _certificate_kind(status_val, osqp) -> str | None:
-    """The certificate an ``*_INFEASIBLE_INACCURATE`` status carries, if any.
+def _returned_kind(status_val, mapped: str, osqp) -> str | None:
+    """The status that says what OSQP's vectors are, for the KKT record.
 
-    Those statuses are reported as the limit the solve stopped on, and their
-    ``x`` / ``y`` are NaN, but OSQP still returns the (inaccurate) certificate;
-    its residuals are kept on ``kkt``. As recorded they do not count as
-    success, since the row's status is a limit; the KKT verification
-    (analysis/verify.py) promotes the row to the certificate's status when
-    the certificate is fully checked and passes its tolerance.
+    The ``*_INFEASIBLE_INACCURATE`` statuses are reported as the limit the
+    solve stopped on, and their ``x`` / ``y`` are NaN, but OSQP still returns
+    the (inaccurate) certificate; its residuals are kept on ``kkt``. As
+    recorded they do not count as success, since the row's status is a limit;
+    the KKT verification (analysis/verify.py) promotes the row to the
+    certificate's status when the certificate is fully checked and passes its
+    tolerance. None for a QP OSQP found non-convex: a stationary point of one
+    is not an answer.
     """
     for name, kind in (
         ("OSQP_PRIMAL_INFEASIBLE_INACCURATE", status.PRIMAL_INFEASIBLE_INACCURATE),
         ("OSQP_DUAL_INFEASIBLE_INACCURATE", status.DUAL_INFEASIBLE_INACCURATE),
+        ("OSQP_NON_CVX", None),
     ):
         try:
             if status_val == osqp.constant(name):
                 return kind
         except (ValueError, KeyError, AttributeError, RuntimeError):
             continue
-    return None
+    return mapped
 
 
 def _compute_kkt(mapped_status, raw, qp, p, a, l, u, kept):

@@ -39,6 +39,9 @@ from solver_benchmarks.core.config import (
 from solver_benchmarks.core.data_prepare import (
     data_prepare_command,
     data_prepare_selection,
+    subset_selection,
+    unlisted_files,
+    unlisted_files_message,
 )
 from solver_benchmarks.core.environment import THREAD_LIMIT_ENV_VARS, runtime_metadata
 from solver_benchmarks.core.problem import ProblemSpec
@@ -101,12 +104,12 @@ def run_benchmark(
 
     A run directory has one writer at a time: the run holds an exclusive
     lock on ``<run_dir>/.bench.lock`` from start to finish, and a second run
-    on the same directory fails at once (see :class:`_RunDirLock`). When
+    on the same directory fails at once (see :class:`RunDirLock`). When
     planning fails (missing data, a solver that may not be skipped), a run
     directory this call created is removed again, so no directory holding
     only a manifest is left behind; one that existed before is kept.
     """
-    lock = _RunDirLock()
+    lock = RunDirLock()
     new_dir = _NewRunDir()
     try:
         return _run_benchmark(
@@ -162,7 +165,7 @@ def _missing_dirs(path: Path) -> list[Path]:
 def _run_benchmark(
     config: RunConfig,
     *,
-    lock: _RunDirLock,
+    lock: RunDirLock,
     new_dir: _NewRunDir,
     run_dir: str | Path | None,
     repo_root: str | Path | None,
@@ -193,15 +196,12 @@ def _run_benchmark(
         if created:
             new_dir.path = run_dir
             new_dir.parents = missing[1:]
-    if run_dir is not None and not config.resume:
-        refuse_to_rerun_into(run_dir, config)
-    previous_manifest = (
-        ResultStore.read_manifest(run_dir)
-        if run_dir is not None and config.resume
-        else None
-    )
-    if run_dir is not None and config.resume:
+    previous_manifest = None
+    if run_dir is not None:
+        if not config.resume:
+            refuse_to_rerun_into(run_dir, config)
         # Before ResultStore.create rewrites the manifest with this config.
+        previous_manifest = ResultStore.read_manifest(run_dir)
         refuse_to_change_warmup(run_dir, config, previous_manifest)
     available_solver_ids = {
         solver_config.id
@@ -217,7 +217,7 @@ def _run_benchmark(
                     f"run.fail_on_unsupported is true, so {solver_config.id!r} is not "
                     "skipped: install it or remove it from the config."
                 )
-    listings = _list_datasets(config, repo_root)
+    listings, failed_preparations = _list_datasets(config, repo_root)
     filter_warnings = _check_filter_names(
         config, listings, repo_root=repo_root, prepare_data_command=prepare_data_command
     )
@@ -230,6 +230,9 @@ def _run_benchmark(
     if lock.warning is not None:
         store.append_event("warning", lock.warning)
         _emit_progress(stream_output, f"warning: {lock.warning}")
+    for failure in failed_preparations:
+        store.append_event("warning", failure)
+        _emit_progress(stream_output, f"warning: {failure}")
     for message, fields in filter_warnings:
         store.append_event("warning", message, **fields)
         _emit_progress(stream_output, f"warning: {message}")
@@ -297,6 +300,32 @@ def _run_benchmark(
                 problem_names, all_problems = data_prepare_selection(
                     config, dataset_config
                 )
+                if _shares_run_include(config, dataset_config):
+                    _, oversized = _shared_names_found(config, listings)
+                    wanted = _shared_names_missing(config, listings, dataset_config)
+                    problem_names = [name for name in wanted if name not in oversized]
+                    if wanted and not problem_names:
+                        # They have their warning; this dataset may or may not have them.
+                        message = (
+                            f"Dataset {dataset_config.id!r} has no local data, so {_quoted(wanted)}, which "
+                            f"another dataset leaves out for its max_size_mb, {'is' if len(wanted) == 1 else 'are'} "
+                            "not solved from this one either."
+                        )
+                        if not config.auto_prepare_data:
+                            message += _prepare_advice(dataset_config, dataset, wanted, repo_root)
+                    elif not wanted:
+                        message = (
+                            f"Dataset {dataset_config.id!r} has no local data; the problems in "
+                            "run.include are solved from the other datasets, not from it."
+                        )
+                    if not problem_names:
+                        store.append_event("warning", message, dataset=dataset_config.id)
+                        _emit_progress(stream_output, f"warning: {message}")
+                        continue
+                files = unlisted_files(dataset, problem_names or (), listed)
+                if files and len(files) == len(problem_names or ()):
+                    raise RuntimeError(unlisted_files_message(f"Dataset {dataset_config.id!r}", files))
+                problem_names = problem_names and [n for n in problem_names if n not in files]
                 message = _missing_data_run_message(
                     dataset_config,
                     data_status.message,
@@ -306,8 +335,11 @@ def _run_benchmark(
                     automatic_download=bool(
                         getattr(dataset, "automatic_download", False)
                     ),
+                    preparable=bool(getattr(dataset, "prepare_command", None)),
                     prepare_data_command=prepare_data_command,
                 )
+                if files:
+                    message += "\n" + unlisted_files_message(f"Dataset {dataset_config.id!r}", files)
                 raise RuntimeError(message)
             store.append_event(
                 "warning", message, dataset=dataset_config.id
@@ -385,6 +417,7 @@ def _run_benchmark(
                     continue
                 tasks.append((dataset_config, problem, solver_config))
     new_dir.planned = True
+    _warn_about_rows_of_other_settings(store, tasks, stream_output)
 
     parallelism = max(1, int(config.parallelism))
     progress = _ProgressReporter(
@@ -458,7 +491,7 @@ def _run_benchmark(
     return store
 
 
-class _RunDirLock:
+class RunDirLock:
     """An exclusive ``flock`` on ``<run_dir>/.bench.lock`` for one run.
 
     Two runs writing one directory would solve everything twice into the
@@ -522,16 +555,101 @@ class _RunDirLock:
 
 def _list_datasets(
     config: RunConfig, repo_root: Path
-) -> list[tuple[DatasetConfig, Any, list[ProblemSpec]]]:
-    """Build each dataset, prepare its data if asked to, and list its problems."""
+) -> tuple[list[tuple[DatasetConfig, Any, list[ProblemSpec]]], list[str]]:
+    """Build each dataset, prepare its data if asked to, and list its problems.
+
+    The second value is the failed preparations that do not stop the run."""
     listings = []
     for dataset_config in config.datasets:
         dataset_cls = get_dataset(dataset_config.name)
         dataset = dataset_cls(repo_root=repo_root, **dataset_config.dataset_options)
-        if config.auto_prepare_data and hasattr(dataset, "prepare_data"):
+        if (
+            config.auto_prepare_data
+            and hasattr(dataset, "prepare_data")
+            and not _shares_run_include(config, dataset_config)
+        ):
             _prepare_data(dataset, config, dataset_config)
         listings.append((dataset_config, dataset, list(dataset.list_problems())))
-    return listings
+    failures = _prepare_shared_include(config, listings) if config.auto_prepare_data else []
+    return listings, failures
+
+
+def _shares_run_include(config: RunConfig, dataset_config: DatasetConfig) -> bool:
+    """Whether the run-level ``include`` applies to this dataset and another.
+
+    Each of its names then has to be in one of them, not in each."""
+    takers = [entry for entry in config.datasets if config.include and not entry.include]
+    return dataset_config in takers and len(takers) > 1
+
+
+def _shared_names_missing(
+    config: RunConfig,
+    listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]],
+    dataset_config: DatasetConfig,
+) -> list[str]:
+    """The shared run-level ``include`` names that no dataset solves yet and this one may have."""
+    ((dataset, listed),) = [entry[1:] for entry in listings if entry[0] is dataset_config]
+    _, exclude = config.effective_filters(dataset_config)
+    solved, _ = _shared_names_found(config, listings)
+    not_wanted = solved | {problem.name for problem in listed} | set(exclude)
+    return [
+        name
+        for name in config.include
+        if name not in not_wanted
+        and _may_have_problem(dataset, listed, name)
+    ]
+
+
+def _shared_names_found(
+    config: RunConfig, listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]]
+) -> tuple[set[str], set[str]]:
+    """The names that the datasets sharing the run-level ``include`` solve, and
+    those they have but all leave out for a ``max_size_mb``. One that a dataset
+    lists and excludes is in neither."""
+    solved: set[str] = set()
+    selected: set[str] = set()
+    for dataset_config, _, listed in listings:
+        if _shares_run_include(config, dataset_config):
+            problems = _filter_problems(listed, *config.effective_filters(dataset_config))
+            max_size_mb = dataset_config.dataset_options.get("max_size_mb")
+            selected.update(problem.name for problem in problems)
+            solved.update(problem.name for problem in filter_problem_specs_by_size(problems, max_size_mb))
+    return solved, selected - solved
+
+
+def _prepare_shared_include(
+    config: RunConfig, listings: list[tuple[DatasetConfig, Any, list[ProblemSpec]]]
+) -> list[str]:
+    """Prepare the names of a run-level ``include`` that several datasets share.
+
+    A dataset that downloads its problems cannot tell which names are its
+    own, so each name is asked of the datasets that may have it in turn, until
+    one has it to solve (``listings`` is updated). A failure is an error only
+    for a name none of them provides. Those for a name left out for its size,
+    which gets a warning wherever it is not found elsewhere, are returned."""
+    failures: dict[str, list[str]] = {}
+    for position, (dataset_config, dataset, _) in enumerate(listings):
+        if not _shares_run_include(config, dataset_config) or not hasattr(dataset, "prepare_data"):
+            continue
+        for name in _shared_names_missing(config, listings, dataset_config):
+            try:
+                _call_prepare_data(dataset, dataset_config, [name])
+            except RuntimeError as exc:
+                failures.setdefault(name, []).append(str(exc))
+        listings[position] = (dataset_config, dataset, list(dataset.list_problems()))
+    solved, too_large = _shared_names_found(config, listings)
+    names = [name for name in failures if name not in solved | too_large]
+    if not names:
+        return [error for name in failures if name in too_large for error in failures[name]]
+    errors = [error for name in names for error in failures[name]]
+    for dataset_config, dataset, problems in listings:
+        # One of them may have the file and leave it out: that, not another's
+        # failed download, is then what is wrong.
+        if _shares_run_include(config, dataset_config) and (
+            files := unlisted_files(dataset, names, problems)
+        ):
+            errors.append(unlisted_files_message(f"Dataset {dataset_config.id!r}", files))
+    raise RuntimeError("\n".join(errors))
 
 
 def _may_have_problem(dataset: Any, listed: list[ProblemSpec], name: str) -> bool:
@@ -619,6 +737,26 @@ def _check_filter_names(
             )
         if unmatched_subset and listed:
             add_missing(dataset_config, dataset, unmatched_subset, set())
+        # Names of the subset that are neither listed nor missing: the
+        # dataset leaves their files out.
+        left_out = unlisted_files(
+            dataset,
+            [
+                name
+                for name in subset_selection(dataset_config)[0] or ()
+                if name not in (requested or ())
+                and (not include or name in include)
+                and name not in exclude
+            ],
+            listed,
+        )
+        if left_out and listed:
+            warnings.append(
+                (
+                    unlisted_files_message(f"Dataset {dataset_config.id!r}", left_out),
+                    {"dataset": dataset_config.id, "problems": list(left_out)},
+                )
+            )
         if dataset_config.include:
             unmatched = [name for name in dataset_config.include if name not in known]
             typos = [name for name in unmatched if not _may_have_problem(dataset, listed, name)]
@@ -693,8 +831,20 @@ def _check_filter_names(
                     )
                 )
     errors = []
+    listed_by_id = {str(dataset_config.id): listed for dataset_config, _, listed in listings}
     for dataset_config, dataset, names, suggested in missing.values():
-        if getattr(dataset, "automatic_download", False):
+        downloads = getattr(dataset, "automatic_download", False)
+        files = unlisted_files(dataset, names, listed_by_id[str(dataset_config.id)])
+        if files:
+            message = unlisted_files_message(f"Dataset {dataset_config.id!r}", files)
+            if downloads:
+                errors.append(message)
+            else:
+                warnings.append((message, {"dataset": dataset_config.id, "problems": list(files)}))
+            names = [name for name in names if name not in files]
+            if not names:
+                continue
+        if downloads:
             errors.append(
                 _missing_problems_message(
                     dataset_config,
@@ -793,12 +943,11 @@ def _prepare_advice(
     repo_root: Path,
 ) -> str:
     """How to prepare ``names`` for this dataset, or nothing if it has no way."""
+    command = data_prepare_command(dataset_config, problem_names=names, repo_root=repo_root)
     if getattr(dataset, "automatic_download", False):
-        command = data_prepare_command(dataset_config, problem_names=names, repo_root=repo_root)
         return f" Prepare them with `{command}`, or rerun with --prepare-data."
-    prepare_command = getattr(dataset, "prepare_command", None)
-    if prepare_command:
-        return f" Dataset {dataset_config.id!r} is prepared with `{prepare_command}`."
+    if getattr(dataset, "prepare_command", None):
+        return f" Dataset {dataset_config.id!r} is prepared with `{command}`."
     return ""
 
 
@@ -1002,6 +1151,16 @@ def _prepare_data(dataset: Any, config: RunConfig, dataset_config: DatasetConfig
         problem_names = [name for name in problem_names if name not in listed and name not in exclude]
         if not problem_names:
             return
+    _call_prepare_data(dataset, dataset_config, problem_names, all_problems=all_problems)
+
+
+def _call_prepare_data(
+    dataset: Any,
+    dataset_config: DatasetConfig,
+    problem_names: list[str] | None,
+    *,
+    all_problems: bool = False,
+) -> None:
     try:
         dataset.prepare_data(problem_names=problem_names, all_problems=all_problems)
     except Exception as exc:
@@ -1034,12 +1193,13 @@ def _run_tasks_in_parallel(
     """
     prefix = f"bench-pool-{next(_POOL_IDS)}"
     executor = ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix=prefix)
-    futures = [
-        executor.submit(run_task, dataset_config, problem, solver_config)
-        for dataset_config, problem, solver_config in tasks
-    ]
+    futures: list[Future] = []
     written: set[Future] = set()
     try:
+        # Inside the try: an interrupt while the solves are being queued
+        # stops the ones already queued too.
+        for task in tasks:
+            futures.append(executor.submit(run_task, *task))
         for future in as_completed(futures):
             result = future.result()
             if result is None or (discard_result is not None and discard_result(result)):
@@ -1311,7 +1471,7 @@ def _run_one(
         dataset_config.id, problem.name, solver_config.id
     )
     resume_signature = solve_signature(config, dataset_config, solver_config)
-    payload = {
+    payload: dict[str, Any] = {
         "run_id": store.run_id,
         "dataset": dataset_config.id,
         "dataset_name": dataset_config.name,
@@ -1348,6 +1508,7 @@ def _run_one(
         else None
     )
     subprocess_timeout = _subprocess_timeout(time_limit)
+    payload["kill_after_seconds"] = subprocess_timeout
     # -P: the working directory (the data root) is not put on sys.path; the
     # worker imports this harness through harness_pythonpath().
     cmd = [
@@ -1363,12 +1524,16 @@ def _run_one(
     # The worker writes here whether it applied run.worker_memory_limit_mb
     # (core/memory_limit.py); every row of the solve records it.
     memory_limit_state = artifacts_dir / memory_limit.STATE_FILE
+    worker_result_path = artifacts_dir / "worker_result.json"
 
     def launch():
         atomic_write_text(payload_path, json.dumps(payload, indent=2, default=str))
         warmup_state.unlink(missing_ok=True)
         solve_state.unlink(missing_ok=True)
         memory_limit_state.unlink(missing_ok=True)
+        # An earlier attempt whose result never became a row leaves its file;
+        # from here on the file is there only if this worker wrote it.
+        worker_result_path.unlink(missing_ok=True)
         _emit_progress(stream_output, f"starting {problem.name} with {solver_config.id}")
         launched_at = time.time()
         return _run_subprocess(
@@ -1382,7 +1547,6 @@ def _run_one(
             extra_time=lambda: solve_start.seconds_before(solve_state, launched_at, subprocess_timeout),
         )
 
-    worker_result_path = artifacts_dir / "worker_result.json"
     completed = launch()
     warmup_failure = (
         _warmup_failure(completed, warmup_state, worker_result_path) if config.warmup else None
@@ -1431,9 +1595,38 @@ def _run_one(
             metadata["warmup"] = warmup.off_record()
         return with_memory_limit(metadata)
 
+    if worker_result_path.exists():
+        # The worker's last act, in one step: the solve finished and its
+        # result is whole, however the process ended after it (a library that
+        # crashes or hangs at interpreter exit). Whether it was in time is
+        # _apply_time_limit's to say.
+        result = _load_worker_result(
+            worker_result_path,
+            store=store,
+            dataset_config=dataset_config,
+            problem=problem,
+            solver_config=solver_config,
+            artifacts_dir=artifacts_dir,
+            environment_id=environment_id,
+            environment_metadata=environment_metadata,
+            resume_signature=resume_signature,
+        )
+        with_memory_limit(result.metadata)
+        _apply_time_limit(result, time_limit)
+        unclean_exit = _unclean_exit(completed)
+        if unclean_exit is not None:
+            result.info = {**(result.info or {}), "unclean_exit": unclean_exit}
+        _emit_progress(
+            stream_output,
+            f"finished {problem.name} with {solver_config.id}: {result.status}"
+            + _solver_error_reason(result)
+            + (f"; after its result: {unclean_exit}" if unclean_exit is not None else ""),
+        )
+        return result
     if completed.timed_out:
         _emit_progress(stream_output, f"timeout {problem.name} with {solver_config.id}")
         extra = getattr(completed, "extra_seconds", 0.0)
+        in_residuals = solve_start.residuals_noted(solve_state)
         return ProblemResult(
             run_id=store.run_id,
             dataset=dataset_config.id,
@@ -1451,31 +1644,13 @@ def _run_one(
                 + (f" plus the {extra:g} s before its solve started" if extra else "")
                 if subprocess_timeout is not None and time_limit is not None
                 else "Worker killed after the subprocess timeout"
-            ),
+            )
+            + ("; the harness was computing residuals" if in_residuals else ""),
             artifact_dir=str(artifacts_dir),
             metadata=metadata_with_warmup(),
+            info={"killed_in_residuals": True} if in_residuals else {},
         )
 
-    if completed.returncode == 0 and worker_result_path.exists():
-        result = _load_worker_result(
-            worker_result_path,
-            store=store,
-            dataset_config=dataset_config,
-            problem=problem,
-            solver_config=solver_config,
-            artifacts_dir=artifacts_dir,
-            environment_id=environment_id,
-            environment_metadata=environment_metadata,
-            resume_signature=resume_signature,
-        )
-        with_memory_limit(result.metadata)
-        _apply_time_limit(result, time_limit)
-        _emit_progress(
-            stream_output,
-            f"finished {problem.name} with {solver_config.id}: {result.status}"
-            + _solver_error_reason(result),
-        )
-        return result
     if not _WORKERS.aborting():
         # A worker the runner killed itself while stopping is not an error
         # of its own, and its result is not recorded.
@@ -1521,7 +1696,7 @@ def _warmup_failure(completed, warmup_state: Path, worker_result_path: Path) -> 
     The worker's state file (core/warmup.py) says whether the warm-up was
     still running and in which part.
     """
-    if not completed.timed_out and completed.returncode == 0 and worker_result_path.exists():
+    if worker_result_path.exists():
         return None
     state = warmup.read_state(warmup_state)
     if state is None or state.get("state") != warmup.RUNNING:
@@ -1539,6 +1714,15 @@ def _warmup_failure(completed, warmup_state: Path, worker_result_path: Path) -> 
 _CONCLUSIVE_STATUSES = frozenset(
     {status.OPTIMAL, status.OPTIMAL_INACCURATE, *status.ANY_INFEASIBLE}
 )
+
+
+def _unclean_exit(completed) -> str | None:
+    """How the process of a worker that had written its result ended, if not normally."""
+    if completed.timed_out:
+        return "Worker still exiting at its deadline, and killed"
+    if completed.returncode:
+        return _worker_exit_message(completed.returncode, None)
+    return None
 
 
 def _worker_exit_message(returncode: int | None, stderr: str | None) -> str:
@@ -1597,10 +1781,11 @@ def _apply_time_limit(result: ProblemResult, time_limit: float | None) -> None:
 
     Every such result gets ``info["exceeded_time_limit"]``, whatever its
     status, so that the KKT verification (analysis/verify.py, which promotes
-    passing limit stops) does not count its point as solved. A conclusive status is recorded as time_limit, with the
-    solver's own status in ``info["status_before_timeout"]``; it loses its
-    objective (reported only for optimal and optimal_inaccurate rows), which
-    is kept in ``info["objective_before_timeout"]``. Other statuses are kept.
+    limit and failed stops whose point passes) does not count its point as
+    solved. A conclusive status is recorded as time_limit, with the solver's
+    own status in ``info["status_before_timeout"]``; it loses its objective
+    (reported only for optimal and optimal_inaccurate rows), which is kept in
+    ``info["objective_before_timeout"]``. Other statuses are kept.
     """
     if (
         time_limit is None
@@ -2188,25 +2373,18 @@ def _missing_data_run_message(
     all_problems: bool,
     repo_root: Path,
     automatic_download: bool,
+    preparable: bool,
     prepare_data_command: str | None,
 ) -> str:
     lines = [
         f"Dataset {dataset_config.id!r} ({dataset_config.name!r}) has no local data.",
         status_message,
     ]
+    command = data_prepare_command(
+        dataset_config, problem_names=problem_names, all_problems=all_problems, repo_root=repo_root
+    )
     if automatic_download:
-        lines.extend(
-            [
-                "Prepare the requested dataset data with:",
-                "  "
-                + data_prepare_command(
-                    dataset_config,
-                    problem_names=problem_names,
-                    all_problems=all_problems,
-                    repo_root=repo_root,
-                ),
-            ]
-        )
+        lines.extend(["Prepare the requested dataset data with:", f"  {command}"])
         if prepare_data_command:
             lines.extend(
                 [
@@ -2214,6 +2392,8 @@ def _missing_data_run_message(
                     f"  {prepare_data_command}",
                 ]
             )
+    elif preparable:
+        lines.append(f"`{command}` prepares it, or says what it needs.")
     else:
         lines.append("This dataset does not have an automatic download command.")
     return "\n".join(lines)
@@ -2255,9 +2435,10 @@ def refuse_to_change_warmup(
 ) -> None:
     """Raise if ``run_dir`` has rows recorded with the other ``run.warmup``.
 
-    A resume keeps the rows already recorded, and ``run.warmup`` is not in
-    the resume signature (like ``parallelism``, it changes what the times
-    include, not the solve), so resuming with the switch changed would mix
+    A run into the directory keeps the rows already recorded (a resume those
+    of its own solvers, ``resume: false`` those of others), and ``run.warmup``
+    is not in the resume signature (like ``parallelism``, it changes what the
+    times include, not the solve), so running with the switch changed would mix
     rows timed with and without the warm-up, which time different things.
     The setting the rows were recorded with is the previous manifest's (one
     written before the warm-up existed has no ``warmup``: its rows are cold)
@@ -2294,10 +2475,47 @@ def refuse_to_change_warmup(
             f"{str(other.pop()).lower()}"
             + (" (its manifest predates the warm-up)" if isinstance(manifest_config, dict)
                and "warmup" not in manifest_config else "")
-            + f", and this run has run.warmup: {str(config.warmup).lower()}. Resuming would put rows "
-            "timed with and without the warm-up in one run, which time different things. Resume "
-            "with the same run.warmup, or use a new --run-dir."
+            + f", and this run has run.warmup: {str(config.warmup).lower()}. It would put rows "
+            "timed with and without the warm-up in one directory, which time different things. "
+            "Use the same run.warmup, or a new --run-dir."
         )
+
+
+def _warn_about_rows_of_other_settings(
+    store: ResultStore,
+    tasks: list[tuple[DatasetConfig, ProblemSpec, SolverConfig]],
+    stream_output: bool,
+) -> None:
+    """Warn about results solved under other settings that nothing replaces.
+
+    A superseded row leaves results.jsonl once its solve has a new result.
+    When the config also stopped selecting the problem there is none: the row
+    is kept, and counts next to the new ones under the same solver id.
+    """
+    planned = {(dataset.id, problem.name, solver.id) for dataset, problem, solver in tasks}
+    left = sorted(store.superseded_keys() - planned)
+    if not left:
+        return
+    solver_ids = sorted({solver_id for _, _, solver_id in left})
+    message = (
+        f"{len(left)} result(s) of {_quoted(solver_ids)} were solved under other settings, and "
+        "this config does not select their problems, so nothing replaces them: reports count "
+        "them together with the new ones. Select the problems again, or give the new settings "
+        "a new solver id."
+    )
+    store.append_event(
+        "warning",
+        message,
+        solver_ids=solver_ids,
+        results=[
+            {"dataset": dataset, "problem": problem, "solver_id": solver_id}
+            for dataset, problem, solver_id in left
+        ],
+    )
+    named = ", ".join(f"{dataset}/{problem}" for dataset, problem, _ in left[:5])
+    _emit_progress(
+        stream_output, f"warning: {message} ({named}{', ...' if len(left) > 5 else ''})"
+    )
 
 
 def _already_done(

@@ -17,6 +17,9 @@ Gurobi computes none for QPs, so a QP claim has no certificate
 a real Gurobi here (no licence on the development machine); the conversion
 follows Gurobi's reference manual and is pinned by the fake in
 ``tests/test_commercial_adapters_fake.py``.
+
+The rows a loader declares to be bounds on variables become ``LB`` and ``UB``
+(``qp_split.split_variable_bounds``).
 """
 
 from __future__ import annotations
@@ -29,7 +32,6 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
-from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import QP, ProblemData
 from solver_benchmarks.core.result import SolverResult
@@ -42,7 +44,6 @@ from .base import (
     SolverConfigError,
     SolverUnavailable,
     coerce_int_setting,
-    finite_point,
     loosest_tolerance,
     module_available,
     pop_max_iter,
@@ -54,7 +55,15 @@ from .base import (
     solver_import_failed,
     threads_or_default,
 )
-from .qp_split import normalize_qp_bounds, qp_certificate_kkt
+from .qp_split import (
+    VariableBounds,
+    bounded_solution_kkt,
+    normalize_qp_bounds,
+    qp_certificate_kkt,
+    remaining_bound_dual,
+    split_variable_bounds,
+    with_bound_duals,
+)
 
 # Gurobi's documented defaults (parameter names are case-insensitive): primal
 # and dual feasibility, and the barrier's relative gap. Not checked here
@@ -106,10 +115,13 @@ class GurobiSolverAdapter(SolverAdapter):
         p_mat = sp.coo_matrix(qp["P"])
         a_mat = sp.csr_matrix(qp["A"])
         n = int(qp.get("n", int(q.shape[0])))
-        m = int(qp.get("m", a_mat.shape[0]))
         l, u = normalize_qp_bounds(qp["l"], qp["u"])
         lower = np.where(np.isneginf(l), -grb.GRB.INFINITY, l)
         upper = np.where(np.isposinf(u), grb.GRB.INFINITY, u)
+        # Gurobi's manual does not say what a crossed pair of bounds does.
+        bounds = split_variable_bounds(qp, crossed=False)
+        x_lower = np.where(np.isneginf(bounds.lower), -grb.GRB.INFINITY, bounds.lower)
+        x_upper = np.where(np.isposinf(bounds.upper), grb.GRB.INFINITY, bounds.upper)
 
         env = _create_environment(grb)
         try:
@@ -117,15 +129,12 @@ class GurobiSolverAdapter(SolverAdapter):
             try:
                 translated, threads, inf_unbd_info, time_limit = _configure_gurobi(model, self.settings, grb)
 
-                variables = [
-                    model.addVar(lb=-grb.GRB.INFINITY, ub=grb.GRB.INFINITY)
-                    for _ in range(n)
-                ]
+                variables = [model.addVar(lb=float(x_lower[j]), ub=float(x_upper[j])) for j in range(n)]
                 model.update()
 
                 constraints = []
                 constraint_rows = []
-                for row in range(m):
+                for row in np.flatnonzero(bounds.general).tolist():
                     start, end = a_mat.indptr[row], a_mat.indptr[row + 1]
                     expr = grb.LinExpr(
                         a_mat.data[start:end],
@@ -164,7 +173,10 @@ class GurobiSolverAdapter(SolverAdapter):
                     return SolverResult(
                         status=status.SOLVER_ERROR,
                         run_time_seconds=time.perf_counter() - start,
-                        info={"raw_status": "error", "error": str(exc), "threads": threads},
+                        info={
+                            "raw_status": "error", "error": str(exc), "threads": threads,
+                            "variable_bounds": int(bounds.rows.size),
+                        },
                     )
                 elapsed = time.perf_counter() - start
 
@@ -172,12 +184,13 @@ class GurobiSolverAdapter(SolverAdapter):
                 kkt_dict = None
                 certificate_info: dict = {}
                 if mapped in status.ANY_FEASIBLE:
-                    kkt_dict = _solution_kkt(
-                        model, grb, qp, variables, constraints, constraint_rows
-                    )
+                    if not _is_local_optimum(model.Status, grb):
+                        kkt_dict = _solution_kkt(
+                            model, grb, qp, variables, constraints, constraint_rows, bounds
+                        )
                 elif mapped in _CERTIFICATE_ATTRIBUTES:
                     kkt_dict, unavailable = _certificate_kkt(
-                        model, grb, qp, mapped, variables, constraints, constraint_rows
+                        model, grb, qp, mapped, variables, constraints, constraint_rows, bounds
                     )
                     if unavailable is not None:
                         certificate_info["certificate_unavailable"] = unavailable
@@ -198,6 +211,7 @@ class GurobiSolverAdapter(SolverAdapter):
                         "raw_status_code": int(model.Status),
                         "threads": threads,
                         "inf_unbd_info": inf_unbd_info,
+                        "variable_bounds": int(bounds.rows.size),
                         "solver": "gurobi",
                         "version": ".".join(str(part) for part in grb.gurobi.version()),
                         "solver_reported_runtime": _maybe_float(
@@ -257,7 +271,15 @@ def _create_environment(grb):
     })
 
 
-def _solution_kkt(model, grb, qp, variables, constraints, constraint_rows):
+def _is_local_optimum(raw_status: int, grb) -> bool:
+    """Whether Gurobi stopped at a local optimum of a non-convex model (newer
+    releases, when asked for one), which is not an answer: it passes a KKT
+    check without being optimal."""
+    local = getattr(grb.GRB, "LOCALLY_OPTIMAL", None)
+    return local is not None and raw_status == local
+
+
+def _solution_kkt(model, grb, qp, variables, constraints, constraint_rows, bounds: VariableBounds):
     # Read original variables only: addRange introduces extra slack variables.
     # An early barrier stop can expose BarX/BarPi without a final X/Pi pair.
     for primal_attr, dual_attr in (("X", "Pi"), ("BarX", "BarPi")):
@@ -266,12 +288,11 @@ def _solution_kkt(model, grb, qp, variables, constraints, constraint_rows):
             duals = np.asarray(model.getAttr(dual_attr, constraints), dtype=float)
         except grb.GurobiError:
             continue
-        y = np.zeros(qp["A"].shape[0])
+        row_duals = np.zeros(qp["A"].shape[0])
         # Gurobi's row multipliers have the opposite sign to our convention.
-        y[constraint_rows] = -duals
-        if not finite_point(x, y):
-            return None
-        return kkt.qp_residuals(qp["P"], qp["q"], qp["A"], qp["l"], qp["u"], x, y)
+        row_duals[constraint_rows] = -duals
+        # Not Gurobi's ``RC``, which BarX has none of: it is what the rows leave.
+        return bounded_solution_kkt(qp, x, row_duals, bounds, remaining_bound_dual(qp, row_duals, x))
     return None
 
 
@@ -283,7 +304,7 @@ _CERTIFICATE_ATTRIBUTES = {
 }
 
 
-def _certificate_kkt(model, grb, qp, mapped, variables, constraints, constraint_rows):
+def _certificate_kkt(model, grb, qp, mapped, variables, constraints, constraint_rows, bounds: VariableBounds):
     """The certificate check of an infeasibility claim, and why there is none.
 
     Returns ``(kkt_record, unavailable)``. ``FarkasDual`` (one value per
@@ -293,7 +314,10 @@ def _certificate_kkt(model, grb, qp, mapped, variables, constraints, constraint_
     bound is used): unlike ``Pi``, it is not negated. A range row is an
     equality with a bounded slack inside Gurobi, so its ``λ`` takes either
     sign and pairs with the bound it uses, as in the harness's support
-    ``u'y⁺ − l'y⁻``. Rows the adapter left out (free) get zero. ``UnbdRay``
+    ``u'y⁺ − l'y⁻``. Rows the adapter left out (free) get zero. Gurobi's
+    proof then takes each variable at the bound that ``λ'A`` favours, its
+    upper where the entry is negative and its lower where it is positive, so
+    the bounds' multipliers are ``-λ'A``. ``UnbdRay``
     is a direction that keeps every feasible point feasible and improves the
     objective, the harness's ray as it is. Gurobi computes either only for
     LPs, with ``InfUnbdInfo=1`` and a simplex basis (not after barrier
@@ -313,8 +337,9 @@ def _certificate_kkt(model, grb, qp, mapped, variables, constraints, constraint_
         return None, f"{attribute} has {values.size} entries for {len(objects)}"
     farkas = ray = None
     if mapped == status.PRIMAL_INFEASIBLE:
-        farkas = np.zeros(qp["A"].shape[0])
-        farkas[constraint_rows] = values
+        row_farkas = np.zeros(qp["A"].shape[0])
+        row_farkas[constraint_rows] = values
+        farkas = with_bound_duals(row_farkas, bounds, remaining_bound_dual(qp, row_farkas))
     else:
         ray = values
     lower, upper = normalize_qp_bounds(qp["l"], qp["u"])

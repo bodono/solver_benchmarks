@@ -301,10 +301,10 @@ def test_weight_the_data_does_not_allow_is_not_used():
     assert record["cert_proof"] is False
 
 
-def test_bounds_of_1e18_or_more_count_for_the_dual_proof_and_not_for_the_primal_one():
+def test_bounds_between_1e18_and_1e19_count_for_the_dual_proof_and_not_for_the_primal_one():
     """The residuals read bounds of kkt._INF_BOUND (1e18) or more as absent;
-    a solver may hold a row to one (HiGHS keeps bounds below 1e20). Each
-    proof takes the reading that is safe for it."""
+    the solvers are given those below 1e19. Each proof takes the reading that
+    is safe for it."""
     # min -x with x <= 5e18 is bounded: the direction 1 is not a proof.
     assert _dual(None, [-1], [[1]], [-INF], [5e18], [1])["cert_proof"] is False
     assert _dual(None, [-1], [[1]], [-INF], [INF], [1])["cert_proof"] is True
@@ -315,6 +315,17 @@ def test_bounds_of_1e18_or_more_count_for_the_dual_proof_and_not_for_the_primal_
 
 
 # --- dual (unboundedness) certificates ------------------------------------------
+
+
+@pytest.mark.parametrize("absent", [INF, 1e20, 9.999999999999998e19])
+def test_the_datasets_infinity_sentinel_is_an_absent_bound_for_the_dual_proof(absent):
+    # min -x1 s.t. x1 - x2 <= 1, x >= 0, with the absent sides written as the
+    # readers write them: the ray (1, 1) is a proof either way.
+    record = _dual(None, [-1, 0], [[1, -1], [1, 0], [0, 1]], [-absent, 0, 0], [1, absent, absent], [1, 1])
+    assert record["cert_res"] == 0.0
+    assert record["cert_proof"] is True
+    # A huge bound on the wrong side is data (an infeasible demand), not infinity.
+    assert _dual(None, [-1], [[1]], [-INF], [-1e20], [1])["cert_proof"] is False
 
 
 def test_a_ray_of_an_unbounded_lp_is_a_proof():

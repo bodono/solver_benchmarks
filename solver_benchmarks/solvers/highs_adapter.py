@@ -19,7 +19,6 @@ from pathlib import Path
 import numpy as np
 import scipy.sparse as sp
 
-from solver_benchmarks.analysis import kkt
 from solver_benchmarks.core import status
 from solver_benchmarks.core.problem import QP, ProblemData
 from solver_benchmarks.core.result import SolverResult
@@ -33,7 +32,6 @@ from .base import (
     ToleranceUnknown,
     coerce_int_setting,
     coerce_tolerance,
-    finite_point,
     loosest_tolerance,
     module_available,
     pop_max_iter,
@@ -45,7 +43,15 @@ from .base import (
     solver_import_failed,
     threads_or_default,
 )
-from .qp_split import free_row_mask, normalize_qp_bounds, qp_certificate_kkt
+from .qp_split import (
+    bounded_solution_kkt,
+    free_row_mask,
+    normalize_qp_bounds,
+    qp_certificate_kkt,
+    remaining_bound_dual,
+    split_variable_bounds,
+    with_bound_duals,
+)
 
 # HiGHS's feasibility and optimality tolerances (checked on highspy 1.15.1).
 HIGHS_DEFAULT_TOLERANCES = {
@@ -137,6 +143,14 @@ class HighsSolverAdapter(SolverAdapter):
         l, u = normalize_qp_bounds(qp["l"], qp["u"])
         n = int(qp.get("n", int(q.shape[0])))
         m = int(qp.get("m", a.shape[0]))
+        bounds = split_variable_bounds(qp)
+        # Free rows can trigger heap corruption in HiPO 1.15.1.
+        free = free_row_mask(l, u)
+        keep = bounds.general & ~free
+        if bounds.rows.size and not p.count_nonzero() and not a[keep].count_nonzero():
+            # HiGHS gives no ray for an LP whose rows have no entry.
+            bounds = split_variable_bounds({**qp, "variable_bounds": None})
+            keep = ~free
 
         solver = highspy.Highs()
         settings = settings_with_defaults(self.settings)
@@ -149,8 +163,8 @@ class HighsSolverAdapter(SolverAdapter):
         build["addCols"] = solver.addCols(
             n,
             q,
-            np.full(n, -inf),
-            np.full(n, inf),
+            np.where(np.isneginf(bounds.lower), -inf, bounds.lower),
+            np.where(np.isposinf(bounds.upper), inf, bounds.upper),
             0,
             np.zeros(n + 1, dtype=np.int32),
             np.array([], dtype=np.int32),
@@ -158,8 +172,6 @@ class HighsSolverAdapter(SolverAdapter):
         )
         row_lower = np.where(np.isneginf(l), -inf, l)
         row_upper = np.where(np.isposinf(u), inf, u)
-        # Free rows can trigger heap corruption in HiPO 1.15.1.
-        keep = ~free_row_mask(l, u)
         a_highs = a[keep]
         build["addRows"] = solver.addRows(
             a_highs.shape[0],
@@ -192,6 +204,7 @@ class HighsSolverAdapter(SolverAdapter):
                     "raw_status": "error",
                     "error": f"HiGHS rejected the model in {', '.join(rejected)} (see its log)",
                     "threads": threads,
+                    "variable_bounds": int(bounds.rows.size),
                     **({"settings_translated": translated} if translated else {}),
                 },
             )
@@ -206,6 +219,10 @@ class HighsSolverAdapter(SolverAdapter):
         certificate_start = time.perf_counter()
         farkas, ray, unavailable = _highs_certificate(solver, mapped, n, keep)
         certificate_seconds = time.perf_counter() - certificate_start
+        if farkas is not None:
+            # The ray covers the rows alone; what they leave of A'y = 0 is the
+            # variables' bounds' part.
+            farkas = with_bound_duals(farkas, bounds, remaining_bound_dual(qp, farkas))
         y = None
         if solution.dual_valid:
             y = np.zeros(m)
@@ -213,8 +230,8 @@ class HighsSolverAdapter(SolverAdapter):
         x = np.asarray(solution.col_value, dtype=float) if solution.value_valid else None
         kkt_dict = None
         if mapped in status.ANY_FEASIBLE:
-            if finite_point(x, y):
-                kkt_dict = kkt.qp_residuals(p, q, a, l, u, x, y)
+            bound_dual = -np.asarray(solution.col_dual, dtype=float) if y is not None else None
+            kkt_dict = bounded_solution_kkt(qp, x, y, bounds, bound_dual)
         else:
             kkt_dict = qp_certificate_kkt(mapped, p, q, a, l, u, farkas=farkas, ray=ray)
         certificate_info: dict = {}
@@ -246,6 +263,7 @@ class HighsSolverAdapter(SolverAdapter):
                 "objective_function_value": getattr(info, "objective_function_value", None),
                 "version": solver.version(),
                 "threads": threads,
+                "variable_bounds": int(bounds.rows.size),
                 **certificate_info,
                 **({"settings_translated": translated} if translated else {}),
             },
@@ -265,8 +283,9 @@ _RAY_GETTERS = {
 def _highs_certificate(solver, mapped: str, n: int, keep):
     """HiGHS's certificate for an infeasibility claim, as ``(farkas, ray, unavailable)``.
 
-    ``farkas`` is the dual ray over the original rows (zero on the free rows
-    the adapter leaves out) in the harness's dual sign: HiGHS's dual ray has
+    ``farkas`` is the dual ray over the original rows (zero on the rows the
+    adapter leaves out, the free ones and those passed as variable bounds,
+    whose part the caller adds) in the harness's dual sign: HiGHS's dual ray has
     the sign of its row duals, which the adapter negates for solutions too
     (checked on highspy 1.15.1: ``x1 + x2 <= 1, x1 >= 1, x2 >= 1`` gives
     ``[-1, 1, 1]``). ``ray`` is the primal ray, which needs no conversion.
@@ -276,16 +295,16 @@ def _highs_certificate(solver, mapped: str, n: int, keep):
     proved the claim; when that solve was of the presolved LP (the ray is not
     carried through postsolve), ``getDualRay`` / ``getPrimalRay`` solve the
     original LP again without presolve to find one, which can take as long
-    as a solve (NETLIB gosh: about 0.01 s to the claim, 3 to 7 s to the
+    as a solve (NETLIB gosh: about 0.01 s to the claim, 0.16 s to the
     ray). The caller records that time as ``info.certificate_seconds`` and
     counts it in the run time when a certificate is recorded; HiGHS's
     ``time_limit`` covers it, since it bounds all runs of one ``Highs``
     object. That is the solver setting: ``run.timeout_seconds`` is not
     passed to the solver, so without the setting the search has no limit,
-    and a worker killed at the timeout loses the claim with it. An unbounded QP gets no ray, and nor do NETLIB cplex2, klein1 and
-    qual (the re-solve ends with status Unknown); with highspy 1.15.1 neither
-    does a claim made by interior point or PDLP (``solver: ipm`` / ``pdlp``),
-    whose re-solve uses the same algorithm, while 1.16.0 gives one. Those
+    and a worker killed at the timeout loses the claim with it. An unbounded
+    QP gets no ray; with highspy 1.15.1 neither does a claim made by interior
+    point or PDLP (``solver: ipm`` / ``pdlp``), whose re-solve uses the same
+    algorithm, while 1.16.0 gives one. Those
     claims have no certificate to check. The claim is already made when the
     ray is asked for, so any failure to get one (an error HiGHS raises, a ray
     of the wrong size or not finite) leaves the claim without a certificate

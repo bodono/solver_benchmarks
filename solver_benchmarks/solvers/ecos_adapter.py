@@ -36,6 +36,15 @@ actual ``½ x'Px + q'x`` as the objective rather than the surrogate
 but reporting the actual avoids drift when comparing to other
 solvers).
 
+ECOS's tolerances then apply to the SOCP. Its gap bounds ``½ |Rx + z_R|²``
+(``z_R`` the multiplier of the ``Rx`` rows), so at a gap of 1e-8 ``-R'z_R``
+and ``Px`` can differ by 1e-4 or so. The KKT residuals therefore take
+``z_R``, not ``x``, as the QP's dual point for the quadratic term
+(``quad_dual`` in ``kkt.qp_residuals``), which proves a solution just as
+well. Of the 59 smallest Maros-Meszaros QPs with a quadratic term ECOS claims
+49 at its defaults, and 35 of those pass the verification; with ``x`` in its
+place 5 did.
+
 ECOS' native data form is::
 
     minimize   c' x
@@ -260,7 +269,11 @@ class ECOSSolverAdapter(SolverAdapter):
                 objective = None
         else:
             objective = _maybe_float(info.get("pcost"))
-        kkt_dict = _compute_kkt(problem, mapped, raw, cone_dict, socp_state=socp_state)
+        # The exit flag says what the vectors are: at max_iters they may be a
+        # "close to" certificate, and ECOS_FATAL is a failure before the first
+        # iteration, which leaves no iterate.
+        returned = None if _exit_flag(info) == _ECOS_FATAL else _map_ecos_status(info)
+        kkt_dict = _compute_kkt(problem, returned, raw, cone_dict, socp_state=socp_state)
 
         return SolverResult(
             status=mapped,
@@ -392,6 +405,7 @@ def _qp_to_ecos_via_socp(qp: dict):
 
     socp_state = {
         "n_x": n,
+        "r_factor": r_factor,
         "z_count": z_count,
         "n_lin": int(a_ineq_full.shape[0]),
     }
@@ -579,17 +593,13 @@ def _dense_psd_square_root(p_sym: np.ndarray, *, scale: float = 0.0) -> np.ndarr
 
 def _strip_socp_aux_from_solution(raw: dict, n_x: int) -> dict:
     """Drop the trailing ``t`` from ``raw['x']`` so the post-solve
-    code (KKT, dual reconstruction) sees only the original-x. The
-    SOC dual ``z`` and slack ``s`` blocks are also trimmed: KKT for
-    the original QP only cares about the linear (NN cone) duals.
+    code (KKT, dual reconstruction) sees only the original-x.
+    ``_compute_kkt`` splits ``z`` and ``s``, whose SOC block came from the
+    reformulation too.
     """
     new_raw = dict(raw)
     if raw.get("x") is not None:
         new_raw["x"] = np.asarray(raw["x"], dtype=float)[:n_x]
-    # Keep y (eq dual) as-is; trim z and s to the linear block only,
-    # discarding the SOC block that came from the SOCP reformulation.
-    # The linear block size lives at ``cone_dict["l"]`` but we don't
-    # have it here; the solver-side ``raw`` is rebuilt by the caller.
     return new_raw
 
 
@@ -768,7 +778,8 @@ def translate_settings(settings: dict) -> dict:
 # ECOS's iteration cap when ``max_iters`` is not given.
 _ECOS_DEFAULT_MAX_ITERS = 100
 
-_ECOS_EXIT_FLAG_MAP = {
+_ECOS_FATAL = -7
+_ECOS_EXIT_FLAG_MAP: dict[int | None, str] = {
     0: status.OPTIMAL,                  # ECOS_OPTIMAL
     1: status.PRIMAL_INFEASIBLE,        # ECOS_PINF
     2: status.DUAL_INFEASIBLE,          # ECOS_DINF
@@ -779,7 +790,7 @@ _ECOS_EXIT_FLAG_MAP = {
     -2: status.SOLVER_ERROR,            # ECOS_NUMERICS
     -3: status.SOLVER_ERROR,            # ECOS_OUTCONE
     -4: status.SOLVER_ERROR,            # ECOS_SIGINT (interrupted)
-    -7: status.SOLVER_ERROR,            # ECOS_FATAL
+    _ECOS_FATAL: status.SOLVER_ERROR,
 }
 # "Close to" a solution or certificate: the reduced-tolerance verdicts.
 _ECOS_INACCURATE_FLAGS = frozenset({10, 11, 12})
@@ -792,18 +803,19 @@ def _map_ecos_status(info: dict, *, max_iters=None) -> str:
     ``max_iters`` is ``max_iter_reached``: ECOS stopped on its limit and
     labelled the last iterate by its reduced tolerances.
     """
-    flag = info.get("exitFlag")
-    if flag is None:
-        return status.SOLVER_ERROR
-    try:
-        flag_int = int(flag)
-    except (TypeError, ValueError):
-        return status.SOLVER_ERROR
-    if flag_int in _ECOS_INACCURATE_FLAGS and max_iters is not None:
+    flag = _exit_flag(info)
+    if flag in _ECOS_INACCURATE_FLAGS and max_iters is not None:
         iterations = _maybe_int(info.get("iter"))
         if iterations is not None and iterations >= int(max_iters):
             return status.MAX_ITER_REACHED
-    return _ECOS_EXIT_FLAG_MAP.get(flag_int, status.SOLVER_ERROR)
+    return _ECOS_EXIT_FLAG_MAP.get(flag, status.SOLVER_ERROR)
+
+
+def _exit_flag(info: dict) -> int | None:
+    try:
+        return int(info["exitFlag"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _compute_kkt(problem, mapped_status, raw, cone_dict, *, socp_state=None):
@@ -816,7 +828,11 @@ def _compute_kkt(problem, mapped_status, raw, cone_dict, *, socp_state=None):
     solves. When present, ``raw`` already has the augmented ``t``
     variable trimmed off; we trim ``z``/``s`` to the linear block
     (``cone_dict["l"]``) so the KKT helpers see the original-QP
-    layout, and we use the actual ``P`` (not zero) for residuals.
+    layout, we use the actual ``P`` (not zero) for residuals, and the
+    multiplier of ``Rx`` in the SOC block is the QP's dual point for the
+    quadratic term. ECOS's tolerances bound the residuals with that point;
+    with ``x`` in its place they are only of the order of the square root
+    of ECOS's gap.
     """
     x = raw.get("x")
     if x is None:
@@ -827,11 +843,14 @@ def _compute_kkt(problem, mapped_status, raw, cone_dict, *, socp_state=None):
     z_dual = raw.get("z")
     y_dual = raw.get("y")
     s_slack = raw.get("s")
+    quad_dual = None
     if socp_state is not None and z_dual is not None:
-        # Drop the SOC dual block (not relevant to original-QP KKT);
-        # keep only the linear block.
-        n_lin = int(socp_state.get("n_lin", 0))
-        z_dual = np.asarray(z_dual, dtype=float)[:n_lin]
+        # The linear block, then the SOC's: u, v, and the rows of Rx, whose
+        # multiplier enters the stationarity condition as -R'z.
+        n_lin = int(socp_state["n_lin"])
+        z_dual = np.asarray(z_dual, dtype=float)
+        quad_dual = (socp_state["r_factor"], -z_dual[n_lin + 2 :])
+        z_dual = z_dual[:n_lin]
     if socp_state is not None and s_slack is not None:
         n_lin = int(socp_state.get("n_lin", 0))
         s_slack = np.asarray(s_slack, dtype=float)[:n_lin]
@@ -846,7 +865,7 @@ def _compute_kkt(problem, mapped_status, raw, cone_dict, *, socp_state=None):
             # Stack equality and inequality duals back into the original
             # row order produced by qp_to_nonnegative_cone: [eq, finite_u, finite_l].
             y_full = qp_dual_in_native_order(qp, y_dual, z_dual, n_eq)
-            if not finite_point(x, y_full):
+            if not finite_point(x, y_full, *(() if quad_dual is None else quad_dual[1:])):
                 return None
             return kkt.qp_residuals(
                 qp["P"] if qp.get("P") is not None else sp.csc_matrix((x.size, x.size)),
@@ -856,6 +875,7 @@ def _compute_kkt(problem, mapped_status, raw, cone_dict, *, socp_state=None):
                 qp["u"],
                 x,
                 y_full,
+                quad_dual=quad_dual,
             )
         if mapped_status in {
             status.PRIMAL_INFEASIBLE,

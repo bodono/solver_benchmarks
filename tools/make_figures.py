@@ -6,8 +6,8 @@ without solver ids that carry no tolerance tag) are KKT-verified when they
 are loaded, as every analysis command verifies them: each claimed solution
 and certificate is checked against the harness's own KKT residuals at 10 x
 the tolerance its solver was asked for, claims with nothing to check count as
-unsolved, and inaccurate or limit stops that pass are promoted (a run written
-by ``bench kkt-verify`` is used as it recorded its verification). The 1 %
+unsolved, and inaccurate, limit or failed stops that pass are promoted (a run
+written by ``bench kkt-verify`` is used as it recorded its verification). The 1 %
 late rule (``mark_late``) is applied after verification, so a row returned
 after the limit counts as a failure whatever verification made of it.
 ``--unverified``, ``--verify-tol``, ``--reverify``, ``--allow-missing``,
@@ -42,6 +42,12 @@ its rows were checked at and what verification changed, after the late rule
 failures; ``kept`` and ``promoted`` no longer include them), plus a row per
 series shown in another tolerance's figure.
 
+A problem a solver has no row for is charged to it as a failure, never
+dropped for that solver alone. Unless the run's manifest excludes the problem
+for that solver, its shard stopped early or never had it: stderr names the
+solver and the problems, ``verification_summary.csv`` counts them
+(``missing``), and they should be solved before the figures are used.
+
 Usage:
   python tools/make_figures.py OUT_DIR qp=results/qp_merged lp=... [--tol-tag 1e-4]
 
@@ -60,8 +66,9 @@ import dataclasses
 import json
 import re
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import matplotlib
@@ -101,8 +108,9 @@ FAMILY_DROP_DATASETS = {"lp": {"mittelmann"}, "qp": {"mpc"}}
 # The five instances on the first published list (v1) of the MIPLIB 2017
 # benchmark set that the current list (v2, 240 instances) does not have; runs
 # staged from v1 carry them. The lp family drops them by default, so its
-# figures are on exactly the current list and those of the published 349-LP
-# campaigns reproduce; --lp-all keeps them (every instance on either list).
+# figures are on exactly the current list (349 LPs with the other data sets,
+# as in the campaigns before scs340_2026-12); --lp-all keeps them (every
+# instance on either list).
 MIPLIB_V1_ONLY = frozenset(("miplib_relax", n) for n in
                            ("n9-3", "neos-3754224-navua", "neos-5075914-elvire", "rococoC11-011100", "toll-like"))
 FAMILY_DROP_PROBLEMS = {"lp": set(MIPLIB_V1_ONLY),
@@ -144,6 +152,7 @@ LATE_GRACE = 0.01
 # Failures are charged this multiple of the family's time limit in the shifted
 # geometric mean, so a failure always costs more than any admitted success.
 FAILURE_PENALTY_FACTOR = 3.0
+MISSING_NAMED = 10  # problems without a row that a warning names per solver
 DATASET_NAMES = {"maros_meszaros": "Maros-Meszaros", "qplib": "QPLIB", "mpc": "MPC", "netlib": "Netlib",
                  "kennington": "Kennington", "miplib_relax": "MIPLIB-relaxation", "sdplib": "SDPLIB",
                  "mittelmann_sdp": "Mittelmann", "mittelmann0": "Mittelmann", "mittelmann1": "Mittelmann",
@@ -192,7 +201,6 @@ BAR_ORDER = "sgm"
 # --solved-panel: the verified solves drawn as bars of their own ("problems
 # solved, higher is better") left of the shifted-geometric-mean bars, in the
 # same rows, instead of as small text under each time label (draw_solved_and_time).
-# Off by default, so figure sets made without it reproduce.
 SOLVED_PANEL = False
 SOLVER_COLORS = {"scs_cpu": "#1f77b4", "scs_cudss": "#d62728", "clarabel": "#7f7f7f", "piqp": "#e377c2",
                  "osqp": "#8c564b", "proxqp": "#bcbd22", "highs": "#9467bd", "pdlp": "#17becf",
@@ -285,6 +293,45 @@ def registry_size_lookup(run_dir: str | Path, repo_root: str | Path | None = Non
         return float(dims.get("nnz_a", 0) + dims.get("nnz_p", 0))
 
     return lookup
+
+
+def manifest_excludes(run_dir: str | Path) -> Callable[[str, str, str], bool]:
+    """``excluded(solver_id, dataset, problem)``: whether the configs of the
+    run (every shard's, for a merged run) leave the problem out for that
+    solver on purpose: a shard of the solver excludes it and none plans it."""
+    path = Path(run_dir) / "manifest.json"
+    manifest = json.loads(path.read_text()) if path.exists() else {}
+    config = manifest.get("config") or {}
+    selections = (manifest.get("derived") or {}).get("selections") or [
+        {"datasets": manifest_dataset_entries(config), "solvers": [s.get("id") for s in config.get("solvers") or []]}
+    ]
+    entries: dict[tuple[str, str], list[dict]] = {}
+    for group in selections:
+        for entry in manifest_dataset_entries({"datasets": group.get("datasets")}):
+            for solver_id in group.get("solvers") or []:
+                entries.setdefault((str(solver_id), entry["id"]), []).append(entry)
+
+    def excluded(solver_id: str, dataset: str, problem: str) -> bool:
+        shards = entries.get((solver_id, dataset), [])
+        planned = any(problem not in e["exclude"] and (not e["include"] or problem in e["include"]) for e in shards)
+        return not planned and any(problem in e["exclude"] for e in shards)
+
+    return excluded
+
+
+def missing_problems(df: pd.DataFrame, excluded: Callable[[str, str, str], bool],
+                     source_ids: Mapping[str, str] = MappingProxyType({})) -> dict[str, list[str]]:
+    """By solver id, the problems of ``df`` (the rows of one figure) that it
+    has no row for and that ``excluded`` does not say were left out for it:
+    solves its shard never reached or never had. ``source_ids`` gives the id in
+    the run of a series shown under another."""
+    problems = set(zip(df["dataset"], df["problem"], strict=True))
+    return {
+        str(solver_id): sorted(f"{dataset}/{problem}"
+                               for dataset, problem in problems - set(zip(rows["dataset"], rows["problem"], strict=True))
+                               if not excluded(source_ids.get(solver_id, str(solver_id)), dataset, problem))
+        for solver_id, rows in df.groupby("solver_id")
+    }
 
 
 def largest_quartile(df: pd.DataFrame, sizes: pd.Series | None = None) -> pd.DataFrame:
@@ -488,10 +535,11 @@ def geomean_bars(df: pd.DataFrame, family: str | None = None) -> tuple[pd.DataFr
     """``shifted_geomean``'s table of ``df`` in bar order (BAR_ORDER), and the
     number of problems in ``df``.
 
-    Instances a solver could not attempt (Clarabel's large PSD blocks, for
-    example) are excluded from its shard rather than recorded;
     shifted_geomean charges every (problem, solver) pair without a row as a
-    failure, as the profiles do.
+    failure, as the profiles do: the instances left out of a solver's shard
+    because they take its container down (make_campaign's
+    SOLVER_DATASET_EXCLUDE), and any its shard never reached
+    (missing_problems, which main warns about).
     """
     gm = shifted_geomean(df, metric="run_time_seconds", max_value=failure_penalty(family))
     if not gm.empty:
@@ -860,6 +908,30 @@ def figure_verify_policy(info: dict) -> VerifyPolicy | None:
                         missing_is_failure=True if missing_is_failure is None else bool(missing_is_failure))
 
 
+def shown_runs(use_run: dict[str, str], family: str, solver_ids: Iterable[str]) -> dict[str, str]:
+    """``--use-run`` for one family with these solver ids: the tag of the run
+    each named solver is shown from, by base id. "solver=tag" applies to every
+    family, "family:solver=tag" to one and wins there. A solver without the
+    run named is shown from its tightest one, with a warning
+    (interior-point solvers overshoot anyway); one the family does not have
+    is left out."""
+    runs: dict[str, list[str]] = {}
+    for solver_id in solver_ids:
+        runs.setdefault(base_solver(solver_id), []).append(solver_tol(solver_id))
+    shown = {}
+    for key, tag in use_run.items():
+        key_family, _, solver = key.rpartition(":")
+        if solver not in runs or key_family not in ("", family) or (not key_family and f"{family}:{solver}" in use_run):
+            continue
+        if tag not in runs[solver]:
+            tightest = min(runs[solver], key=float)
+            print(f"warning: {family}: no {solver}_{tag} run for --use-run {key}={tag}; using {solver}_{tightest}",
+                  file=sys.stderr)
+            tag = tightest
+        shown[solver] = tag
+    return shown
+
+
 def figure_rule(policy: VerifyPolicy) -> str:
     """``verify_rule`` of a series verified at its figure's tolerance."""
     return f"{policy.slack:g} x the figure's tolerance"
@@ -919,7 +991,7 @@ def main() -> None:
                     help="use the statuses the solvers reported instead of the KKT-verified ones")
     ap.add_argument("--verify-tol", type=float, default=None,
                     help="hold every row to this one tolerance instead of 10 x its solver's requested one "
-                         "(1e-3 for the 1e-4 figures reproduces the 3.3.2 docs rule for every solver)")
+                         "(the 3.3.2 docs held the 1e-4 figures to 1e-3; the README says what else differs)")
     ap.add_argument("--reverify", action="store_true",
                     help="verify a bench kkt-verify copy again by the default rule instead of as it recorded")
     ap.add_argument("--allow-missing", action="store_true",
@@ -941,8 +1013,7 @@ def main() -> None:
                          "is better\", each bar labelled solved/problems) left of the shifted-geometric-mean bars, "
                          "in the same rows and colours, in the geomean charts, pairs and grid, instead of as small "
                          "text under each time label. The pairs and grid gain a third panel and get wider; "
-                         "geomean_summary.csv is the same either way. Off by default, so figure sets made without "
-                         "it reproduce")
+                         "geomean_summary.csv is the same either way")
     ap.add_argument("--no-run-tags", dest="run_tags", action="store_false",
                     help="label a series --use-run takes from another tolerance's run by its solver's name alone "
                          "(\"HiGHS\", not \"HiGHS (1e-6)\") in the legends, bar labels and geomean_summary.csv's "
@@ -952,10 +1023,15 @@ def main() -> None:
                     help="keep, in the lp family, the five MIPLIB instances on the first published MIPLIB 2017 "
                          "benchmark list (v1) that the current list (v2) does not have: "
                          + ", ".join(sorted(n for _, n in MIPLIB_V1_ONLY)) + ". By default they are left out, "
-                         "so the family is exactly the current list's instances and the published 349-LP "
-                         "campaigns' figures reproduce; with it, the figures count every instance on either list "
-                         "that the run has, and no longer match those campaigns'")
+                         "so the family is exactly the current list's instances, the 349-problem set of the "
+                         "campaigns before scs340_2026-12; with it, the figures count every instance on either "
+                         "list that the run has")
     args = ap.parse_args()
+    use_run = dict(kv.split("=", 1) for kv in args.use_run)
+    named = {pair.split("=", 1)[0] for pair in args.runs} | {key.split(":", 1)[0] for key in use_run if ":" in key}
+    unknown = sorted(named - set(FAMILY_LIMIT))
+    if unknown:
+        ap.error(f"unknown family {', '.join(unknown)}; the families are {', '.join(FAMILY_LIMIT)}")
     policy = verification_policy(args)
     global NEUTRAL, BAR_ORDER, SOLVED_PANEL
     NEUTRAL = bool(args.neutral)
@@ -966,6 +1042,7 @@ def main() -> None:
     verification = []
     frames: dict = {}
     failures: list[str] = []
+    bases: dict[str, set[str]] = {}  # the solvers of each family plotted, by base id
     for pair in args.runs:
         family, run_dir = pair.split("=", 1)
         found: dict[str, list[str]] = {}
@@ -1010,18 +1087,22 @@ def main() -> None:
         lookup = None if args.no_size_lookup else registry_size_lookup(run_dir, repo_root=args.repo_root)
         sizes = problem_sizes(df, size_lookup=lookup)
         # After verification: a late row is a failure whatever it was verified as.
-        limit = FAMILY_LIMIT.get(family)
-        late = late_rows(df, limit) if limit else pd.Series(False, index=df.index)
-        table = verification_after_late(df, late)
+        limit = FAMILY_LIMIT[family]
+        table = verification_after_late(df, late_rows(df, limit))
+        excluded = manifest_excludes(run_dir)
         if not table.empty:
+            missing = {solver_id: names for _, rows in df.groupby(df["solver_id"].map(solver_tol))
+                       for solver_id, names in missing_problems(rows, excluded).items()}
+            table["missing"] = [len(missing[s]) for s in table["solver_id"]]
             print(table.to_string(index=False))
             verification.append(table.assign(family=family, verify_rule=rule, figure=""))
-        if limit:
-            df = mark_late(df, limit)
+        df = mark_late(df, limit)
         for warning in scs_time_limit_warnings(df):
             print(f"warning: {family}: {warning}", file=sys.stderr)
-        use_run = dict(kv.split("=", 1) for kv in args.use_run)
-        tags = sorted({solver_tol(s) for s in df["solver_id"].unique() if solver_tol(s)})
+        ids = [str(s) for s in df["solver_id"].unique()]
+        bases[family] = {base_solver(s) for s in ids}
+        shown = shown_runs(use_run, family, ids)
+        tags = sorted({solver_tol(s) for s in ids})
         if args.tol_tag:
             tags = [t for t in tags if t == args.tol_tag]
         for tag in tags:
@@ -1030,42 +1111,20 @@ def main() -> None:
             source_run: dict[str, str] = {}
             # verify_rule of the series verified at the figure's tolerance, by solver id as shown here.
             series_rule: dict[str, str] = {}
-            for key, run_tag in use_run.items():
-                # "solver=tag" applies everywhere, "family:solver=tag" to one family only
-                if ":" in key:
-                    fam_key, solver = key.split(":", 1)
-                    if fam_key != family:
-                        continue
-                else:
-                    solver = key
-                    if any(k.startswith(f"{family}:{solver}") for k in use_run):
-                        continue  # a family-specific entry wins
-                # Use the requested run; if this family lacks it, fall back to the
-                # tightest run that exists (interior-point solvers overshoot anyway).
-                alt = df[df["solver_id"] == f"{solver}_{run_tag}"]
-                if alt.empty:
-                    for fallback in ("1e-6", "1e-5", "1e-4"):
-                        alt = df[df["solver_id"] == f"{solver}_{fallback}"]
-                        if not alt.empty:
-                            run_tag = fallback
-                            break
-                if run_tag == tag or alt.empty:
+            # The verification of those series, by solver id as shown here.
+            series_table: dict[str, pd.DataFrame] = {}
+            for solver, run_tag in shown.items():
+                if run_tag == tag:
                     continue
                 source_id = f"{solver}_{run_tag}"
+                alt = df[df["solver_id"] == source_id]
                 how = ""
                 if series_policy is not None:
                     # A figure compares solvers at one accuracy: the series is
                     # verified at the figure's tolerance, then the late rule.
                     alt = verify_at_figure_tolerance(alt, source_id, tag, series_policy)
-                    alt_late = late_rows(alt, limit) if limit else pd.Series(False, index=alt.index)
-                    alt_table = verification_after_late(alt, alt_late)
-                    if not alt_table.empty:
-                        print(f"{family} {tag}: {source_id} at the figure's tolerance")
-                        print(alt_table.to_string(index=False))
-                        verification.append(alt_table.assign(family=family, verify_rule=figure_rule(series_policy),
-                                                             figure=tag))
-                    if limit:
-                        alt = mark_late(alt, limit)
+                    series_table[f"{solver}_{tag}"] = verification_after_late(alt, late_rows(alt, limit))
+                    alt = mark_late(alt, limit)
                     series_rule[f"{solver}_{tag}"] = figure_rule(series_policy)
                     how = f", {series_policy.slack:g} x the figure's tolerance"
                 sub = pd.concat([sub[sub["solver_id"] != f"{solver}_{tag}"], alt.assign(solver_id=f"{solver}_{tag}")],
@@ -1080,6 +1139,22 @@ def main() -> None:
                     print(f"{family} {tag}: {solver} is shown from its {run_tag} run, verified at {checked}{how} "
                           f"(other series: {'; '.join(others) or 'none verified'})")
             n_all = sub.groupby(["dataset", "problem"]).ngroups
+            source_ids = {f"{solver}_{tag}": f"{solver}_{run_tag}" for solver, run_tag in source_run.items()}
+            missing = missing_problems(sub, excluded, source_ids)
+            for solver_id, table in series_table.items():
+                table = table.assign(missing=len(missing[solver_id]))
+                print(f"{family} {tag}: {source_ids[solver_id]} at the figure's tolerance")
+                print(table.to_string(index=False))
+                verification.append(table.assign(family=family, verify_rule=series_rule[solver_id], figure=tag))
+            for solver_id, names in missing.items():
+                if names:
+                    more = f" and {len(names) - MISSING_NAMED} more" if len(names) > MISSING_NAMED else ""
+                    print(f"warning: {family} {tag}: {source_ids.get(solver_id, solver_id)} has no row for "
+                          f"{len(names)} of the {n_all} problems, each charged to it as a failure, and the run's "
+                          f"manifest does not exclude them: {', '.join(names[:MISSING_NAMED])}{more}. Its "
+                          "shards stopped early or never had them: solve them before using the figure (`bench "
+                          f"missing {run_dir}` lists those a shard planned)",
+                          file=sys.stderr)
             title = f"{sets_title(family, sub)}, tolerance {tag}, {n_all} problems"
             plot_profile(sub, title, args.out_dir / f"{family}_{tag}_profile.png")
             plot_pair(sub, title, args.out_dir / f"{family}_{tag}_pair.png", family)
@@ -1118,6 +1193,17 @@ def main() -> None:
         table = table[["family", "verify_rule", *[c for c in table.columns if c not in ("family", "verify_rule")]]]
         table.to_csv(args.out_dir / "verification_summary.csv", index=False)
         print(args.out_dir / "verification_summary.csv")
+    for key, tag in use_run.items():
+        key_family, _, solver = key.rpartition(":")
+        plotted = [family for family in bases if key_family in ("", family)]
+        if plotted and solver not in args.exclude_solver and not any(solver in bases[family] for family in plotted):
+            # One option list often serves several sets of families, so a known
+            # solver may be absent; any other name is a mistake.
+            message = f"--use-run {key}={tag}: no {solver} run in {', '.join(plotted)}"
+            if solver in SOLVER_LABELS:
+                print(f"warning: {message}", file=sys.stderr)
+            else:
+                failures.append(message)
     if failures:
         sys.exit("\n".join(failures))
 

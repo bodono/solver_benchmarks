@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import pickle
-import urllib.request
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -16,6 +15,7 @@ from solver_benchmarks.core.problem import QP, ProblemData, ProblemSpec
 from solver_benchmarks.transforms.cones import INF_BOUND
 
 from .base import Dataset, atomic_write_bytes, normalize_name_subset
+from .download import index_names, prepare_each, read_url
 
 # The data are read from a fixed commit, as the DC OPF cases are, so that
 # two preparations at different times fetch the same problems under the
@@ -114,8 +114,7 @@ class MPCQPBenchmarkDataset(Dataset):
         else:
             names = list(MPC_QPBENCHMARK_DEFAULT_SUBSET)
         self.folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            download_mpc_qpbenchmark_problem(name, self.folder)
+        prepare_each(names, lambda name: download_mpc_qpbenchmark_problem(name, self.folder))
 
 
 def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
@@ -181,6 +180,9 @@ def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
         l = np.array([], dtype=float)
         u = np.array([], dtype=float)
 
+    # lb and ub, whose rows come last. A row of G or A that bounds a single
+    # variable is a constraint of the file, not a bound.
+    bounded = n if lb is not None or ub is not None else 0
     qp = {
         "P": p,
         "q": q,
@@ -191,6 +193,9 @@ def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
         "n": n,
         "m": int(a.shape[0]),
         "obj_type": "min",
+        "variable_bounds": {
+            "rows": np.arange(a.shape[0] - bounded, a.shape[0]), "columns": np.arange(bounded),
+        },
     }
     metadata = {
         "num_variables": n,
@@ -202,9 +207,9 @@ def read_mpc_qpbenchmark_npz(path: Path) -> tuple[dict, dict]:
 
 
 def mpc_qpbenchmark_remote_problem_names() -> list[str]:
-    with urllib.request.urlopen(MPC_QPBENCHMARK_API_URL, timeout=30) as response:
-        items = json.loads(response.read().decode("utf-8"))
-    return sorted(Path(item["name"]).stem for item in items if item["name"].endswith(".npz"))
+    items = json.loads(read_url(MPC_QPBENCHMARK_API_URL, timeout=30))
+    names = [Path(item["name"]).stem for item in items if item["name"].endswith(".npz")]
+    return index_names(names, "MPC qpbenchmark", ".npz")
 
 
 def download_mpc_qpbenchmark_problem(name: str, folder: Path) -> Path:
@@ -213,16 +218,14 @@ def download_mpc_qpbenchmark_problem(name: str, folder: Path) -> Path:
     if target.exists():
         return target
     folder.mkdir(parents=True, exist_ok=True)
-    url = f"{MPC_QPBENCHMARK_RAW_URL}/{stem}.npz"
-    with urllib.request.urlopen(url, timeout=60) as response:
-        content = response.read()
+    content = read_url(f"{MPC_QPBENCHMARK_RAW_URL}/{stem}.npz", timeout=60)
     # Validate that the server returned a real numpy archive before
     # committing to the cache; an HTML 404 page would otherwise silently
     # be saved as foo.npz and fail at parse time on subsequent runs.
     try:
         with np.load(BytesIO(content), allow_pickle=False) as probe:
             _ = list(probe.files)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, EOFError, zipfile.BadZipFile) as exc:
         raise RuntimeError(
             f"Could not download MPC qpbenchmark problem {name!r}: "
             f"response was not a valid .npz archive ({exc})"
@@ -270,13 +273,12 @@ def _symmetric_hessian(p: sp.csc_matrix, path: Path) -> sp.csc_matrix:
     coordinate Hessian routines return one). Adapters read ``P``
     differently (some its upper triangle, some its lower, some all of it),
     so a triangle passed on as it is would be a different problem for each
-    of them. A triangle is mirrored, as the QPLIB loader mirrors the
-    triangle QPLIB stores. A matrix that is symmetric to 1e-12 is kept as
-    stored, and one whose asymmetry is rounding-sized (at most 1e-8 of its
-    largest entry, as a numerically computed export can carry) is replaced
-    by its symmetric part (P + P')/2, which defines the same objective. One
-    that is neither symmetric nor triangular does not say which problem it
-    means, and is rejected.
+    of them. A triangle is mirrored. A matrix that is symmetric to 1e-12 is
+    kept as stored, and one whose asymmetry is rounding-sized (at most 1e-8
+    of its largest entry, as a numerically computed export can carry) is
+    replaced by its symmetric part (P + P')/2, which defines the same
+    objective. One that is neither symmetric nor triangular does not say
+    which problem it means, and is rejected.
     """
     if p.shape[0] != p.shape[1]:
         raise ValueError(f"{path.name}: P must be square, got shape {p.shape}")

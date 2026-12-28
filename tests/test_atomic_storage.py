@@ -8,6 +8,7 @@ all-string-NaN scrub being numeric-only.
 
 from __future__ import annotations
 
+import errno
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -606,6 +607,41 @@ def test_load_results_and_write_parquet_share_the_chunked_reader(tmp_path: Path,
     store.write_parquet()
     assert chunks == [3, 3, 1]
     assert len(pd.read_parquet(store.results_parquet_path)) == len(expected)
+
+
+@pytest.mark.parametrize("code, supported", [("ENOSPC", True), ("EIO", True), ("EINVAL", False), ("ENOTSUP", False)])
+def test_a_write_error_reported_at_fsync_keeps_the_old_file(tmp_path: Path, monkeypatch, code, supported):
+    """NFS may report a full disk only at fsync; a file system without fsync
+    still gets its files."""
+    target = tmp_path / "results.jsonl"
+    target.write_text("old")
+
+    def fsync(_fd):
+        raise OSError(getattr(errno, code), code)
+
+    monkeypatch.setattr("solver_benchmarks.core.atomic.os.fsync", fsync)
+    if supported:
+        with pytest.raises(OSError, match=code):
+            atomic_write_text(target, "new")
+    else:
+        atomic_write_text(target, "new")
+    assert target.read_text() == ("old" if supported else "new")
+    assert [path.name for path in tmp_path.iterdir()] == ["results.jsonl"]
+
+
+def test_the_manifest_keeps_an_infinite_setting(tmp_path: Path):
+    from solver_benchmarks.core.config import manifest_solve_signatures, solve_signatures
+
+    config = parse_run_config(
+        {
+            "run": {"dataset": "synthetic_qp"},
+            "solvers": [{"id": "scs", "solver": "scs", "settings": {"acceleration_trust_factor": float("inf")}}],
+        }
+    )
+    store = ResultStore.create(config, run_dir=tmp_path / "run")
+    manifest = ResultStore.read_manifest(store.run_dir)
+    assert manifest["config"]["solvers"][0]["settings"] == {"acceleration_trust_factor": float("inf")}
+    assert manifest_solve_signatures(manifest["config"]) == solve_signatures(config)
 
 
 def test_atomic_write_stream_whose_temporary_was_taken_by_a_finished_writer(tmp_path: Path):

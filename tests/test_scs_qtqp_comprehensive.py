@@ -200,74 +200,6 @@ def test_scs_status_val_takes_precedence_over_text():
 
 
 # ---------------------------------------------------------------------------
-# SCS - num_threads probe and caching.
-# ---------------------------------------------------------------------------
-
-
-def test_scs_num_threads_probe_caches_after_first_call(monkeypatch):
-    """The probe runs a 1x1 SCS solve and caches the result. A second
-    call must not run the probe again — otherwise every solve with
-    ``threads`` would pay the probe cost."""
-    pytest.importorskip("scs")
-    import types
-
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    # Force a fresh probe.
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", None)
-    first = scs_mod._scs_supports_num_threads()
-    # Replace SCS with a stand-in that records every solve: the cached path
-    # must short-circuit before importing it.
-    probes = []
-    monkeypatch.setitem(
-        sys.modules, "scs", types.SimpleNamespace(SCS=lambda *args, **kwargs: probes.append(kwargs))
-    )
-    second = scs_mod._scs_supports_num_threads()
-    assert first == second
-    assert probes == []
-
-
-def test_scs_num_threads_probe_returns_false_when_scs_missing(monkeypatch):
-    """If SCS is not installed, the probe must report no support
-    instead of raising. Sets the cached value too so subsequent calls
-    do not retry."""
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", None)
-
-    real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "scs":
-            raise ModuleNotFoundError("simulated missing scs")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.__import__", fake_import)
-    assert scs_mod._scs_supports_num_threads() is False
-    assert scs_mod._SCS_NUM_THREADS_SUPPORTED is False
-
-
-def test_scs_num_threads_probe_treats_non_typeerror_as_supported(monkeypatch):
-    """Any error that is not TypeError means SCS at least accepted the
-    ``num_threads`` kwarg — the OpenMP build is present, the toy 1x1
-    problem just failed for unrelated reasons (e.g. eps). Cache as
-    True."""
-    pytest.importorskip("scs")
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", None)
-
-    class FakeSCSModule:
-        @staticmethod
-        def SCS(*_args, **_kwargs):
-            # Anything except TypeError keeps support=True.
-            raise RuntimeError("solver state not initialized")
-
-    monkeypatch.setitem(sys.modules, "scs", FakeSCSModule)
-    assert scs_mod._scs_supports_num_threads() is True
-
-
-# ---------------------------------------------------------------------------
 # SCS - is_available and SolverUnavailable.
 # ---------------------------------------------------------------------------
 
@@ -369,31 +301,20 @@ def test_scs_log_csv_filename_true_routes_to_artifacts_dir(tmp_path, monkeypatch
     assert routed.endswith("scs_trace.csv")
 
 
-def test_scs_threads_setting_forwards_when_probe_supports(tmp_path, monkeypatch):
-    """If the installed SCS exposes num_threads (OpenMP build), the
-    cross-adapter ``threads`` setting forwards to ``num_threads``;
-    otherwise it is recorded as ignored (covered separately).
-    """
+def test_scs_threads_request_comes_from_the_environment(tmp_path):
+    """scs-python has no thread setting: the runner's environment caps set the
+    count of its MKL, BLAS and OpenMP code. The row called the request
+    ignored."""
     pytest.importorskip("scs")
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
+    from solver_benchmarks.solvers.scs_adapter import SCSSolverAdapter
 
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", True)
-
-    captured: dict = {}
-
-    def fake_solve(data, cone, **kwargs):
-        captured.update(kwargs)
-        # Return x=None so the adapter short-circuits KKT computation.
-        # These tests verify settings forwarding, not residuals.
-        return {"x": None, "y": None, "s": None, "info": {"status_val": 1}}
-
-    fake_scs = MagicMock()
-    fake_scs.solve = fake_solve
-
-    monkeypatch.setitem(sys.modules, "scs", fake_scs)
-    adapter = scs_mod.SCSSolverAdapter({"threads": 4, "verbose": False})
-    adapter.solve(_make_qp_problem(_small_qp()), tmp_path)
-    assert captured.get("num_threads") == 4
+    settings = {"verbose": False, "max_iters": 5000, "eps_abs": 1e-8, "eps_rel": 1e-8}
+    result = SCSSolverAdapter({**settings, "threads": 2}).solve(_make_qp_problem(_small_qp()), tmp_path)
+    assert result.status == status.OPTIMAL
+    recorded = {key: value for key, value in result.info.items() if key.startswith("threads")}
+    assert recorded == {"threads": None, "threads_requested": 2, "threads_from_env": True}
+    default = SCSSolverAdapter(settings).solve(_make_qp_problem(_small_qp()), tmp_path)
+    assert {key for key in default.info if key.startswith("threads")} == {"threads"}
 
 
 # ---------------------------------------------------------------------------
@@ -795,112 +716,6 @@ def test_qtqp_records_time_limit_and_threads_ignored(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# QTQP - KKT compute branches via stubbed solutions.
-# ---------------------------------------------------------------------------
-
-
-def _drive_qtqp_compute_kkt(solution, mapped_status):
-    """Run _compute_kkt with a stubbed solution and a tiny problem."""
-    from solver_benchmarks.solvers.qtqp_adapter import _compute_kkt
-
-    p = sp.csc_matrix([[1.0]])
-    c = np.array([0.0])
-    a = sp.csc_matrix([[1.0]])
-    b = np.array([0.0])
-    cone_dict = {"l": 1}
-    return _compute_kkt(mapped_status, solution, p, c, a, b, cone_dict)
-
-
-def test_qtqp_compute_kkt_returns_none_when_x_is_missing():
-    """Solver_error / aborted solves leave ``solution.x = None``; the
-    KKT helper must short-circuit instead of crashing."""
-    solution = SimpleNamespace(x=None, y=None, s=None)
-    assert _drive_qtqp_compute_kkt(solution, status.OPTIMAL) is None
-
-
-def test_qtqp_compute_kkt_returns_none_when_y_or_s_missing_for_optimal():
-    """An OPTIMAL status without dual variables means the residual
-    helper has no inputs to feed; return None rather than asserting."""
-    solution = SimpleNamespace(x=np.array([0.0]), y=None, s=None)
-    assert _drive_qtqp_compute_kkt(solution, status.OPTIMAL) is None
-    solution = SimpleNamespace(
-        x=np.array([0.0]), y=np.array([0.0]), s=None
-    )
-    assert _drive_qtqp_compute_kkt(solution, status.OPTIMAL) is None
-
-
-def test_qtqp_compute_kkt_emits_primal_infeasibility_certificate():
-    """When status is PRIMAL_INFEASIBLE and y is present, the helper
-    must call ``cone_primal_infeasibility_cert``."""
-    # bty witness < 0: choose b=[1.0], y=[-1.0] -> bty = -1.
-    from solver_benchmarks.solvers.qtqp_adapter import _compute_kkt
-
-    p = sp.csc_matrix([[1.0]])
-    c = np.array([0.0])
-    a = sp.csc_matrix([[1.0]])
-    b = np.array([1.0])
-    cone_dict = {"l": 1}
-    solution = SimpleNamespace(
-        x=np.array([0.0]),
-        y=np.array([-1.0]),
-        s=None,
-    )
-    result = _compute_kkt(
-        status.PRIMAL_INFEASIBLE, solution, p, c, a, b, cone_dict
-    )
-    assert result is not None
-    assert result.get("certificate") == "primal_infeasible"
-
-
-def test_qtqp_compute_kkt_skips_primal_infeasibility_when_y_missing():
-    solution = SimpleNamespace(x=np.array([0.0]), y=None, s=None)
-    assert (
-        _drive_qtqp_compute_kkt(solution, status.PRIMAL_INFEASIBLE) is None
-    )
-
-
-def test_qtqp_compute_kkt_emits_dual_infeasibility_certificate():
-    """When status is DUAL_INFEASIBLE the helper must call
-    ``cone_dual_infeasibility_cert`` with x as the witness."""
-    from solver_benchmarks.solvers.qtqp_adapter import _compute_kkt
-
-    # Construct a problem where qtx < 0 and Px = 0 and Ax+s = 0
-    # is satisfiable for some s in the cone — easiest is q = [-1],
-    # P = 0, A = -I, x = [1] gives qtx = -1, Px = 0, Ax = -1 (so
-    # s = 1 in NN cone).
-    p = sp.csc_matrix((1, 1))
-    c = np.array([-1.0])
-    a = sp.csc_matrix([[-1.0]])
-    b = np.array([0.0])
-    cone_dict = {"l": 1}
-    solution = SimpleNamespace(
-        x=np.array([1.0]),
-        y=None,
-        s=None,
-    )
-    result = _compute_kkt(
-        status.DUAL_INFEASIBLE, solution, p, c, a, b, cone_dict
-    )
-    assert result is not None
-    assert result.get("certificate") == "dual_infeasible"
-    assert result.get("qtx") == pytest.approx(-1.0)
-
-
-def test_qtqp_compute_kkt_checks_every_returned_point():
-    """A limit-hit or failed solve that returns a finite point gets KKT
-    residuals like an optimal one (so kkt-verify --promote can judge it);
-    a non-finite point or an ambiguous infeasibility status gets none."""
-    solution = SimpleNamespace(
-        x=np.array([0.0]), y=np.array([0.0]), s=np.array([0.0])
-    )
-    for mapped in (status.SOLVER_ERROR, status.MAX_ITER_REACHED, status.TIME_LIMIT):
-        assert _drive_qtqp_compute_kkt(solution, mapped)["form"] == "cone"
-    assert _drive_qtqp_compute_kkt(solution, status.PRIMAL_OR_DUAL_INFEASIBLE) is None
-    broken = SimpleNamespace(x=np.array([np.nan]), y=np.array([0.0]), s=np.array([0.0]))
-    assert _drive_qtqp_compute_kkt(broken, status.SOLVER_ERROR) is None
-
-
-# ---------------------------------------------------------------------------
 # QTQP - _write_trace edge cases.
 # ---------------------------------------------------------------------------
 
@@ -940,28 +755,6 @@ def test_qtqp_write_trace_persists_each_row_as_jsonl(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_scs_threads_ignored_propagates_to_info(tmp_path, monkeypatch):
-    """When the installed SCS does not accept ``num_threads`` and the
-    user requests ``threads``, the solve must succeed and the request
-    must show up on ``result.info`` as the ignored marker.
-
-    Pre-fix this is the path through scs_adapter.py:101 and 130 — the
-    earlier test_adapter_option_forwarding.py reproduces the same path
-    inline, but does not exercise the real adapter solve.
-    """
-    pytest.importorskip("scs")
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", False)
-    adapter = scs_mod.SCSSolverAdapter(
-        {"verbose": False, "threads": 2, "max_iters": 5000, "eps_abs": 1e-8, "eps_rel": 1e-8}
-    )
-    result = adapter.solve(_make_qp_problem(_small_qp()), tmp_path)
-    assert result.status == status.OPTIMAL
-    assert result.info.get("threads_ignored") is True
-    assert result.info.get("threads_requested") == 2
-
-
 def test_qtqp_cone_dict_includes_zero_cone_when_equality_present(tmp_path):
     """A QP with equality bounds (``l == u``) yields z > 0 after the
     cone transform, so cone_dict["z"] is set. This covers
@@ -988,41 +781,3 @@ def test_qtqp_cone_dict_includes_zero_cone_when_equality_present(tmp_path):
     # Optimum: x1 = x2 = 0.5 (project onto x1+x2=1, the bound is inactive).
     # QP objective is 0.5 x'Px + q'x, so 0.5 * (0.25 + 0.25) = 0.25.
     assert result.objective_value == pytest.approx(0.25, abs=1e-4)
-
-
-def test_qtqp_cone_dict_omits_zero_keys(tmp_path, monkeypatch):
-    """If z=0 (no equality rows) the cone_dict must not contain a
-    ``z`` key — sending an empty zero cone to the KKT helper would
-    confuse downstream tooling. Same for the nonnegative branch."""
-    pytest.importorskip("qtqp")
-    from solver_benchmarks.solvers import qtqp_adapter
-    from solver_benchmarks.solvers.qtqp_adapter import QTQPSolverAdapter
-
-    cones = []
-    real_compute_kkt = qtqp_adapter._compute_kkt
-
-    def compute_kkt(mapped, solution, p, c, a, b, cone_dict):
-        cones.append(dict(cone_dict))
-        return real_compute_kkt(mapped, solution, p, c, a, b, cone_dict)
-
-    monkeypatch.setattr(qtqp_adapter, "_compute_kkt", compute_kkt)
-    # Bounds only on the lower side: qp_to_nonnegative_cone yields
-    # nonnegative rows only (no z). Then equality rows only (no l).
-    for lower, upper, expected in (
-        ([0.0, 0.0], [np.inf, np.inf], {"l": 2}),
-        ([1.0, 1.0], [1.0, 1.0], {"z": 2}),
-    ):
-        qp = {
-            "P": sp.csc_matrix(np.eye(2)),
-            "q": np.array([1.0, 1.0]),
-            "A": sp.csc_matrix(np.eye(2)),
-            "l": np.array(lower),
-            "u": np.array(upper),
-            "n": 2,
-            "m": 2,
-            "obj_type": "min",
-        }
-        result = QTQPSolverAdapter({"verbose": False}).solve(_make_qp_problem(qp), tmp_path)
-        assert result.status == status.OPTIMAL
-        assert cones[-1] == expected
-        assert np.isfinite(result.kkt["primal_res_rel"])

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from solver_benchmarks.analysis.derive import kkt_verify, merge_runs
 
 
@@ -97,8 +99,6 @@ def _write_run_at(path, rows, config=None):
 
 
 def test_output_overlapping_a_source_is_refused(tmp_path):
-    import pytest
-
     from solver_benchmarks.analysis.derive import kkt_verify, merge_runs
     run = tmp_path / "run"
     _write_run_at(run, [{"dataset": "d", "problem": "p", "solver_id": "s", "status": "optimal",
@@ -378,8 +378,6 @@ def test_torn_final_line_is_skipped_by_verify_and_merge(tmp_path):
 
 
 def test_failed_derivation_leaves_no_output_and_keeps_an_existing_one(tmp_path, monkeypatch):
-    import pytest
-
     from solver_benchmarks.analysis import derive
 
     src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=None)])
@@ -671,7 +669,6 @@ def test_derive_commands_report_user_errors_without_a_traceback(tmp_path):
 
 
 def test_a_directory_that_is_not_a_run_is_refused(tmp_path):
-    import pytest
     from click.testing import CliRunner
 
     from solver_benchmarks.cli import main
@@ -861,8 +858,6 @@ def test_promoted_limit_row_agrees_with_an_optimal_row_of_another_solver(tmp_pat
     accurate point, of a problem with a constant term and of maximisation
     problems, is promoted with the objective another solver reports as
     optimal, and enters the cross-solver objective comparison."""
-    import pytest
-
     from solver_benchmarks.analysis.load import load_results
     from solver_benchmarks.analysis.tables import objective_spreads
     from solver_benchmarks.core import status as status_module
@@ -913,8 +908,6 @@ def test_recorded_point_objective_matches_the_reported_objective_of_every_adapte
     """For every installed adapter, kkt.primal_obj_reported equals
     objective_value on optimal rows (constant term and maximisation
     included), and is absent when the record has no primal objective."""
-    import pytest
-
     from solver_benchmarks.core.problem import CONE, QP
     from solver_benchmarks.solvers import get_solver, list_solvers
 
@@ -942,6 +935,31 @@ def test_recorded_point_objective_matches_the_reported_objective_of_every_adapte
     assert {"clarabel", "scs"} <= compared[CONE]
 
 
+@pytest.mark.parametrize("missed, recorded", [(0.0, None), (1e-7, None), (1e-3, 1e-3), (-160.0, 160.0)])
+def test_an_objective_that_is_not_the_points_is_recorded(tmp_path, monkeypatch, missed, recorded):
+    """objective_value is the solver's own number; the row says so when the
+    returned point has another objective (cuOpt reported 240.8 on seymour at
+    a point with 403.8)."""
+    _require_solvers("clarabel")
+    from solver_benchmarks.solvers.clarabel_adapter import ClarabelSolverAdapter
+
+    _fake_dataset(monkeypatch, _offset_problems())
+    solve = ClarabelSolverAdapter.solve
+
+    def reports_another_objective(self, problem, artifacts_dir):
+        result = solve(self, problem, artifacts_dir)
+        result.objective_value += missed
+        return result
+
+    monkeypatch.setattr(ClarabelSolverAdapter, "solve", reports_another_objective)
+    row = _solve_with_worker(tmp_path, "qp_offset", "clarabel", "clarabel", {"eps": 1e-6})
+    point = row["kkt"]["primal_obj_reported"]
+    assert row["status"] == "optimal"
+    assert row["objective_value"] == pytest.approx(point + missed, abs=1e-6)
+    expected = None if recorded is None else pytest.approx(recorded / (1.0 + abs(point)), rel=1e-2)
+    assert row["info"].get("objective_difference_rel") == expected
+
+
 def test_worker_records_no_point_objective_without_a_finite_primal_objective():
     import numpy as np
 
@@ -959,7 +977,6 @@ def test_worker_records_no_point_objective_without_a_finite_primal_objective():
 def test_overwrite_replaces_only_an_empty_directory_or_a_derived_run(tmp_path):
     """--output-dir is the run directory itself, and --overwrite must never
     delete a base run or a directory of unrelated files put there by mistake."""
-    import pytest
     from click.testing import CliRunner
 
     from solver_benchmarks.analysis.derive import DeriveInputError
@@ -1098,3 +1115,82 @@ def test_an_unreadable_manifest_is_a_one_line_error(tmp_path):
     result = runner.invoke(main, ["merge", str(tmp_path / "o2"), str(torn)])
     assert "Unterminated string starting at: line 1 column" in result.output, result.output
     assert not (tmp_path / "o1").exists() and not (tmp_path / "o2").exists()
+
+
+def test_every_source_config_file_is_copied(tmp_path):
+    src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=dict(_PASSING_KKT))])
+    (src / "run_config.yaml").unlink()
+    names = ("run_config.yml", "environment_config.yaml", "events.jsonl")
+    for name in names:
+        (src / name).write_text(f"# {name}\n")
+    kkt_verify(src, tmp_path / "verified", tol=1e-6)
+    merge_runs([src], tmp_path / "merged")
+    for out in ("verified", "merged"):
+        assert all((tmp_path / out / name).read_text() == f"# {name}\n" for name in names), out
+
+
+def test_a_run_left_with_only_its_parquet_is_refused(tmp_path):
+    """The analysis commands read such a run from the parquet; deriving from
+    it would write a run without its rows."""
+    import pytest
+
+    from solver_benchmarks.core.storage import normalize_table_for_parquet, read_results_jsonl
+
+    src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=dict(_PASSING_KKT))])
+    normalize_table_for_parquet(read_results_jsonl(src / "results.jsonl")).to_parquet(src / "results.parquet")
+    (src / "results.jsonl").unlink()
+    with pytest.raises(ValueError, match="results.parquet but no results.jsonl"):
+        kkt_verify(src, tmp_path / "verified", tol=1e-6)
+    with pytest.raises(ValueError, match="results.parquet but no results.jsonl"):
+        merge_runs([src], tmp_path / "merged")
+    assert not (tmp_path / "verified").exists() and not (tmp_path / "merged").exists()
+
+
+def _configured_run(tmp_path, name, settings, *, timeout=60, solver_timeout=None):
+    run = _write_run(tmp_path, name, [_row(f"p_{name}", "a")])
+    (run / "manifest.json").write_text(json.dumps({"run_id": name, "config": {
+        "name": name, "timeout_seconds": timeout, "datasets": [{"id": "d", "name": "synthetic_qp"}],
+        "solvers": [{"id": "a", "solver": "scs", "settings": settings, "timeout_seconds": solver_timeout}]}}))
+    return run
+
+
+def test_merge_names_the_solver_ids_configured_differently(tmp_path):
+    from click.testing import CliRunner
+
+    from solver_benchmarks.cli import main
+
+    first = _configured_run(tmp_path, "first", {"eps_abs": 1e-4})
+    # The same limit, set for the solver instead of the run.
+    same = _configured_run(tmp_path, "same", {"eps_abs": 1e-4}, timeout=900, solver_timeout=60.0)
+    tighter = _configured_run(tmp_path, "tighter", {"eps_abs": 1e-9})
+    longer = _configured_run(tmp_path, "longer", {"eps_abs": 1e-4}, timeout=900)
+    assert merge_runs([first, same], tmp_path / "alike")["mixed_settings"] == []
+    for index, other in enumerate((tighter, longer)):
+        assert merge_runs([first, other], tmp_path / f"mixed{index}")["mixed_settings"] == ["a"]
+    # Also inside a merge that is merged again, and through a verified copy.
+    kkt_verify(tmp_path / "mixed0", tmp_path / "verified", tol=1e-3)
+    assert merge_runs([tmp_path / "verified"], tmp_path / "again")["mixed_settings"] == ["a"]
+    result = CliRunner().invoke(main, ["merge", str(tmp_path / "cli"), str(first), str(tighter)])
+    assert result.exit_code == 0, result.output
+    assert "warning: these runs gave the same solver id different settings or time limits" in result.stderr
+    assert result.stderr.rstrip().endswith(": a")
+
+
+def test_default_output_name_and_printed_check_give_the_tolerance_exactly(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from solver_benchmarks.cli import main
+
+    src = _write_run(tmp_path, "src", [_row("p1", "a", kkt=dict(_PASSING_KKT))])
+    result = CliRunner().invoke(main, ["kkt-verify", str(src), "--tol", "1.5e-3"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "src_kkt1.5e-03").exists()
+    assert "check=1.5e-03" in result.stdout
+    # 10 x 1e-6 is 9.999999999999999e-06
+    result = CliRunner().invoke(main, ["kkt-verify", str(src), "--requested-tol", "a=1e-6"])
+    assert "requested=1e-06\tcheck=1e-05" in result.stdout, result.output
+    # The run directory given as ".": the copy goes next to it, as for its name.
+    monkeypatch.chdir(src)
+    result = CliRunner().invoke(main, ["kkt-verify", ".", "--tol", "2e-3"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "src_kkt2e-03" / "results.jsonl").exists()

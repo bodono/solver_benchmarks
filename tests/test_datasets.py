@@ -21,6 +21,7 @@ from solver_benchmarks.datasets import qplib as qplib_module
 from solver_benchmarks.datasets import registry as dataset_registry
 from solver_benchmarks.datasets.dc_opf import MATPOWER_REVISION
 from solver_benchmarks.solvers import get_solver, list_solvers
+from solver_benchmarks.solvers.qp_split import split_variable_bounds
 
 _TINY_MPS = """\
 NAME          TINY
@@ -254,7 +255,7 @@ def test_validate_gzip_payload_rejects_truncated_archive():
 
     import pytest
 
-    from solver_benchmarks.datasets.base import validate_gzip_payload
+    from solver_benchmarks.datasets.download import validate_gzip_payload
 
     full = _gzip.compress(b"hello world" * 100)
     # Drop the trailing CRC32+ISIZE (8 bytes) so the EOF marker is missing.
@@ -266,7 +267,7 @@ def test_validate_gzip_payload_rejects_truncated_archive():
 def test_validate_gzip_payload_accepts_well_formed_archive():
     import gzip as _gzip
 
-    from solver_benchmarks.datasets.base import validate_gzip_payload
+    from solver_benchmarks.datasets.download import validate_gzip_payload
 
     # No exception expected.
     validate_gzip_payload(_gzip.compress(b"hello"))
@@ -286,24 +287,7 @@ def test_cblib_download_does_not_atomically_commit_truncated_gzip(
     full = _gzip.compress(b"\n".join([b"VER", b"1", b"OBJSENSE", b"MIN"]))
     truncated = full[:-4]
 
-    class _FakeResponse:
-        def __init__(self, payload: bytes) -> None:
-            self._payload = payload
-
-        def read(self):
-            return self._payload
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda *args, **kwargs: _FakeResponse(truncated),
-    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(truncated))
     with pytest.raises((EOFError, OSError)):
         cblib_module.download_cblib_problem("never_committed", folder)
     # No file was written at the cache target.
@@ -349,6 +333,25 @@ def test_mpc_loader_clips_known_roundoff_bounds(name, row, repo_root):
     assert problem.qp["u"][row] >= 0.0
 
 
+def test_mpc_loader_clips_only_roundoff_bounds_of_empty_rows(tmp_path: Path):
+    """The rule behind the test above, on a file that is always there: a row
+    ``0 <= -1e-17`` is read as ``0 <= 0``, one that no point satisfies stays
+    infeasible, and a row with entries keeps its bound."""
+    folder = tmp_path / "mpc_qpbenchmark_data"
+    folder.mkdir()
+    np.savez(
+        folder / "toy.npz",
+        P=np.eye(2),
+        q=np.zeros(2),
+        G=np.array([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]]),
+        h=np.array([-1.0e-17, -1.0e-3, -1.0e-17]),
+    )
+
+    problem = get_dataset("mpc_qpbenchmark")(data_root=tmp_path).load_problem("toy")
+
+    assert problem.qp["u"].tolist() == [0.0, -1.0e-3, -1.0e-17]
+
+
 def test_maros_meszaros_loader_normalizes_sentinel_bounds(tmp_path: Path):
     # The archived .mat files store +-1e20 infinity sentinels, in a few
     # files with ULPs of representation error; the loader must hand back
@@ -376,6 +379,32 @@ def test_maros_meszaros_loader_normalizes_sentinel_bounds(tmp_path: Path):
 
     assert instance.l.tolist() == [-np.inf, 0.0]
     assert instance.u.tolist() == [np.inf, 2.0]
+
+
+def test_maros_meszaros_loader_declares_the_last_rows_as_bounds(tmp_path: Path):
+    # The files hold the constraints, then one row per variable. A constraint
+    # on one variable among the first rows stays a constraint.
+    import scipy.sparse
+
+    folder = tmp_path / "maros_meszaros_data"
+    folder.mkdir()
+
+    def save(name, a):
+        scipy.io.savemat(folder / f"{name}.mat", {
+            "P": scipy.sparse.eye(2, format="csc"), "q": np.ones(2), "r": 0.0,
+            "A": scipy.sparse.csc_matrix(np.array(a, dtype=float)),
+            "l": np.array([0.0, 1.0, 0.0, -1.0e20]), "u": np.array([1.0e20, 1.0, 2.0, 1.0e20]), "n": 2, "m": 4,
+        })
+
+    save("TOY", [[1, 0], [1, 1], [1, 0], [0, 1]])
+    save("OTHER", [[1, 0], [0, 1], [1, 0], [1, 1]])
+    dataset = get_dataset("maros_meszaros")(data_root=tmp_path)
+
+    declared = dataset.load_problem("TOY").qp["variable_bounds"]
+    assert declared["rows"].tolist() == [2, 3]
+    assert declared["columns"].tolist() == [0, 1]
+    with pytest.raises(ValueError, match="OTHER"):
+        dataset.load_problem("OTHER")
 
 
 def test_mpc_prepare_uses_default_small_subset(monkeypatch, tmp_path: Path):
@@ -440,6 +469,8 @@ def _assert_same_problem(loaded, reference) -> None:
             assert other.shape == value.shape and (other != value).nnz == 0, key
         elif isinstance(value, np.ndarray):
             np.testing.assert_array_equal(other, value, err_msg=key)
+        elif key == "variable_bounds":
+            np.testing.assert_equal(other, value, err_msg=key)
         else:
             assert other == value, key
 
@@ -568,7 +599,19 @@ def test_bundled_netlib_greenbea_infeasible_variant_is_infeasible(
     assert infeasible_payload != feasible_payload
 
     dataset = get_dataset("netlib")(repo_root=repo_root, subset="infeasible")
-    problem = dataset.load_problem("greenbea")
+    with pytest.warns(UserWarning, match="greenbea.*not BOUNDS 85BOUND"):
+        problem = dataset.load_problem("greenbea")
+    # The file's second bound set, 85BOUND, bounds four columns above that
+    # the first leaves without an upper bound.
+    import highspy
+
+    (tmp_path / "greenbea.mps").write_bytes(infeasible_payload)
+    model = highspy.Highs()
+    model.silent()
+    model.readModel(str(tmp_path / "greenbea.mps"))
+    names = list(model.getLp().col_names_)
+    columns = [names.index(name) for name in ("DFY...VE", "PGL5DNAN", "PGL5DNAW", "PGL5DNPG")]
+    assert np.isposinf(split_variable_bounds(problem.qp).upper[columns]).all()
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     result = get_solver("highs")({"verbose": False}).solve(problem, artifacts)
@@ -918,7 +961,7 @@ def _write_minimal_qplib(path: Path, *, direction: str = "minimize") -> None:
     body = "\n".join(
         [
             "TINY",
-            "QCB",
+            "CCB",
             direction,
             "1 variables",
             "0 constraints",
@@ -1035,7 +1078,7 @@ def test_qplib_loader_with_constraints_assembles_a_and_bounds(tmp_path: Path):
     body = "\n".join(
         [
             "TINY_WITH_CON",
-            "QCB",
+            "LCL",
             "minimize",
             "1 variables",
             "1 constraints",  # m = 1
@@ -1076,6 +1119,8 @@ def test_qplib_loader_with_constraints_assembles_a_and_bounds(tmp_path: Path):
     # Bounds: [user_l=0, var_l=0] / [user_u=10, var_u=5].
     assert list(qp["l"]) == [0.0, 0.0]
     assert list(qp["u"]) == [10.0, 5.0]
+    assert list(qp["variable_bounds"]["rows"]) == [1]
+    assert list(qp["variable_bounds"]["columns"]) == [0]
 
 
 def test_qplib_loader_tolerates_blank_lines(tmp_path: Path):
@@ -1088,7 +1133,7 @@ def test_qplib_loader_tolerates_blank_lines(tmp_path: Path):
     body = "\n".join(
         [
             "TINY_BLANK",
-            "QCB",
+            "LCB",
             "",  # spurious blank line before direction
             "minimize",
             "1 variables",
@@ -1155,6 +1200,7 @@ def test_bundled_data_without_a_root_is_a_clear_error(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="no bundled data") as excinfo:
         netlib.data_status()
     assert "pip install -e" in str(excinfo.value) and "--data-root" in str(excinfo.value)
+    assert "--option data_root=PATH for bench list and bench data" in str(excinfo.value)
 
     config = tmp_path / "netlib.yaml"
     config.write_text(
@@ -1198,6 +1244,11 @@ def test_data_root_works_without_a_checkout_or_a_repo_root(tmp_path, monkeypatch
 
     netlib = get_dataset("netlib")(data_root=str(data_root))
     assert netlib.data_status().available
+    # The commands that work on one dataset take it as an option of the dataset.
+    for command in (["list", "problems"], ["data", "status"]):
+        listed = CliRunner().invoke(main, [*command, "netlib", "--option", f"data_root={data_root}"])
+        assert listed.exit_code == 0, listed.output
+        assert str(data_root) in listed.output
 
     config = tmp_path / "netlib.yaml"
     config.write_text(
@@ -1538,19 +1589,10 @@ def test_miplib_prepare_without_network_uses_the_local_instances(monkeypatch, tm
         empty.prepare_data()
 
 
-class _FakeResponse:
+class _FakeResponse(io.BytesIO):
     def __init__(self, body=b"", headers=None):
-        self._body = body
+        super().__init__(body)
         self.headers = headers or {}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def read(self):
-        return self._body
 
 
 def test_miplib_download_keeps_only_a_complete_gzip_payload(monkeypatch, tmp_path: Path):

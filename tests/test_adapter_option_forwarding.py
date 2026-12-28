@@ -57,34 +57,6 @@ def test_highs_max_iter_tolerates_missing_qp_iteration_limit_on_old_highspy():
     assert options.get("pdlp_iteration_limit") == 50
 
 
-def test_scs_threads_detection_falls_back_to_marking_ignored(monkeypatch):
-    """If the installed SCS does not accept ``num_threads`` (the kwarg
-    only exists on OpenMP builds), the adapter must mark the request
-    ignored instead of letting the C extension raise TypeError.
-
-    Pre-fix: ``threads: 2`` would crash a stock SCS build with
-    ``TypeError: 'num_threads' is an invalid keyword argument``.
-    """
-    import solver_benchmarks.solvers.scs_adapter as scs_mod
-
-    monkeypatch.setattr(scs_mod, "_scs_supports_num_threads", lambda: False)
-    # Reset the cache so the test does not depend on test ordering.
-    monkeypatch.setattr(scs_mod, "_SCS_NUM_THREADS_SUPPORTED", None)
-
-    settings = {"threads": 2, "verbose": False}
-    info: dict = {}
-
-    # Inline what the adapter does at the threads-translation point.
-    from solver_benchmarks.solvers.base import mark_threads_ignored, pop_threads
-
-    threads = pop_threads(settings)
-    if threads is not None and not scs_mod._scs_supports_num_threads():
-        mark_threads_ignored(info, threads)
-
-    assert "num_threads" not in settings
-    assert info == {"threads_ignored": True, "threads_requested": 2}
-
-
 def test_clarabel_threads_only_injected_when_settings_has_attr(monkeypatch):
     """Pre-fix the adapter unconditionally added both ``max_threads``
     and ``threads`` to the kwargs forwarded into Clarabel, then later
@@ -122,8 +94,7 @@ def test_clarabel_threads_only_injected_when_settings_has_attr(monkeypatch):
 def test_clarabel_threads_marks_ignored_when_no_thread_attr():
     """If Clarabel exposes neither ``max_threads`` nor ``threads``, the
     cross-adapter ``threads`` request should be recorded as ignored on
-    info (mirroring SCS without OpenMP) instead of being silently
-    dropped."""
+    info instead of being silently dropped."""
     from solver_benchmarks.solvers.base import mark_threads_ignored
 
     class NoThreadSettings:

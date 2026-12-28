@@ -17,6 +17,7 @@ rather than adapters:
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -688,14 +689,6 @@ def test_ecos_rejects_indefinite_coupled_block_in_a_large_p():
     assert _psd_square_root(sp.csc_matrix(p)) is None
 
 
-def test_ecos_times_the_socp_reformulation(tmp_path):
-    result = _solve("ecos", QP, _feasible_qp(), {}, tmp_path)
-    assert result.status == status.OPTIMAL
-    reformulation = result.info["socp_reformulation_seconds"]
-    assert reformulation > 0.0
-    assert result.run_time_seconds >= reformulation
-
-
 def test_ecos_translates_shared_aliases(tmp_path):
     result = _solve(
         "ecos", CONE, _feasible_cone_lp(), {"max_iter": 2, "eps_abs": 1e-6, "eps_rel": 1e-5},
@@ -1160,6 +1153,10 @@ def test_sdpa_options_defaults_and_translation(tmp_path):
         "numThreads": 2,
     }
     assert "threads_ignored" not in info
+    # epsilonStar is the absolute tolerance (infeasibility), epsilonDash the
+    # relative one (gap).
+    options = _sdpa_options({"eps_abs": 1e-5, "eps_rel": 1e-4}, tmp_path)
+    assert (options["epsilonStar"], options["epsilonDash"]) == (1e-5, 1e-4)
 
 
 @pytest.mark.parametrize("key, good, bad", [
@@ -1176,6 +1173,20 @@ def test_sdpa_method_parameters_take_only_values_sdpa_python_accepts(tmp_path, k
     assert _sdpa_options({key: good}, tmp_path)[key] == good
     with pytest.raises(SolverConfigError, match=key):
         _sdpa_options({key: bad}, tmp_path)
+
+
+def test_scs_takes_alpha_2_only_together_with_restart(tmp_path):
+    # As the development builds with ``restart`` do (configs/scs_restart_*.yaml).
+    from solver_benchmarks.solvers.base import SolverConfigError
+    from solver_benchmarks.solvers.scs_adapter import _check_setting_values
+
+    _check_setting_values({"restart": True, "alpha": 2.0}, {})
+    for settings in ({"alpha": 2.0}, {"restart": False, "alpha": 2.0}, {"restart": True, "alpha": 2.1}):
+        with pytest.raises(SolverConfigError, match="alpha"):
+            _check_setting_values(settings, {})
+    # A release still refuses the arm, by the setting it does not know.
+    with pytest.raises(SolverConfigError, match="restart"):
+        _solve("scs", CONE, _feasible_cone_lp(n=10, m=20), {"restart": True, "alpha": 2.0}, tmp_path)
 
 
 def test_sdpa_defaults_to_one_thread_and_native_settings_win(tmp_path):
@@ -1330,18 +1341,20 @@ def test_clarabel_accepts_a_single_zero_gap_or_infeasibility_tolerance(settings,
     assert result.status == status.OPTIMAL
 
 
-def test_clarabel_backend_missing_on_this_host_is_unavailable(tmp_path):
-    # "Bad settings: Problem with mkl solver (not available)": a valid backend
-    # whose library is missing is a broken environment, not a typo that
-    # would stop the solver.
+@pytest.mark.parametrize("backend", ["mkl", "panua"])
+def test_clarabel_backend_missing_on_this_host_is_unavailable(backend, tmp_path):
+    # A documented backend that is not on this host is a broken environment,
+    # not a typo that would stop the solver. Clarabel says "Problem with mkl
+    # solver (not available)" if the wheel supports it, and what it says of a
+    # typo ("Bad value for field") if the wheel was built without it.
     from solver_benchmarks.solvers.base import SolverUnavailable
 
     try:
-        result = _solve("clarabel", CONE, _feasible_cone_lp(), {"direct_solve_method": "mkl"}, tmp_path)
+        result = _solve("clarabel", CONE, _feasible_cone_lp(), {"direct_solve_method": backend}, tmp_path)
     except SolverUnavailable as exc:
-        assert "not available" in str(exc)
+        assert f"{backend!r} is not available" in str(exc)
     else:
-        pytest.skip(f"MKL loads on this host ({result.status})")
+        pytest.skip(f"{backend} loads on this host ({result.status})")
 
 
 def test_clarabel_enum_setting_typo_is_a_config_error(tmp_path):
@@ -1473,6 +1486,34 @@ def test_solver_type_error_about_a_setting_is_a_config_error(solver_name, settin
 
     with pytest.raises(SolverConfigError):
         _solve(solver_name, CONE, _feasible_cone_lp(n=5, m=10), settings, tmp_path)
+
+
+@pytest.mark.parametrize("total, expected", [
+    (2.0, 2.0),
+    # Missing, not a time, or longer than the call it is a part of: the call.
+    (None, 7.0), (float("nan"), 7.0), (-3.0, 7.0), (9.0, 7.0),
+])
+def test_sdpa_run_time_leaves_out_sdpa_pythons_error_check(monkeypatch, tmp_path, total, expected):
+    """sdpa-python stops its total when it has the solution; its solve() then
+    recomputes the errors, up to 139 s after an 11 s solve (SDPLIB equalG51)."""
+    sdpap = pytest.importorskip("sdpap")
+    from solver_benchmarks.solvers import sdpa_adapter
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(sdpa_adapter, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    real = sdpap.solve
+
+    def solve(*args):
+        x, y, sdpap_info, time_info, sdpa_info = real(*args)
+        clock.now += 7.0
+        time_info = {key: value for key, value in time_info.items() if key != "total"}
+        return x, y, sdpap_info, time_info if total is None else {**time_info, "total": total}, sdpa_info
+
+    monkeypatch.setattr(sdpap, "solve", solve)
+    result = _solve("sdpa", CONE, _feasible_cone_lp(), {}, tmp_path)
+    assert result.status == status.OPTIMAL
+    assert result.run_time_seconds == expected
+    assert result.info["solve_call_seconds"] == 7.0
 
 
 def test_sdpa_problem_without_rows_is_a_solver_error(tmp_path):

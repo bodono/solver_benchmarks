@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import difflib
-import gzip
-import io
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -12,6 +10,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import scipy.io
+import scipy.sparse as sp
 
 # Re-exported: the download helpers write their files with it.
 from solver_benchmarks.core.atomic import atomic_write_bytes as atomic_write_bytes
@@ -25,35 +24,33 @@ def loadmat(file, **kwargs) -> dict:
     1.20; the .mat loaders ask for matrices explicitly, as every other loader
     returns. Versions without the ``spmatrix`` keyword return matrices anyway;
     on those the call is repeated without it, from the start of ``file`` if
-    it is a stream (the first attempt may have read from it). Any other
-    TypeError is raised as it is.
+    it is a stream (the first attempt may have read from it). SciPy 1.16
+    fails to make a matrix of a big-endian file's sparse variable (some of
+    DIMACS's), so its arrays are converted here. Any other error is raised as
+    it is.
     """
     try:
         return scipy.io.loadmat(file, spmatrix=True, **kwargs)
     except TypeError as exc:
         if "spmatrix" not in str(exc):
             raise
-        if hasattr(file, "seek"):
-            file.seek(0)
-        return scipy.io.loadmat(file, **kwargs)
+        options = {}
+    except ValueError as exc:
+        if "does not support dtype" not in str(exc):
+            raise
+        options = {"spmatrix": False}
+    if hasattr(file, "seek"):
+        file.seek(0)
+    data = scipy.io.loadmat(file, **options, **kwargs)
+    return {name: _native_matrix(value) if options and sp.issparse(value) else value for name, value in data.items()}
 
 
-def validate_gzip_payload(compressed: bytes) -> None:
-    """Verify ``compressed`` is a complete, well-formed gzip stream.
-
-    Streaming-decompresses the whole payload (in 64 KiB chunks so peak
-    memory stays bounded by the chunk size, not the decompressed body)
-    and surfaces ``OSError`` / ``EOFError`` from gzip's CRC and
-    end-of-stream checks. A peek-one-byte probe (``GzipFile.read(1)``)
-    only validates the gzip header; a truncated tail with a missing
-    CRC32 / EOF marker passes the probe but blows up at the next
-    parse, and the atomic-write commit means subsequent runs reuse the
-    corrupt cache file forever.
-    """
-    chunk_size = 64 * 1024
-    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-        while stream.read(chunk_size):
-            pass
+def _native_matrix(array) -> sp.csc_matrix:
+    """A csc or coo array as a matrix with its values in this machine's byte order."""
+    values = array.data.astype(array.data.dtype.newbyteorder("="))
+    if array.format == "csc":
+        return sp.csc_matrix((values, array.indices, array.indptr), shape=array.shape)
+    return sp.csc_matrix((values, (array.row, array.col)), shape=array.shape)
 
 
 @dataclass(frozen=True)
@@ -259,10 +256,10 @@ class Dataset(ABC):
         )
 
     def missing_data_message(self) -> str:
-        if self.automatic_download:
-            return f"No local data found. Run `bench data prepare {self.dataset_id}`."
-        if self.prepare_command:
-            return f"No local data found. Run `{self.prepare_command}` if source data is available."
+        # The command depends on the repository root and the options given, so
+        # the callers that know them print it (see data_prepare_command).
+        if self.automatic_download or self.prepare_command:
+            return "No local data found."
         return "No local data found and no automatic preparation command is registered."
 
     def prepare_data(
@@ -286,7 +283,8 @@ class Dataset(ABC):
                 f"{path} does not exist, and this install of solver_benchmarks has no bundled "
                 "data: the data ships with the repository. Install with `pip install -e .` from "
                 "a clone, or pass --repo-root naming a checkout or --data-root naming a data "
-                "directory (repo_root= / data_root= in Python)."
+                "directory (--option data_root=PATH for bench list and bench data; repo_root= / "
+                "data_root= in Python)."
             )
         return path
 

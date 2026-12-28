@@ -128,12 +128,12 @@ Current maintained adapters:
 | Kennington | `kennington` | LP as QP | Standard NETLIB Kennington subset (16 instances). Bundled in the repo as decoded MPS — NETLIB hosts these in EMPS (compressed-MPS) format, which HiGHS cannot read, so the prepare path copies from the bundled checkout instead of fetching from the network (the EMPS decoder in `transforms/emps.py`, used for Mittelmann's EMPS files, would also decode the NETLIB originals). |
 | Liu-Pataki | `liu_pataki` | Cone/SDP | Bundled infeasible and weakly infeasible SeDuMi `.mat` SDP instances; converted to canonical PSD triangle cones. |
 | MIPLIB root LP relaxation | `miplib` or `miplib_lp_relaxation` | LP as QP | Integrality is ignored; root-node LP relaxation only; downloads official MIPLIB 2017 benchmark `.mps.gz` files on request. |
-| QPLIB | `qplib` | QP | Uses QPLIB parser without CVXPY; supports category filters such as `subset: ccb` (categories come from `list_convex_qps.txt` in the data folder, else from the one bundled in the checkout, so they also work with another `data_root`). A download is parsed before it is cached, and only a transport failure (not an HTTP error such as a 404) is retried over plain HTTP. The objective is read as on qplib.zib.de: 1/2 x'Q0 x with Q0 the listed lower triangle, so each listed off-diagonal entry counts once (rows recorded before this convention for 8515, 8559, 8567, 8790, 8792, 8845, 8906 and 8991 are for other problems). |
+| QPLIB | `qplib` | QP | Uses QPLIB parser without CVXPY; supports category filters such as `subset: ccb` (categories come from `list_convex_qps.txt` in the data folder, else from the one bundled in the checkout, so they also work with another `data_root`). A download is parsed before it is cached, and only a transport failure (not an HTTP error such as a 404) is retried over plain HTTP. The objective is read as on qplib.zib.de: 1/2 x'Q0 x with Q0 the listed lower triangle, so each listed off-diagonal entry counts once (rows recorded before this convention for 8515, 8559, 8567, 8790, 8792, 8845, 8906 and 8991 are for other problems, and a resume solves QPLIB again). An instance with integer variables, quadratic constraints or a nonconvex objective, by the type code in its file, is refused. |
 | Mittelmann | `mittelmann` | LP as QP | External ASU lptestset downloads; default prepare downloads `qap15`. |
 | Mittelmann SDP | `mittelmann_sdp` | Cone/SDP | Mittelmann's SDP test set in SDPA-S sparse format; downloads from `plato.asu.edu`. The default subset is truss topology design (`trto3`, `buck3`), `rose13`, `cnhil8`, `biggs` and one maxcut relaxation (`G40mc`, a PSD block of order 2000); some take a minute or more. Each file's problem `min c'x` s.t. `sum_k x_k F_k - F_0` PSD is posed, as for SDPLIB. A plain `.dat-s` is preferred to a `.dat-s.gz` of the same name. |
 | SDPLIB | `sdplib` | Cone/SDP | Reads converted `.jld2` files (or original `.dat-s` files placed beside the archive); requires `h5py`. Problems are posed with the block structure the original SDPLIB files declare (several semidefinite blocks, and diagonal blocks as nonnegative rows); the converted files store each constraint as one matrix and record the structure apart, as `blockvec`. `dataset_options.subset: feasible` (default), `infeasible` (the four instances `infd1`, `infd2`, `infp1`, `infp2`) or `all`. `dataset_options.blocks: merged` poses each problem read from the archive as one semidefinite block of the full order instead, as results from before the loader gave the block-diagonal problems their declared blocks were produced (an original `.dat-s` file has no merged form). |
 | TSPLIB MaxCut SDP | `tsplib_sdp` | Cone/SDP | Goemans-Williamson MaxCut SDP relaxations of TSPLIB instances; supports EUC_2D/3D, MAN/MAX, GEO, ATT, and EXPLICIT weight types. A download is parsed before it is cached. |
-| DIMACS | `dimacs` | Cone | Reads SeDuMi-format `.mat` and `.mat.gz` and poses the file's dual, `maximize b'y` subject to `c - A'y in K*`, as `minimize -b'y`: rows in SeDuMi's order (free, linear, second-order, PSD), each PSD block as the scaled lower triangle of its symmetric part. The recorded objective is `-max b'y` of the SeDuMi pair: minus the challenge's published value for the instances published as `min c'x` (`nb`, `nql*`, `qssp*`, `truss*`, `sched*`, ...), and equal to it for `hamming_*` and `torus*`, which are published as the theta number or max-cut bound, the value `-max b'y`. `filtinf1`, the library's infeasible variant of `filter48_socp`, is recorded as expected infeasible. Rotated Lorentz cones are not yet supported. |
+| DIMACS | `dimacs` | Cone | Reads SeDuMi-format `.mat` and `.mat.gz` and poses the file's dual, `maximize b'y` subject to `c - A'y in K*`, as `minimize -b'y`: rows in SeDuMi's order (free, linear, second-order, PSD), each PSD block as the scaled lower triangle of its symmetric part. The recorded objective is `-max b'y` of the SeDuMi pair: minus the challenge's published value for the instances published as `min c'x` (`nb`, `nql*`, `qssp*`, `truss*`, `sched*`, ...), and equal to it for `hamming_*` and `torus*`, which are published as the theta number or max-cut bound, the value `-max b'y`. `filtinf1`, the library's infeasible variant of `filter48_socp`, is recorded as `unbounded`: as posed here it is primal feasible and dual infeasible, so only a dual-infeasibility certificate solves it. Rotated Lorentz cones are not yet supported. |
 | CBLIB | `cblib` | Cone | Downloads CBF files; the parser handles continuous linear (`L=`/`L+`/`L-`/`F`), second-order (`Q` and rotated `QR`), and exponential (`EXP`/`EXP*`) cone instances. Instances using other cone kinds (PSD, integer, etc.) are *hidden* from `list_problems()` by default; pass `dataset_options.include_unsupported=true` to surface them with `metadata["supported"]=False`. Listing reads only each file's header (the sections before the first coordinate section); a file that cannot be read is skipped with a warning, and a plain `.cbf` is preferred to a `.cbf.gz` of the same name. A maximisation is posed as the minimisation of minus its objective, with `original_obj_type: max` in the metadata. |
 | MPC QP Benchmark | `mpc_qpbenchmark` | QP | Downloads structured MPC QPs from `qpsolvers/mpc_qpbenchmark`, at a pinned commit (`MPC_QPBENCHMARK_REVISION`). `.npz` files are read without unpickling: an object array is accepted only as a `None` placeholder for a missing array. `P` may be the whole symmetric Hessian or one triangle of it, which is mirrored; a `P` that is neither is rejected, and so is a file whose arrays do not fit together (`P` not `n x n` for `n = len(q)`, `G` or `A` without `n` columns, `G` without `h` or `A` without `b`, a right-hand side or `lb`/`ub` of the wrong length), with an error naming the file and the array. |
 | LIBSVM-derived QP | `libsvm_qp` | QP | SVM dual or Markowitz portfolio QPs built from LIBSVM datasets; produces realistic ML/finance-shaped QPs absent from classical test sets. Problems are named `<kind>_<data set>` (`svm_dual_heart`). Without `subset` the dataset lists its six default data sets; another one is selected by naming its data set in `subset` (`subset: a1a`), and `include: [svm_dual_a1a]` alone is an error that says so. Preparing a problem named that way (from `include`, once the subset selects it) downloads its data set. |
@@ -161,8 +161,12 @@ and it becomes the problem's `P` (none of the bundled files has one). A column
 whose only bound is an `UP` bound below zero is taken as free below, as CPLEX,
 Gurobi and lp_solve read it, with a warning; HiGHS alone keeps the default
 lower bound 0, which makes the problem infeasible. A lower bound the file
-states is kept. Compressed files are decompressed in pieces to a temporary
-file for HiGHS, never whole in memory.
+states is kept. Of several sets in an RHS, RANGES or BOUNDS section the first is
+used, as the MPS convention has it, with a warning; HiGHS alone merges them. Of
+the bundled files only the infeasible NETLIB `greenbea` has a second set: rows
+recorded before are for a merged problem, also infeasible, so a resume solves
+the infeasible subset again. Compressed files are decompressed in pieces to a
+temporary file for HiGHS, never whole in memory.
 
 Check local dataset availability:
 
@@ -184,26 +188,43 @@ are prepared explicitly. The convention is:
   them are on disk and others are not, the run stops naming the missing ones
   instead of solving only the rest. For a dataset that cannot download its data
   (`cutest_qp`), the problems present are solved and the missing ones get a
-  warning naming the dataset's prepare command. Subset problems that
+  warning naming the dataset's prepare command. A problem whose file is on disk
+  but which the dataset does not list (CBLIB leaves out mixed-integer and
+  semidefinite instances and files it cannot read) is reported as that, with
+  the file's path: an error for a name in `include`, a warning for one in
+  `subset` (the run solves the others). Subset problems that
   `include` / `exclude` leave out are neither checked nor prepared. A name the
   dataset cannot have (a bundled dataset lists all it has, and a dataset with a
   name subset lists only those) fails the run with a suggestion, and says how
   to add it to the subset when it is outside it.
 - `bench run CONFIG --prepare-data` or `run.auto_prepare_data: true` prepares
   data implied by the config before solving. If `include` is set, those problem
-  names are prepared. If `dataset_options.subset: all` is set, the dataset's
-  full remote index is prepared. If the subset names problems, those are
-  prepared: a single name (a number such as `subset: 8790` included), a list
-  or a comma-separated string, for the datasets whose `subset` takes problem
+  names are prepared; when a run-level `include` applies to several datasets,
+  each name that none of them solves yet is asked of them in turn until one
+  provides it. A name two datasets share is then solved where it is on disk; to
+  solve both, give each dataset its own `include`. If `dataset_options.subset: all` is set, the same problems are
+  prepared as with `bench data prepare DATASET --all`. If the subset names
+  problems, those are prepared: a single name (a number such as
+  `subset: 8790` included), a list or a comma-separated string, for the datasets whose `subset` takes problem
   names (`qplib`, where a category such as `ccb`
   also works, `mpc_qpbenchmark`, `cutest_qp`, `cblib`, `mittelmann_sdp`,
   `tsplib_sdp`, `dc_opf` and `libsvm_qp`). Otherwise the dataset's small
   default subset is prepared. Requested problems that are already present are
   not requested again, and a failed preparation stops the run with an error
-  naming the dataset.
+  naming the dataset and each problem that failed.
 - `bench data prepare DATASET` downloads or extracts a small default subset.
 - `bench data prepare DATASET --problem NAME` prepares one or more named problems.
-- `bench data prepare DATASET --all` opts into the largest known source for that dataset.
+- `bench data prepare DATASET --all` prepares the dataset's full index. The
+  sources of `mittelmann_sdp`, `tsplib_sdp` and `libsvm_qp` have no index to
+  follow: for them it is the default subset, with a warning. An index that
+  names no problem (a maintenance page, say) is an error.
+- A problem that cannot be downloaded does not keep the others from being
+  prepared: the command goes on, then fails naming each problem that is
+  missing and why. A full disk stops it at once. An empty or damaged download
+  is never cached; one cut short is caught by the length the server announced
+  or by the end of the file format. LIBSVM text has no such end, so a body
+  without a final newline is refused, and so is one of the six default data
+  sets with too few rows.
 - Prepared files are cached under `problem_classes/<dataset>_data` or the
   dataset-specific cache directory and reused by later runs.
 
@@ -254,11 +275,11 @@ the official Challenge index and therefore depends on that external host.
 
 Mittelmann preparation accepts both bzip2-compressed MPS and NETLIB EMPS
 files. EMPS files are decoded in Python, with checksum validation, and the
-resulting MPS is checked with HiGHS before it is cached. Running preparation
-again also repairs EMPS files saved with an `.mps` suffix by older versions.
+resulting MPS is checked with HiGHS before it is cached. An EMPS file that an
+older version saved with an `.mps` suffix, on which every solve fails, is
+repaired by `bench data prepare mittelmann --problem NAME`; `--prepare-data`
+does not do it, as it leaves problems that are already there alone.
 Already cached standard MPS files are reused without a full validation parse.
-An empty remote index is an error for `mittelmann --all`; the default
-preparation command intentionally downloads only `qap15`.
 
 SDPLIB is different from the download-backed datasets above: the maintained
 adapter reads converted `.jld2` files, or extracts them from
@@ -325,10 +346,10 @@ index. MIPLIB `--all` follows the official MIPLIB 2017 benchmark v2 instance
 list, and `bench data prepare miplib --option max_size_mb=5` downloads only
 benchmark instances whose compressed `.mps.gz` file is at most 5 MB: an
 instance already on disk is sized there, and only the missing ones are asked
-for by HEAD request. When the benchmark index cannot be fetched but instances
-are on disk, those are used, with a warning. QPLIB `--all` uses
-`list_convex_qps.txt` from the data folder, else the one bundled in
-`problem_classes/qplib_data`.
+for by HEAD request. When the benchmark index cannot be fetched, or names no
+instance, but instances are on disk, those are used, with a warning. QPLIB
+`--all` uses `list_convex_qps.txt` from the data folder, else the one bundled
+in `problem_classes/qplib_data`.
 
 Benchmark runs can opt into preparation:
 
@@ -453,17 +474,17 @@ Current maintained adapters:
 | SCS | `scs` | QP, cone | Supports SCS box-cone form for QPs and native conic data. `max_iter` maps to `max_iters` and `eps` to `eps_abs` / `eps_rel`. A run stopped by `max_iters` or `time_limit_secs` is recorded as `max_iter_reached` / `time_limit` (SCS's own text, e.g. `solved (inaccurate - reached max_iters)`, is kept in `info.raw_status`), not as `optimal_inaccurate`. A `time_limit` covers setup as well: SCS's own `time_limit_secs` covers only its iterations, so the adapter constructs the solver, times that, and gives the solve the rest of the limit through `SCS.update` (scs-python with bodono/scs-python#267); if setup used the whole limit the solve is skipped and the row is `time_limit` with `info.solve_skipped`. An SCS whose `update` cannot change settings gets the whole limit at construction, as before. `info.scs_time_limit_mode` is `solve_minus_setup`, `construction`, or `construction_after_update_error` (an `update` that raised; not expected, and `make_figures` warns about it), with `info.scs_time_limit_secs_given` (and `info.scs_setup_seconds` when measured). Problem data SCS refuses (a non-convex `P`, crossed bounds, non-finite entries, no constraint rows) is `solver_error`; an unknown setting or a value SCS refuses is a configuration error. |
 | Clarabel | `clarabel` | QP, cone | Uses nonnegative cone conversion for QPs and native zero/nonnegative/SOC/PSD/exponential (`ep`) and power (`p`, 0 < alpha < 1) cones; exponential and power cone rows pass through unchanged (Clarabel uses the same orientation as SCS), dual exponential (`ed`) and dual power (negative alpha) cones are skipped. `eps` / `eps_abs` / `eps_rel` map onto `tol_feas`, `tol_gap_abs`, `tol_gap_rel`; a negative or non-finite tolerance is refused, and so are `tol_feas: 0` and `tol_gap_abs` and `tol_gap_rel` both 0, which can never be met; one zero gap or infeasibility tolerance (e.g. `eps_rel: 0`) is a valid absolute-only or relative-only test. `threads` sets `max_threads`, one unless set. A `direct_solve_method` Clarabel knows but cannot load on this host (`mkl`, `panua`) stops the solve as a `worker_error` (`SolverUnavailable`); an unknown one is a rejected setting. Clarabel relabels a stop at `max_iter` or `time_limit` as `AlmostSolved` (or `Almost*Infeasible`) when the last iterate meets its reduced tolerances; such a stop is `max_iter_reached` / `time_limit`, with Clarabel's status in `info.raw_status`, while an `Almost*` status for any other stop stays `*_inaccurate`. On some SDPs Clarabel's chordal decomposition (on by default) reports `Solved` at a point that misses the original constraints by far more than its tolerance (SDPLIB `control1`: 18.05 against the optimum 17.7846, harness `dual_res_rel` about 2e-2); the KKT record shows it, and `chordal_decomposition_enable: false` solves that instance. |
 | OSQP | `osqp` | QP | Direct QP adapter. |
-| ECOS | `ecos` | QP, cone (LP/SOCP/expcone) | Interior-point conic solver. QPs are reformulated to SOCP via the standard epigraph trick with `P = R'R`; the SOC dim is `rank(P) + 2`. A row/column of `P` whose only entry is its diagonal gives an `R` row `sqrt(p_ii)` (so a diagonal `P` works at any size); only the rows/columns coupled by off-diagonal entries are factored densely, one connected block at a time (Cholesky for PD, eigendecomposition for rank-deficient PSD, keeping every eigenvalue above the block's round-off `k * eps * max|eigenvalue|`, so `R'R` reproduces `P` even when its spectrum spans many orders of magnitude; an eigenvalue below `-1e-12` times the scale of `P` makes `P` indefinite and the problem `skipped_unsupported`). A QP whose coupled blocks would need more than 2000² dense entries together (for example one coupled block larger than 2000 × 2000, as in CVXQP*_L) is skipped as `skipped_unsupported` instead of densified; mostly diagonal problems such as MOSARQP1 (10 coupled rows of 2500) and STCQP1/2 (1534 of 4097) are solved. The reformulation is included in `run_time_seconds` (and recorded as `info.socp_reformulation_seconds`). `max_iter` maps to `max_iters`, `eps` / `eps_abs` to `feastol` and `abstol`, `eps_rel` to `reltol`; an unknown setting or a value ECOS refuses is a configuration error. ECOS answers "close to optimal" (exit flags 10-12) when it stops at `max_iters` with an iterate within its reduced tolerances; that stop is `max_iter_reached` (ECOS's text in `info.raw_status`), and the same flags for an earlier stop stay `*_inaccurate`. PSD cones not supported. |
+| ECOS | `ecos` | QP, cone (LP/SOCP/expcone) | Interior-point conic solver. QPs are reformulated to SOCP via the standard epigraph trick with `P = R'R`; the SOC dim is `rank(P) + 2`. A row/column of `P` whose only entry is its diagonal gives an `R` row `sqrt(p_ii)` (so a diagonal `P` works at any size); only the rows/columns coupled by off-diagonal entries are factored densely, one connected block at a time (Cholesky for PD, eigendecomposition for rank-deficient PSD, keeping every eigenvalue above the block's round-off `k * eps * max|eigenvalue|`, so `R'R` reproduces `P` even when its spectrum spans many orders of magnitude; an eigenvalue below `-1e-12` times the scale of `P` makes `P` indefinite and the problem `skipped_unsupported`). A QP whose coupled blocks would need more than 2000² dense entries together (for example one coupled block larger than 2000 × 2000, as in CVXQP*_L) is skipped as `skipped_unsupported` instead of densified; mostly diagonal problems such as MOSARQP1 (10 coupled rows of 2500) and STCQP1/2 (1534 of 4097) are solved. The KKT residuals use the multiplier ECOS returns for `Rx` as the QP's dual point for the quadratic term (`kkt.quad_dual`): that is what its tolerances bound, though more loosely than those of a QP solver (35 of its 49 claims on the 59 smallest Maros-Meszaros QPs with a quadratic term pass the verification at its defaults). The reformulation is included in `run_time_seconds` (and recorded as `info.socp_reformulation_seconds`). `max_iter` maps to `max_iters`, `eps` / `eps_abs` to `feastol` and `abstol`, `eps_rel` to `reltol`; an unknown setting or a value ECOS refuses is a configuration error. ECOS answers "close to optimal" (exit flags 10-12) when it stops at `max_iters` with an iterate within its reduced tolerances; that stop is `max_iter_reached` (ECOS's text in `info.raw_status`), and the same flags for an earlier stop stay `*_inaccurate`. PSD cones not supported. |
 | CVXOPT | `cvxopt` | QP, cone (LP/QP/SOCP/SDP) | Interior-point solver supporting QPs natively plus PSD cones (canonical PSD-vec layout converted to BLAS unpacked-L automatically). Problems with a linear objective (LP/SOCP/SDP) go through `cvxopt.solvers.conelp`, which certifies primal and dual infeasibility; problems with a quadratic objective go through `coneqp`, which cannot. `conelp`'s infeasibility test divides a residual by minus the objective, so at its least-squares starting point it only checks whether that objective exceeds `1/feastol` in magnitude; a claim at iteration 0 (NETLIB agg, agg2, agg3, grow7) is discarded and the problem solved with `coneqp` (`info.conelp_discarded_claim`, time of both calls reported). A later claim can be false as well on a badly scaled feasible problem (NETLIB scagr25, gfrd-pnc, nesm), with a scaled residual that passes the certificate check, so the adapter also solves such a problem with `coneqp`: the claim stands unless `coneqp` finds a solution, which is then reported (`info.coneqp_cross_check`; a genuinely infeasible problem costs two solves). NETLIB shell remains a false claim (`coneqp` fails on it). With second-order cones the adapter passes `conelp` the sparse `chol` KKT solver `coneqp` used, not CVXOPT's dense `qr` default, which turned DIMACS sched_50_50_scaled from `optimal` in 80 s into an error after 490 s. PSD-only problems keep `qr`: `conelp` with `chol` fails on SDPLIB control1 and hinf9 and is inaccurate on control2 and truss6/7, which `qr` solves; `qr` is slower (qap6/7 about 8x) and stops at `maxiters` on hinf1/6/14 and qap6/7. `kktsolver` overrides either choice. A problem without cone rows (equalities only) is solved by `coneqp`'s single KKT solve of `[[P, A'], [A, 0]]`, which always says `optimal`; a CVXOPT residual above `feastol` makes it `optimal_inaccurate` (below 1e-3) or `solver_error`. The default `chol2` KKT solver returns such a wrong point for singular `P` (HS52, GENHS28), so when `n + p` is at most 2000 the adapter uses the `ldl` KKT solver; `ldl` factors the KKT matrix as a dense array (7.3 GB for AUG2DC, `n + p` = 30200), so larger systems keep `chol2`. CVXOPT's `unknown` status is `max_iter_reached` only when `maxiters` was reached; an earlier stop is `optimal_inaccurate` when gap and residuals are below 1e-3 and `solver_error` otherwise. Settings are CVXOPT's options (`maxiters`, `abstol`, `reltol`, `feastol`, `refinement`, `kktreg`, ...) plus `kktsolver`; `max_iter` maps to `maxiters`, `eps` / `eps_abs` to `abstol` and `feastol`, `eps_rel` to `reltol`, and any other name raises (CVXOPT would ignore it). CVXOPT checks option values and `kktsolver` in the call that solves, raising the same exception as for numerical trouble, so the adapter checks them first (`maxiters` >= 1, `feastol` > 0, `refinement` >= 0, one of `abstol` / `reltol` positive, `kktsolver` one CVXOPT accepts for the entry point used): a bad value is a configuration error, not `solver_error` on every problem. A numerical failure is `solver_error` with the message on `info.error`. Exponential cones not supported. CVXOPT options live on a global dict; the adapter snapshots and restores it per solve so **sequential** solves in the same process don't leak knobs into each other. This is *not* thread-safe — concurrent in-process solves would still race on the global. The benchmark runner uses subprocess-level parallelism, so this per-process sequential contract is sufficient. |
 | PDLP | `pdlp` | LP-only QP, simple linear cone | Uses OR-Tools directly, no CVXPY. QPs and cone problems with a nonzero `P` are skipped; cone entries without rows (`q: []`, `ep: 0`) are ignored. `max_iter` maps to `iteration_limit`; the legacy `solver_time_limit_sec` spelling is validated like `time_limit` (which wins when both are given). PDLP runs on one thread by default. See [PDLP Notes](#pdlp-notes). |
-| HiGHS | `highs` | QP | Direct LP/QP adapter through `highspy`; strong LP baseline. Model data HiGHS refuses when it is added (a coefficient at or above `large_matrix_value`, an infinite matrix entry, a wrong-signed infinite bound) is `solver_error`, not a solve of the truncated model. An infeasibility claim carries HiGHS's ray as its certificate (`getDualRay` for `primal_infeasible`, `getPrimalRay` for `dual_infeasible`), checked like every other adapter's. When HiGHS proved the claim on the presolved LP, it finds the ray by solving the original LP again without presolve, which can take far longer than the claim (NETLIB gosh: about 0.01 s to the claim, 3 to 7 s to the ray). That time is recorded as `info.certificate_seconds`, is covered by the solver's `time_limit` setting, and counts in `run_time_seconds` when a ray is recorded. `run.timeout_seconds` does not cover it, since the runner does not pass it to the solver: with `timeout_seconds` alone the search for the ray has no limit, and if it outlasts `timeout_seconds` plus the grace the worker is killed and the claim, however quickly it was made, is recorded as a `time_limit` row with no status or info (campaigns set both). An attempt that gives no ray is left out of `run_time_seconds`, since the claim is unverified whatever it cost and counting it would turn a claim made in time into a `time_limit` row (gosh with a 1 s limit). HiGHS gives no ray for an unbounded QP or on NETLIB cplex2, klein1 and qual (its re-solve ends with status Unknown), and highspy 1.15.1 none for a claim made by interior point or PDLP (`solver: ipm`, `pdlp`; 1.16.0 gives one); such a claim, and one whose ray HiGHS fails to produce (an error from the re-solve) or that cannot be used (wrong size, not finite), has no certificate (`info.certificate_unavailable` says why) and counts as unsolved unless `--allow-missing`. `iterations` is the count of the algorithm that finished the solve (QP, else interior point, else PDLP, else simplex); every algorithm's count is on `info`. |
-| ProxQP | `proxqp` | QP | Direct QP adapter through ProxSuite. The adapter builds ProxSuite's QP object (`proxqp.sparse.QP`, or `proxqp.dense.QP` with the dense backend), sets its settings and calls `init` and `solve`, the steps of ProxSuite's one-shot `solve` function (which the adapter called before) in the same order and with the same defaults, so the settings that function takes give the same solves and `run_time_seconds` covers the same work. Settings are that function's keywords (`rho`, `mu_eq`, `mu_in`, `compute_preconditioner` and `default_H_eigenvalue_estimate` go to `init`) and any other field of `proxqp.Settings`, such as its certificate tolerances `eps_primal_inf` and `eps_dual_inf`, which the one-shot function does not take; `sparse_backend` only with the sparse backend; a name ProxQP does not have, or a value of the wrong type, raises `SolverConfigError` naming it, and a setting given as `null` is left at ProxQP's default. ProxSuite's default stopping test checks only the primal and dual residuals and can call a point with a large duality gap solved, so the adapter turns on its duality-gap test (`check_duality_gap: true`, with `eps_duality_gap_abs` / `eps_duality_gap_rel` taken from `eps_abs` / `eps_rel` unless given); the values used are on `info`. With `eps_rel` unset or 0 (ProxQP's default), `eps_abs` is the relative gap tolerance too: an absolute-only gap test is out of reach of double precision when the objective is large (at `eps_abs: 1.0e-9`, Maros-Meszaros QSCAGR25, objective 2e8, ran to `max_iter`, and QPCBOEI1 ended in a false infeasibility). Set `check_duality_gap: false` for ProxSuite's own default, which ProxQP results recorded before this change used. Infeasibility claims carry the harness certificate check: on feasible NETLIB LPs ProxQP often reports `primal_infeasible` (17 of the 30 smallest) and those claims fail the check, and so do most of its claims on infeasible problems: ProxSuite returns its dual iterate, which often is not a certificate within the tolerance. `backend` must be `sparse` or `dense` and `dense` a boolean. |
+| HiGHS | `highs` | QP | Direct LP/QP adapter through `highspy`; strong LP baseline. Model data HiGHS refuses when it is added (a coefficient at or above `large_matrix_value`, an infinite matrix entry, a wrong-signed infinite bound) is `solver_error`, not a solve of the truncated model. An infeasibility claim carries HiGHS's ray as its certificate (`getDualRay` for `primal_infeasible`, `getPrimalRay` for `dual_infeasible`), checked like every other adapter's. When HiGHS proved the claim on the presolved LP, it finds the ray by solving the original LP again without presolve, which can take far longer than the claim (NETLIB gosh: about 0.01 s to the claim, 0.16 s to the ray). That time is recorded as `info.certificate_seconds`, is covered by the solver's `time_limit` setting, and counts in `run_time_seconds` when a ray is recorded. `run.timeout_seconds` does not cover it, since the runner does not pass it to the solver: with `timeout_seconds` alone the search for the ray has no limit, and if it outlasts `timeout_seconds` plus the grace the worker is killed and the claim, however quickly it was made, is recorded as a `time_limit` row with no status or info (campaigns set both). An attempt that gives no ray is left out of `run_time_seconds`, since the claim is unverified whatever it cost and counting it would turn a claim made in time into a `time_limit` row. HiGHS gives no ray for an unbounded QP, and highspy 1.15.1 none for a claim made by interior point or PDLP (`solver: ipm`, `pdlp`; 1.16.0 gives one); such a claim, and one whose ray HiGHS fails to produce (an error from the re-solve) or that cannot be used (wrong size, not finite), has no certificate (`info.certificate_unavailable` says why) and counts as unsolved unless `--allow-missing`. `iterations` is the count of the algorithm that finished the solve (QP, else interior point, else PDLP, else simplex); every algorithm's count is on `info`. For a QP HiGHS by default solves a problem with a small multiple of the identity added to `P` (`qp_regularization_value`, `1e-7`), which often leaves a duality gap above the verification tolerance, so a quarter to a third of its correct optima on small Maros-Meszaros QPs count as `optimal_inaccurate`; `0` closes the gap, but some QPs then fail to solve. |
+| ProxQP | `proxqp` | QP | Direct QP adapter through ProxSuite. The adapter builds ProxSuite's QP object (`proxqp.sparse.QP`, or `proxqp.dense.QP` with the dense backend), sets its settings and calls `init` and `solve`, the steps of ProxSuite's one-shot `solve` function (which the adapter called before) in the same order and with the same defaults, so the settings that function takes give the same solves and `run_time_seconds` covers the same work. Settings are that function's keywords (`rho`, `mu_eq`, `mu_in`, `compute_preconditioner` and `default_H_eigenvalue_estimate` go to `init`) and any other field of `proxqp.Settings`, such as its certificate tolerances `eps_primal_inf` and `eps_dual_inf`, which the one-shot function does not take; `sparse_backend` only with the sparse backend; a name ProxQP does not have, or a value of the wrong type, raises `SolverConfigError` naming it, and a setting given as `null` counts as not given. ProxSuite's default stopping test checks only the primal and dual residuals and can call a point with a large duality gap solved, so the adapter turns on its duality-gap test (`check_duality_gap: true`, with `eps_duality_gap_abs` / `eps_duality_gap_rel` taken from `eps_abs` / `eps_rel` unless given); the values used are on `info`. With `eps_rel` unset or 0 (ProxQP's default), `eps_abs` is the relative gap tolerance too: an absolute-only gap test is out of reach of double precision when the objective is large (at `eps_abs: 1.0e-9`, Maros-Meszaros QSCAGR25, objective 2e8, ran to `max_iter`, and QPCBOEI1 ended in a false infeasibility). Set `check_duality_gap: false` for ProxSuite's own default, which ProxQP results recorded before this change used. Infeasibility claims carry the harness certificate check, and two faults of ProxSuite (read in the 0.7.3 source) matter there. Its primal infeasibility test has the wrong sign on the lower-bound term, so a row with an upper bound alone made it call feasible problems `primal_infeasible` (14 of the 23 smallest feasible NETLIB LPs, and Maros-Meszaros QRECIPE, QETAMACR, QFORPLAN and QSIERRA). The adapter therefore gives every one-sided row as a lower bound, negated if need be, and maps its multiplier back; all of those then solve, but the same fault can now hide a real infeasibility (NETLIB galenet and itest6 run to `max_iter`). And with its preconditioner on, the default, ProxSuite unscales the certificate twice, so a true claim on a badly scaled problem fails the check; `compute_preconditioner: false` avoids that. `backend` must be `sparse` or `dense` and `dense` a boolean. |
 | PIQP | `piqp` | QP | Direct sparse/dense QP adapter. PIQP checks the duality gap against its own `eps_duality_gap_abs` / `eps_duality_gap_rel` (1e-8 / 1e-9); when the config sets `eps_abs` / `eps_rel` (or `eps`) and not those, they follow `eps_abs` / `eps_rel` (`eps_abs` when `eps_rel` is 0), as in the ProxQP adapter, and are listed on `info.settings_translated`; with no tolerance configured PIQP's defaults stay. Infeasibility claims carry the harness certificate check. `threads` sets `num_threads`, one unless set; `backend` must be `sparse` or `dense` and `dense` a boolean. |
-| SDPA | `sdpa` | cone | Linear conic adapter through `sdpa-python`; useful for SDP subsets. Problems with second-order cones are skipped: `sdpa-python` ends the process on them. `lowerBound` / `upperBound` default to -1e30 / 1e30 (with sdpa-python's -1e5 / 1e5, SDPA stops as soon as an objective crosses them, so feasible problems with an optimum beyond 1e5 in magnitude came back infeasible or unbounded). `threads` maps to `numThreads`, which defaults to 1 (sdpa-python otherwise uses every core; `threads: 0` leaves it to sdpa-python); `max_iter` maps to `maxIteration`, `eps_abs` / `eps_rel` (or `eps`) to `epsilonStar` / `epsilonDash`; other names must be sdpa-python parameters, and `frvMethod`, `convMethod`, `domainMethod` and `rangeMethod` one of the values sdpa-python takes (`split` / `elimination`, `LMI` / `EQ`, `none` / `clique` / `basis`, `none` / `clique` / `decomp`), which it would otherwise replace by its default with only a printed note. `pdOPT` / `pdFEAS` are `optimal` when sdpa-python's primal / dual errors and gap are within `optimality_tolerance` (default `max(1e-6, epsilonStar, epsilonDash)`); an error sdpa-python could not compute (`None`) is left out. Infeasibility claims carry the harness certificate check. A problem without constraint rows, which sdpa-python refuses ("Inconsistent Size"), is `solver_error`. |
+| SDPA | `sdpa` | cone | Linear conic adapter through `sdpa-python`; useful for SDP subsets. Problems with second-order cones are skipped: `sdpa-python` ends the process on them. `lowerBound` / `upperBound` default to -1e30 / 1e30 (with sdpa-python's -1e5 / 1e5, SDPA stops as soon as an objective crosses them, so feasible problems with an optimum beyond 1e5 in magnitude came back infeasible or unbounded). `threads` maps to `numThreads`, which defaults to 1 (sdpa-python otherwise uses every core; `threads: 0` leaves it to sdpa-python); `max_iter` maps to `maxIteration`, `eps_abs` / `eps_rel` (or `eps`) to `epsilonStar` / `epsilonDash`; other names must be sdpa-python parameters, and `frvMethod`, `convMethod`, `domainMethod` and `rangeMethod` one of the values sdpa-python takes (`split` / `elimination`, `LMI` / `EQ`, `none` / `clique` / `basis`, `none` / `clique` / `decomp`), which it would otherwise replace by its default with only a printed note. `pdOPT` / `pdFEAS` are `optimal` when sdpa-python's primal / dual errors and gap are within `optimality_tolerance` (default `max(1e-6, epsilonStar, epsilonDash)`); an error sdpa-python could not compute (`None`) is left out. A stop on numerical trouble ends with the phase SDPA had reached (`pFEAS`, `dFEAS`, `noINFO`) and is `solver_error`. Infeasibility claims carry the harness certificate check. A problem without constraint rows, which sdpa-python refuses ("Inconsistent Size"), is `solver_error`. |
 | GUROBI | `gurobi` | QP | Optional extra; requires `gurobipy` and license. A license failure raised by the solve (the size-limited license of the PyPI package refuses larger models) stops it as a `worker_error` (`SolverUnavailable`) instead of being scored as Gurobi failing the problem; another `GurobiError` from the solve is `solver_error`. When presolve can only say "infeasible or unbounded", the adapter re-solves with `DualReductions=0` (Gurobi's documented remedy) so the row gets a definite status; `info.inf_or_unbd_resolved` marks it. The re-solve gets what is left of the time limit (`time_limit` or Gurobi's own `TimeLimit`), since Gurobi's limit bounds each `optimize()`; with no time left it is skipped and the row stays `primal_or_dual_infeasible`. `info.raw_status` is the status name (`OPTIMAL`, ...), `info.raw_status_code` Gurobi's integer. An infeasibility claim on an LP carries Gurobi's `FarkasDual` (for `primal_infeasible`) or `UnbdRay` (for `dual_infeasible`) as its certificate: the adapter sets `InfUnbdInfo=1` unless it is configured (`info.inf_unbd_info` is the value the solve ran with), which Gurobi documents as extra work done only once an LP is found infeasible or unbounded. That work happens inside `optimize()`, so it counts in `run_time_seconds` and cannot be timed apart, and it can include solving the unpresolved LP again, after which a numerically marginal LP can end with another status than it would without it; `InfUnbdInfo: 0` turns it off, and the claims then have no certificate. Gurobi computes neither for a QP or after barrier without crossover; such a claim has no certificate (`info.certificate_unavailable`). The conversion follows Gurobi's reference manual and is tested against a fake Gurobi only. |
 | MOSEK | `mosek` | QP, cone (zero / nonnegative / second-order) | Requires MOSEK and a license. The adapter sends `b - Ax` as affine conic constraints and skips cone problems with a nonzero quadratic objective. A license failure raised by the solve (missing, expired or exhausted license) stops it as a `worker_error` (`SolverUnavailable`) instead of being scored as MOSEK failing the problem. Settings are MOSEK parameter names (`MSK_IPAR_*`, `MSK_DPAR_*`, `MSK_SPAR_*`); `max_iter` sets `MSK_IPAR_INTPNT_MAX_ITERATIONS` and `MSK_IPAR_SIM_MAX_ITERATIONS`, and the `eps` aliases are refused. An infeasibility claim carries MOSEK's certificate (its dual solution for `primal_infeasible`, its primal solution for `dual_infeasible`), for LPs and QPs, with no setting needed; one that is not finite, or that MOSEK fails to return, is not recorded (`info.certificate_unavailable` says why). |
 | CPLEX | `cplex` | QP, cone (zero / nonnegative / second-order) | Requires IBM CPLEX and a license. Each SOC uses a slack vector with a nonnegative head. Blocks of dimension two or greater also use a quadratic constraint. The adapter requests QCP duals by default (`preprocessing.qcpduals: 2`) and checks the original cone equations using the linking row multipliers. A license failure raised by the solve (Community Edition size limits, error 1016, or no license) stops it as a `worker_error` (`SolverUnavailable`); another CPLEX error from the solve is `solver_error`. `info.raw_status` is CPLEX's status string, `info.raw_status_code` its integer. After an "infeasible or unbounded" status the adapter re-solves with `preprocessing.reduce: 0` (`info.inf_or_unbd_resolved`). `iterations` is the barrier count when barrier ran (CPLEX's default for QPs), else the simplex count; both are on `info`. An infeasibility claim on an LP, including an LP supplied in cone form, carries CPLEX's dual Farkas proof (for `primal_infeasible`) or unbounded ray (for `dual_infeasible`) as its certificate. CPLEX leaves one only after a simplex solve proved the claim; when presolve or another method proved it (or the vector CPLEX gives is clearly not a certificate, failing `kkt.CERT_TOL`), the adapter solves the LP again with presolve off, by the dual simplex for a Farkas proof or the primal simplex for a ray (`info.certificate_resolved`). That time is recorded as `info.certificate_seconds` and counts in `run_time_seconds` when a certificate is recorded, as for HiGHS. Each further solve of a run (the re-solve after "infeasible or unbounded", the one for the certificate) gets what is left of the time limit, set by `time_limit` or by CPLEX's own `timelimit`, since CPLEX's limit bounds each solve; without either those solves have no limit, as HiGHS's search for a ray has none (`run.timeout_seconds` is not passed to the solver). For QPs, QCPs and LPs whose certificate could not be recovered, `info.certificate_unavailable` records the reason. |
-| cuOpt | `cuopt` | QP | NVIDIA's GPU solver (PDLP for LPs, barrier for QPs). Not a package extra: install `cuopt-cu12` from NVIDIA's pip index on a CUDA machine. The QP maps onto cuOpt's objective with `Q = P / 2`. `eps` sets all of cuOpt's optimality tolerances and `eps_abs` / `eps_rel` its absolute and relative primal, dual and gap tolerances; `max_iter` sets `iteration_limit`, `time_limit` and `threads` are forwarded, and any other setting goes to `set_parameter` (a value cuOpt rejects is a `ValueError` naming it). The adapter turns on PDLP's `infeasibility_detection` unless it is configured (`info.infeasibility_detection` is the value the solve ran with): off, cuOpt's default, PDLP never stops on an infeasible problem, which suits only a problem known in advance to be feasible, and a user cannot know that; cuOpt's concurrent dual simplex and barrier detect infeasibility either way. cuOpt rows recorded before this ran with it off. cuOpt reports duals with the opposite sign to the harness, so the KKT residuals use `dual_sign: -1` by default. These conventions were checked by hand on a GPU with `probe_cuopt` in `tools/bench_modal.py`, and CI tests them only against a fake cuOpt; rerun the probe after upgrading. cuOpt's API exposes no infeasibility certificate (on an infeasibility stop it returns its last iterate, not the ray its test is made on), so its infeasibility claims have nothing to check and count as unsolved unless `--allow-missing`. |
+| cuOpt | `cuopt` | QP | NVIDIA's GPU solver (PDLP for LPs, barrier for QPs). Not a package extra: install `cuopt-cu12` from NVIDIA's pip index on a CUDA machine. The QP maps onto cuOpt's objective with `Q = P / 2`. `eps` sets all of cuOpt's optimality tolerances and `eps_abs` / `eps_rel` its absolute and relative primal, dual and gap tolerances; `max_iter` sets `iteration_limit`, `time_limit` and `threads` are forwarded, and any other setting goes to `set_parameter` (a value cuOpt rejects is a `ValueError` naming it). The adapter turns on PDLP's `infeasibility_detection` unless it is configured (`info.infeasibility_detection` is the value the solve ran with): off, cuOpt's default, PDLP never stops on an infeasible problem, which suits only a problem known in advance to be feasible, and a user cannot know that; cuOpt's concurrent dual simplex and barrier detect infeasibility either way. cuOpt rows recorded before this ran with it off. cuOpt reports duals and reduced costs with the opposite sign to the harness, so the KKT residuals use `dual_sign: -1` by default. These conventions were checked on a GPU with `probe_cuopt` in `tools/bench_modal.py` and with `tests/test_variable_bounds.py`, which runs cuOpt where it is installed; CI has only a fake cuOpt, so rerun both after upgrading. cuOpt's API exposes no infeasibility certificate (on an infeasibility stop it returns its last iterate, not the ray its test is made on), so its infeasibility claims have nothing to check and count as unsolved unless `--allow-missing`. |
 
 Comparing with run directories written before the conic adapters adopted the
 shared result policy: SCS stops on `max_iters` / `time_limit_secs` are now
@@ -497,6 +518,23 @@ infeasibility rows have no KKT record; PDLP skips cone problems with a nonzero
 `P` (it solved the LP without it); and data SCS, cpo3 or SDPA refuses is
 `solver_error` instead of a `worker_error` retried on resume.
 
+HiGHS, PDLP, PIQP, cuOpt, Gurobi, CPLEX and MOSEK rows of a QP or LP without
+`info.variable_bounds` were solved with the bounds on variables as ordinary
+rows. The problem is the same, so a resume keeps them, but the results are not
+comparable: on the 62 smallest feasible NETLIB LPs PDLP took 2.5 times as long
+that way at `1e-4`, HiGHS and PIQP 1.2 times, and HiGHS's QP solver finishes
+some Maros-Meszaros problems only one way or the other (QSCSD6 only as rows,
+QSHELL only as bounds). cuOpt's PDLP takes about the same time either way, but
+as rows its presolve dropped the bounds' multipliers, so correct solutions
+failed the check; its barrier took about twice as long as rows on the QPs that
+need more than a second.
+
+Two kinds of older rows keep a fault that verifying them again does not
+remove, so re-run them: QP and LP rows of Clarabel, QTQP and cpo3 whose
+`kkt.form` is `cone` were judged by the duality gap of the cone form, and SDPA
+rows without `info.solve_call_seconds` include sdpa-python's error check after
+the solve in `run_time_seconds` (`info.time.total` is the time without it).
+
 Comparing with runs recorded before the runner capped each worker's BLAS /
 OpenMP threads (see `threads` under
 [Shared Solver Settings](#shared-solver-settings)): at default settings,
@@ -506,9 +544,10 @@ QTQP, and ECOS on QPs with an off-diagonal `P` (the adapter's dense
 factorization of `P`, part of `run_time_seconds`); and for CVXOPT, SDPA and
 SCS builds linked to a threaded BLAS (the PyPI wheels of those three bundle a
 serial OpenBLAS). With `run.parallelism` above one, solves that returned in
-time but whose post-solve KKT check (PSD cones) ran past the kill deadline
-were recorded as `time_limit` with no KKT record; they now keep their own
-status.
+time but whose post-solve KKT check (PSD cones) the extra threads slowed past
+the kill deadline were recorded as `time_limit` with no KKT record; at one
+thread that takes a PSD block of order about 5000 or more (see
+`run.timeout_seconds`).
 
 Comparing with runs recorded before the HiGHS, Gurobi, CPLEX and MOSEK
 adapters recorded infeasibility certificates: their infeasibility rows have
@@ -548,7 +587,10 @@ excluded); for an infeasibility
 claim that includes the calls that produce the certificate it is checked on,
 which for HiGHS and CPLEX can be a second solve (an attempt that gives no
 certificate is not counted; both record the attempt as
-`info.certificate_seconds`, see [Supported Solvers](#supported-solvers)). `solve_time_seconds` is
+`info.certificate_seconds`, see [Supported Solvers](#supported-solvers)). For
+SDPA it is sdpa-python's own total, which leaves out the eigenvalue check of
+the finished solution its `solve` ends with (`info.solve_call_seconds` is the
+whole call). `solve_time_seconds` is
 the solve time the solver itself reports; where a solver reports its setup
 (scaling, factorization set-up) separately, that part is in
 `setup_time_seconds` and not in `solve_time_seconds`, and where it reports one
@@ -764,11 +806,12 @@ two time different things and must not be mixed: compare versions or solvers
 only within runs made with the warm-up, and do not combine new rows with
 archived ones (for instance the archived rows of other solvers on the docs
 benchmark pages) without re-running those. A row has
-`metadata.warmup.complete` true exactly when it was fully warmed. A resume
-with `run.warmup` changed is refused: when the run directory's manifest or rows
-were recorded with the other setting (a manifest written before the warm-up
-existed counts as `false`), `bench run` stops before solving or rewriting
-anything; resume with the same setting, or use a new run directory. The switch
+`metadata.warmup.complete` true exactly when it was fully warmed. A run into a
+directory with results recorded under the other `run.warmup` is refused, also
+with `resume: false`: when the directory's manifest or rows have the other
+setting (a manifest written before the warm-up existed counts as `false`),
+`bench run` and `bench env run` stop before solving or rewriting anything; use
+the same setting, or a new run directory. The switch
 is not part of the resume signature (like `run.parallelism`, it changes what
 the times include, not the solve).
 
@@ -819,8 +862,8 @@ solvers:
 ```
 
 Important fields (a key not listed here is rejected with a suggestion, as are
-unknown solver and dataset names; an empty section such as `run:` with nothing
-under it counts as empty). Numbers such as `1e-6` and `1.0e6` are read as floats,
+unknown solver and dataset names and a key given twice in one section; an empty
+section such as `run:` with nothing under it counts as empty). Numbers such as `1e-6` and `1.0e6` are read as floats,
 as YAML 1.2 and JSON read them:
 
 | Field | Meaning |
@@ -835,10 +878,10 @@ as YAML 1.2 and JSON read them:
 | `run.parallelism` | Number of concurrent subprocess solves. |
 | `run.resume` | If true, completed `(dataset, problem, solver_id)` triples whose solve settings match the config are not rerun (see [Running Benchmarks](#running-benchmarks)). If false, `bench run --run-dir` refuses a directory that already has results for the config's datasets and solvers. |
 | `run.max_worker_error_retries` | Maximum retries of a compatible `worker_error` result across resumes; default 2, 0 disables retries. Increase it to retry again after fixing a persistent failure. |
-| `run.timeout_seconds` | Default time limit per solve, in seconds; `0` or unset means none. The runner enforces it; it is not passed to the solver (set the solver's own time-limit setting for that). A worker still running after the limit plus a grace (equal to the limit, at least 5 s and at most 30 s), counted from the start of its solve, is killed: its time before the solve (start-up, loading the problem, the [warm-up](#warm-up)) does not count, while what the adapter does outside its own timer inside its solve (converting the problem, the residuals of the returned point) does, so an adapter whose untimed work takes longer than the grace can be killed before its solver's own limit. A worker that has not reached its solve by the limit plus the grace, counted from its launch, is killed then, so that a hang in loading or the warm-up is bounded. A killed worker's solve is recorded as `time_limit` with `run_time_seconds` equal to the limit. A solve that returns an optimal, inaccurate or infeasibility status after the limit is recorded as `time_limit` too, with the solver's status kept in `info.status_before_timeout` and its objective moved to `info.objective_before_timeout`. Every result returned after the limit, whatever its status, carries `info.exceeded_time_limit`, and the KKT verification never promotes it. A solver stopped by its own time limit returns slightly after that limit, so when its limit equals `timeout_seconds` its time-limit stops are over the limit and are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. |
+| `run.timeout_seconds` | Default time limit per solve, in seconds; `0` or unset means none. The runner enforces it; it is not passed to the solver (set the solver's own time-limit setting for that). A worker still running after the limit plus a grace (equal to the limit, at least 5 s and at most 30 s), counted from the start of its solve, is killed: its time before the solve (start-up, loading the problem, the [warm-up](#warm-up)) does not count, while what the adapter does outside its own timer inside its solve (converting the problem, the residuals of the returned point) does, so an adapter whose untimed work takes longer than the grace can be killed before its solver's own limit. A worker that has not reached its solve by the limit plus the grace, counted from its launch, is killed then, so that a hang in loading or the warm-up is bounded. A killed worker's solve is recorded as `time_limit` with `run_time_seconds` equal to the limit, and with `info.killed_in_residuals` if the harness was computing residuals at that point (the solver had then returned, so a longer limit may turn the row into a result). A solve that returns an optimal, inaccurate or infeasibility status after the limit is recorded as `time_limit` too, with the solver's status kept in `info.status_before_timeout` and its objective moved to `info.objective_before_timeout`. Every result returned after the limit, whatever its status, carries `info.exceeded_time_limit`, and the KKT verification never promotes it. A solver stopped by its own time limit returns slightly after that limit, so when its limit equals `timeout_seconds` its time-limit stops are over the limit and are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. |
 | `run.auto_prepare_data` | If true, prepare the missing requested data before listing and solving: the problems `include` names, else those `dataset_options.subset` names (for the datasets whose subset takes problem names), else the dataset's small default subset. Problems already present are not requested again, and a failed preparation stops the run with an error naming the dataset. The details are under [Supported Datasets](#supported-datasets). |
 | `run.fail_on_unsupported` | If true, an unsupported solver/problem combination fails the run instead of being recorded as `skipped_unsupported`: a problem kind the solver does not take, a problem the adapter reports it cannot take (the row is written, then the run stops), and a solver that is not installed (the run stops before solving anything). See [Supported Solvers](#supported-solvers). Default false. |
-| `run.warmup` | If true (the default), each worker warms up before the solve's timed region: it imports the solver's modules, warms the GPU for a GPU solve and solves a tiny problem of the same form with the same settings, so `run_time_seconds` leaves out the one-time cost of a process's first solve (see [Warm-up](#warm-up)). Set it to false only to measure that cost; rows recorded without it are not comparable with rows recorded with it. Recorded in each row as `metadata.warmup.enabled`; a resume with it changed is refused. |
+| `run.warmup` | If true (the default), each worker warms up before the solve's timed region: it imports the solver's modules, warms the GPU for a GPU solve and solves a tiny problem of the same form with the same settings, so `run_time_seconds` leaves out the one-time cost of a process's first solve (see [Warm-up](#warm-up)). Set it to false only to measure that cost; rows recorded without it are not comparable with rows recorded with it. Recorded in each row as `metadata.warmup.enabled`; a run into a directory with results recorded under the other setting is refused. |
 | `run.worker_memory_limit_mb` | Optional cap, in MiB, on the data segment of each solve's worker process (`RLIMIT_DATA`, set in the worker before it loads the problem). Linux enforces it: heap and anonymous `mmap` allocations count against it, the libraries a solver loads included. Where the cap cannot be set it is not applied: macOS 26 refuses any value below the process's virtual size (hundreds of GiB), and Windows has no `resource` module. The worker then writes one warning line to stderr and solves without it. Each row a worker ran records the outcome in `metadata.memory_limit`: `requested_mb`, `applied` (`null` if the worker left no record) and, when not applied, the `reason`. At the end of a run one warning (in `events.jsonl` and on the terminal) counts the run's solves without `applied: true`. A solve that exceeds the limit is normally recorded as `worker_error` (a solver that catches the failed allocation itself may report its own error status instead), so set the limit well above the largest problem's needs. Integer >= 1 and below 2^43; unset or null means no limit. |
 | `solvers[].id` | Unique label for this solver variant. Used in output paths, so two ids may not differ only in letter case. |
 | `solvers[].solver` | Solver adapter ID, e.g. `scs`, `qtqp`, `pdlp`. |
@@ -873,9 +916,11 @@ A few setting names mean the same thing for every adapter:
   run several workers in parallel (`run.parallelism`), which a solver using
   every core would oversubscribe. The count the solver was given is on
   `info.threads` (0: the solver's choice); it is `None` where the adapter cannot
-  set it (OSQP, ProxQP, QTQP, ECOS, CVXOPT, SCS without OpenMP), and a
-  `threads` request there is recorded as `threads_ignored`. cuOpt, a GPU
-  solver, forwards `threads` to `num_cpu_threads` only when it is set.
+  set it (OSQP, ProxQP, QTQP, ECOS, CVXOPT, SCS), and a
+  `threads` request there is recorded as `threads_ignored`, or for SCS, whose
+  MKL, BLAS and OpenMP code follow the variables below, as `threads_from_env`.
+  cuOpt, a GPU solver, forwards `threads` to `num_cpu_threads` only when it is
+  set.
   The runner caps the worker's BLAS / OpenMP pools to the same number: each
   worker starts with `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
   `MKL_NUM_THREADS` and `VECLIB_MAXIMUM_THREADS` set to `threads` (one unless
@@ -916,14 +961,16 @@ Every adapter refuses a setting it does not know, or a value it or its solver
 rejects, with a `SolverConfigError` (a `ValueError`) naming it, so a misspelled
 option cannot silently leave a solver on its defaults and a bad value is not
 scored as a solver failure. A rejected setting stops that solver id at the
-first solve that hits it: its remaining solves are not run and none of its
-solves is recorded (a `[bench] error:` line and an `error` event in
-`events.jsonl` say so), while the other solvers' solves run to completion.
+first solve that hits it: its remaining solves are not run, and neither that
+solve nor those running beside it are recorded (a `[bench] error:` line and an
+`error` event in `events.jsonl` say so), while the other solvers' solves run to
+completion.
 The run then exits with an error naming every rejected solver and writes no
 `results.parquet`; the error names the run directory to resume with
-`--run-dir`. `bench missing` lists the rejected solver's solves (rows it
-already had from other settings or an earlier release stay until a corrected
-config replaces them), a re-run with the same settings fails the same way
+`--run-dir`. `bench missing` lists the solves the rejected solver has no row for
+(rows already there, from earlier in the run when only some problems hit the
+setting or from an earlier run, stay until a corrected config replaces them), a
+re-run with the same settings fails the same way
 after one solve per rejected solver in a serial run (a few, up to about
 `run.parallelism`, in a parallel run), and a corrected config runs them. PIQP and PDLP report a rejected value as a status
 (`PIQP_INVALID_SETTINGS`, `TERMINATION_REASON_INVALID_PARAMETER`), which the
@@ -947,6 +994,21 @@ with no finite bound constrain nothing and are not passed to SCS, OSQP, PIQP,
 ProxQP, HiGHS, PDLP, Gurobi or CPLEX (unless every row is free, for SCS); their
 dual is reported as zero. The nonnegative-cone form used by Clarabel, ECOS,
 CVXOPT, QTQP and cpo3 has no row for them.
+
+The form has no place for bounds on single variables, so loaders write them as
+rows of `A`. HiGHS, PDLP, PIQP, cuOpt, Gurobi, CPLEX and MOSEK get those rows
+as bounds on variables, and the multipliers of the bounds go back to the rows,
+so every solver is checked on the same problem; `info.variable_bounds` counts
+them. For these seven the check reads the multiplier of a bound further from
+the variable's value than that value is from zero either as given or as dual
+residual, whichever proves the point better: an inexact solve leaves a little
+there, which a far bound would multiply into a large gap. Only rows the loader declares
+(`variable_bounds`, see [Adding a New Dataset](#adding-a-new-dataset)) are
+passed so: the bounds of the MPS datasets, Maros-Meszaros (whose files end in
+one row per variable), QPLIB, the MPC and CUTEst `lb` / `ub`, the LIBSVM QPs and
+DC OPF. `A` is never searched for others. PIQP keeps a fixed
+variable as an equality, and Gurobi, CPLEX and MOSEK a lower bound above the
+upper one as a row. The remaining solvers take every bound as a row.
 
 ### Multi-Dataset Runs
 
@@ -994,7 +1056,8 @@ Behavior:
   `subset`, whole. An option that no listed dataset reads is an error.
 - Run-level `include` is used as a fallback only for datasets whose own
   `include` is unset, so per-dataset selections do not bleed across datasets.
-  Each of its names must match a problem in at least one of those datasets;
+  Each of its names must match a problem in at least one of those datasets (a
+  dataset without local data that none of them needs gets a warning);
   an entry's own `include` names must match in that dataset.
 - Run-level `exclude` is unioned with each entry's `exclude`.
 - Resume keys are `(dataset, problem, solver_id)` where `dataset` is the
@@ -1193,7 +1256,13 @@ problems are listed: `subset` of `qplib`, `cblib`, `mpc_qpbenchmark`,
 filters. Widening a subset therefore solves only the problems it adds. NETLIB's
 `subset` stays in the signature (its two folders share problem names for
 different problems), as do the options that change the problem posed, such as
-`libsvm_qp`'s `kind` or `sdplib`'s `blocks`. Rows written by earlier releases,
+`libsvm_qp`'s `kind` or `sdplib`'s `blocks`. A correction to a loader that
+changed the problems it poses is in the signature of `dimacs`, `sdplib`, `qplib`
+and `netlib`'s infeasible subset, whose earlier rows are therefore solved again.
+Other corrections are not, such as those of `cblib`'s exponential cones, of
+`mittelmann_sdp` and of `dc_opf` cases with isolated buses or generators that
+are off: use a new run directory for results from before 2026-11-16; one that
+old is refused anyway unless `run.warmup` is `false`. Rows written by earlier releases,
 which also hashed the location options or the selection options, still count
 when everything else matches, also after those options change: the first resume
 in such a directory works out, from the manifest the earlier release left,
@@ -1203,7 +1272,9 @@ triple is solved again, and at the end of the run the old rows whose
 replacements were written move from `results.jsonl` to
 `results.superseded.jsonl` in one rewrite, so reports only see results for the
 current settings. Until then, and after a crash that skips that step, both rows
-are in `results.jsonl`; the next resume moves the old one out. The superseded
+are in `results.jsonl`; the next resume moves the old one out. A row whose
+problem the config no longer selects has no replacement: it stays, reports count
+it, and the run warns about it. The superseded
 attempt's logs stay where its row points; the new attempt writes into a
 `rerun-N` subdirectory. Rows with `worker_error` are retried automatically
 when their solve settings match the current config, up to
@@ -1252,8 +1323,8 @@ bench run configs/my_run.yaml --run-dir results/<run_id>
 ```
 
 The resume key is exactly `(dataset, problem, solver_id)`. If you change solver
-settings but keep the same `id`, the old rows are superseded: every problem is
-solved again with the new settings and the old rows move to
+settings but keep the same `id`, the old rows are superseded: every problem the
+config selects is solved again with the new settings and its old rows move to
 `results.superseded.jsonl`. To compare the two settings, give the new variant a
 new `id`, such as `clarabel_tight` instead of reusing `clarabel_default`.
 
@@ -1267,8 +1338,9 @@ rows under that run id, not under the directory's new name. Without a readable
 manifest the directory's name is the run id.
 
 A run directory has one writer at a time: a run holds a lock on
-`<run_dir>/.bench.lock` until it ends, and a second `bench run` on the same
-directory fails at once, naming the process that holds it.
+`<run_dir>/.bench.lock` until it ends, and a second `bench run` or
+`bench env run` on the same directory fails at once, naming the process that
+holds it.
 
 A run that fails or is interrupted while planning its solves (a dataset
 without local data, a solver `run.fail_on_unsupported` does not let it skip,
@@ -1347,7 +1419,8 @@ Each `bench run` into the directory rewrites `manifest.json` and
 describe only the last config run (here `osqp_1_1.yaml`). The results of both
 environments are kept and analysed, but `bench missing` and the completion
 table in `bench summary` / `bench report` check only the last config's solver
-variants: an interrupted first-environment run is not reported as incomplete.
+variants: they name the other rows as outside the manifest, and an interrupted
+first-environment run is not reported as incomplete.
 When the full plan matters, use the environment matrix below, whose manifest
 records every environment's variants, or run each environment into its own
 directory and combine them with `bench merge`.
@@ -1510,8 +1583,8 @@ Data-management commands:
 
 | Command | Arguments | Purpose |
 |---|---|---|
-| `bench data status [DATASET]` | `--repo-root PATH`, `--option key=value` | Report whether local data is available, how many problems are visible after options and generic filters, the data path, source, exact preparation command when one exists, and status message. Omit `DATASET` to check all datasets: each then gets only the `--option`s it reads, a dataset that rejects the value given is skipped with a note, and an option no dataset reads is an error. |
-| `bench data prepare DATASET` | `--repo-root PATH`, `--option key=value`, `--problem NAME`, `--all` default false | Download or prepare missing data for datasets that support automatic preparation. Repeat `--problem` for selected instances. Use `--all` only when you intentionally want every known remote problem. |
+| `bench data status [DATASET]` | `--repo-root PATH`, `--option key=value` | Report whether local data is available, how many problems are visible after options and generic filters, the data path, source, exact preparation command (with the `--repo-root` and `--option`s given) when one exists, and status message. Omit `DATASET` to check all datasets: each then gets only the `--option`s it reads, a dataset that rejects the value given is skipped with a note, and an option no dataset reads is an error. |
+| `bench data prepare DATASET` | `--repo-root PATH`, `--option key=value`, `--problem NAME`, `--all` default false | Download or prepare missing data for datasets that support automatic preparation. Repeat `--problem` for selected instances. Use `--all` only when you intentionally want every problem of the source's index. |
 
 Run and analysis commands:
 
@@ -1519,15 +1592,24 @@ Run and analysis commands:
 |---|---|---|
 | `bench run CONFIG_PATH` | `--run-dir PATH`, `--repo-root PATH` (default: the current directory if it has `problem_classes`, else the checkout the package was installed from, as for the other commands), `--data-root PATH`, `--prepare-data` default false, `--stream-output` / `--no-stream-output`, `--environment-id ID`, `--environment-metadata JSON` | Execute a benchmark config. Without `--run-dir`, creates a new immutable run directory named from `run.name` or the config filename stem plus a readable UTC timestamp, and copies the source config into the run directory. With `--run-dir`, resumes/appends to that run subject to `resume: true`. `--data-root` sets the `data_root` dataset option of every dataset in the config: the directory used in place of `problem_classes/`, holding each dataset's `*_data` folder. Without `--prepare-data`, missing external data is reported with exact preparation commands instead of being downloaded implicitly. `--no-stream-output` keeps solver stdout/stderr in per-solve log files but does not tee it to the terminal; benchmark progress still prints. The environment flags are normally used by version-comparison workflows and are recorded in result metadata. |
 | `bench env run CONFIG_PATH` | `--run-dir PATH`, `--repo-root PATH`, `--stream-output` / `--no-stream-output` | Execute an environment matrix config. Each environment supplies a Python executable, optional install commands, metadata, and solver variants; all results are written into one run directory, with the source environment config copied into it. `--no-stream-output` is forwarded to each child benchmark run. |
-| `bench summary RUN_DIR` | `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Print how the statuses were verified, solver metrics, status counts, a verification table (per solver: the tolerance its settings requested and where that came from, the tolerances its rows were checked at, and the claims kept, demoted, promoted, returned after the time limit and kept unverified), and run completion information. Statuses are KKT-verified by default (see [Independent KKT verification](#independent-kkt-verification)); the verification options choose another rule. Solver metrics count each `(dataset, problem, solver)` once (a duplicated solve counts as its successful attempt); `total` is the number of solves the success and failure counts and rates are over (planned solves never recorded included), `completed` the number with a recorded result; run time and iteration totals cover every solve, means, medians and maxima the successful ones. A dataset whose expected problems are unknown (no problems of it found here) has empty `expected`, `missing` and `unexpected` counts, `complete` False, and a line saying so. |
+| `bench summary RUN_DIR` | `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Print how the statuses were verified, solver metrics, status counts, a verification table (per solver: the tolerance its settings requested and where that came from, the tolerances its rows were checked at, and the claims kept, demoted, promoted, returned after the time limit and kept unverified), and run completion information. Statuses are KKT-verified by default (see [Independent KKT verification](#independent-kkt-verification)); the verification options choose another rule. Solver metrics count each `(dataset, problem, solver)` once (a duplicated solve counts as its successful attempt); `total` is the number of solves the success and failure counts and rates are over (planned solves never recorded included), `completed` the number with a recorded result; run time and iteration totals cover every solve, means, medians and maxima the successful ones. A dataset whose expected problems are unknown (no problems of it found here) has empty `expected`, `missing` and `unexpected` counts, `complete` False, and a line saying so; another line names the solver/dataset pairs with rows the manifest does not plan. |
 | `bench failures RUN_DIR` | `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Print success/failure rates by solver over KKT-verified statuses, one count per solve. Planned solves with no recorded row count as `not_attempted` failures, as in the report (`bench summary` counts them the same way). Only `optimal` counts as success by default; on problems known to be infeasible or unbounded only the matching certificate does (see [Known outcomes](#known-outcomes)). |
-| `bench missing RUN_DIR` | `--repo-root PATH`, `--data-root PATH` | Print missing `(solver, dataset, problem)` results relative to the run manifest and dataset filters (which rows exist, so no verification is needed). A dataset whose expected problems cannot be listed (its directory is not found here or holds none of its problems) is named with that directory, instead of being reported complete. |
+| `bench missing RUN_DIR` | `--repo-root PATH`, `--data-root PATH` | Print missing `(solver, dataset, problem)` results relative to the run manifest and dataset filters (which rows exist, so no verification is needed). A dataset whose expected problems cannot be listed (its directory is not found here or holds none of its problems) is named with that directory, instead of being reported complete, and so are the solver/dataset pairs with rows the manifest does not plan. Without a `manifest.json` there is nothing to check against, and the command fails. |
 | `bench profile RUN_DIR` | `--metric FIELD` default `run_time_seconds`, `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Write Dolan-More performance profile data, over KKT-verified statuses, to `performance_profile_<metric>.csv` (how they were verified is printed on stderr). Solves the manifest planned but the run did not record count as failures; `--repo-root` and `--data-root` locate the dataset directories used to list them (see below). |
 | `bench geomean RUN_DIR` | `--metric FIELD` default `run_time_seconds`, `--shift VALUE` default metric-dependent, `--max-value VALUE` optional, `--success-only` default false, `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Write shifted geometric means, over KKT-verified statuses, into the run directory. Time-metric failures cost three times the manifest's time limit unless `--max-value` overrides it; use `--success-only` for solved-problem-only geomeans. |
 | `bench plot RUN_DIR` | `--metric FIELD` default `run_time_seconds`, `--output-dir PATH` default run dir, `--max-value VALUE` optional, `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Write PNG plots, over KKT-verified statuses, for Dolan-More profile, cactus plot, pairwise scatter, performance-ratio heatmap, shifted geomean, status heatmap, failure rates, three KKT-residual plots (per-solver boxplot, problem-by-solver heatmap, and KKT-accuracy profile), a setup-vs-solve time breakdown (`setup_solve_breakdown.png`), and a difficulty-scaling plot of the metric by problem size (`difficulty_scaling_<metric>.png`). |
 | `bench report RUN_DIR` | `--metric FIELD` default `run_time_seconds`, `--output-dir PATH` default `RUN_DIR/report`, `--max-value VALUE` optional, `--repo-root PATH`, `--data-root PATH`, `--unverified`, `--verify-tol VALUE`, `--reverify`, `--allow-missing`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id` | Write a complete report directory containing CSV tables, PNG plots, and a generated Markdown report, all over KKT-verified statuses; the report opens with how they were verified (`verification.csv`, `verification_changes.csv`). |
 | `bench merge OUT_DIR RUN_DIRS...` | `--overwrite` default false | Concatenate the results of run directories sharded across machines (for example one solver or dataset per run) into a new run directory `OUT_DIR` for analysis. Rows are kept as they are, except a `worker_error` or `solver_unavailable` skip row that a later row of the same run id, solve and resume signature replaced (an input whose resume is running or was killed). Duplicate `(dataset, problem, solver_id)` keys across the inputs are counted and reported, not resolved, and a warning lists problems that the inputs posed with different numbers of rows. The merged manifest unions the inputs' datasets and solvers and keeps each input's selection and manifest (each row's settings are those of the input whose run id it carries), so `summary`, `missing` and `report` treat the merged directory like one run. A warning says when the inputs were verified differently (some by `bench kkt-verify`, or at different tolerances); the merged run is verified again from the rows' reported statuses when it is analysed. `OUT_DIR` must not exist unless `--overwrite` is given, and must not overlap an input. `--overwrite` replaces only an empty directory or a run written by `bench merge` / `bench kkt-verify` (its manifest has `derived`); a base run directory, a file or a directory of other files is refused. |
-| `bench kkt-verify RUN_DIR` | `--tol VALUE` optional, `--slack VALUE` default `10`, `--output-dir PATH` default `RUN_DIR_verified` (`RUN_DIR_kkt<tol>` with `--tol`) next to `RUN_DIR`, `--allow-missing` default false, `--promote` / `--no-promote` default `--promote`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id`, `--overwrite` default false | Write a copy of the run with KKT-verified statuses, by the rule every analysis command applies when it reads a run (see [Independent KKT verification](#independent-kkt-verification)): every claimed optimum whose relative KKT residuals (cone distances and absent-bound multipliers included) exceed the row's tolerance becomes `optimal_inaccurate`, and every `primal_infeasible` / `dual_infeasible` whose certificate is not accepted (neither a proof nor of a kind the problem's known outcome confirms with its scaled certificate residual within the tolerance, see [Certificates](#certificates)) the matching `*_inaccurate` status. The tolerance is `--slack` times the tolerance the solver's settings requested, for solutions and certificates alike; `--tol` holds every row to one value instead (and refuses `--slack`, `--requested-tol` and `--tol-from-solver-id`, which it would not use). `--requested-tol` and `--tol-from-solver-id` supply requested tolerances the run does not record; without one where it is needed nothing is written and the command says which solvers lack one. Claimed optima with residuals missing, and infeasibility claims whose adapter recorded no certificate (cuOpt never records one, its API exposing none; HiGHS, Gurobi and CPLEX do not when the solver produces none, as for an unbounded QP, see [Supported Solvers](#supported-solvers); PIQP, ProxQP, SDPA and MOSEK do not when the solver returns no finite certificate), cannot be verified and are demoted unless `--allow-missing`. With `--allow-missing`, infeasibility-heavy comparisons favour adapters that record no certificate: a recorded certificate can fail the check (Clarabel's genuine NETLIB certificates reach 6e-5), an unrecorded one cannot. Claims whose only unknown residuals are distances to cones the harness cannot project (complex PSD) are kept whatever `--allow-missing` says, with a warning that counts them by solver. `--promote` (the default; `--no-promote` turns it off) turns inaccurate, iteration- or time-limited solves whose point passes into `optimal`, and `primal_infeasible_inaccurate` / `dual_infeasible_inaccurate` rows whose certificate is fully checked and passes into `primal_infeasible` / `dual_infeasible`, as it does an iteration- or time-limited row whose record holds such a certificate instead of a point (OSQP's inaccurate certificates) (never when the certificate is missing or only partly checked), except a result returned after the run's time limit, which keeps its status and is counted as `over_time_limit`. The runner marks every such result with `info.exceeded_time_limit`; in runs recorded before that marker, only a conclusion recorded as `time_limit` (with `info.status_before_timeout`) is recognised, and an iteration- or time-limited stop returned after the limit is still promoted. A solver stopped by its own time limit returns slightly after it, so when that limit equals `timeout_seconds` its time-limit stops are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. A row promoted to `optimal` without an `objective_value` (adapters report one only for a solution) takes the objective of its returned point, which the worker records as `kkt.primal_obj_reported` (constant term and maximisation applied, as for `objective_value`); `metadata.kkt_verify.objective_from` says so. Every checked row gets `metadata.kkt_verify` (its verdict, rule, tolerance, slack, promotion and `--allow-missing` setting, worst residual, reason and `original_status`), and every row is judged from the status it was reported with, so verifying a verified run under the same rule writes the same rows (a copy of a copy written before this version recorded the status of the step before as `original_status`, and starts from it). Unparseable lines (a torn last line) are skipped by both commands, and the output directory is replaced only once complete. The command prints kept, demoted, promoted and no-residual counts per solver, the over-time-limit count where there is one, and the requested and checked tolerances (`requested=1e-04`, `check=1e-03`). Both commands refuse an existing output directory unless `--overwrite`, which replaces only an empty directory or an earlier derived run, never a base run or other files; a source directory with neither `results.jsonl` nor `manifest.json`; and a `manifest.json` that is not valid JSON. |
+| `bench kkt-verify RUN_DIR` | `--tol VALUE` optional, `--slack VALUE` default `10`, `--output-dir PATH` default `RUN_DIR_verified` (`RUN_DIR_kkt<tol>` with `--tol`) next to `RUN_DIR`, `--allow-missing` default false, `--promote` / `--no-promote` default `--promote`, `--requested-tol SOLVER_ID=TOL` (repeatable), `--tol-from-solver-id`, `--overwrite` default false | Write a copy of the run with KKT-verified statuses, by the rule every analysis command applies when it reads a run (see [Independent KKT verification](#independent-kkt-verification)): every claimed optimum whose relative KKT residuals (cone distances and absent-bound multipliers included) exceed the row's tolerance becomes `optimal_inaccurate`, and every `primal_infeasible` / `dual_infeasible` whose certificate is not accepted (neither a proof nor of a kind the problem's known outcome confirms with its scaled certificate residual within the tolerance, see [Certificates](#certificates)) the matching `*_inaccurate` status. The tolerance is `--slack` times the tolerance the solver's settings requested, for solutions and certificates alike; `--tol` holds every row to one value instead (and refuses `--slack`, `--requested-tol` and `--tol-from-solver-id`, which it would not use). `--requested-tol` and `--tol-from-solver-id` supply requested tolerances the run does not record; without one where it is needed nothing is written and the command says which solvers lack one. Claimed optima with residuals missing, and infeasibility claims whose adapter recorded no certificate (cuOpt never records one, its API exposing none; HiGHS, Gurobi and CPLEX do not when the solver produces none, as for an unbounded QP, see [Supported Solvers](#supported-solvers); PIQP, ProxQP, SDPA and MOSEK do not when the solver returns no finite certificate), cannot be verified and are demoted unless `--allow-missing`. With `--allow-missing`, infeasibility-heavy comparisons favour adapters that record no certificate: a recorded certificate can fail the check (Clarabel's genuine NETLIB certificates reach 6e-5), an unrecorded one cannot. Claims whose only unknown residuals are distances to cones the harness cannot project (complex PSD) are kept whatever `--allow-missing` says, with a warning that counts them by solver. `--promote` (the default; `--no-promote` turns it off) turns inaccurate, iteration- or time-limited and failed (`solver_error`) solves whose point passes into `optimal`, and `primal_infeasible_inaccurate` / `dual_infeasible_inaccurate` rows whose certificate is fully checked and passes into `primal_infeasible` / `dual_infeasible`, as it does an iteration- or time-limited row whose record holds such a certificate instead of a point (never when the certificate is missing or only partly checked), except a result returned after the run's time limit, which keeps its status and is counted as `over_time_limit`. The runner marks every such result with `info.exceeded_time_limit`; in runs recorded before that marker, only a conclusion recorded as `time_limit` (with `info.status_before_timeout`) is recognised, and an iteration- or time-limited stop returned after the limit is still promoted. A solver stopped by its own time limit returns slightly after it, so when that limit equals `timeout_seconds` its time-limit stops are never promoted; set the solver's limit below `timeout_seconds` if those points should be eligible. A row promoted to `optimal` without an `objective_value` (adapters report one only for a solution) takes the objective of its returned point, which the worker records as `kkt.primal_obj_reported` (constant term and maximisation applied, as for `objective_value`); `metadata.kkt_verify.objective_from` says so. Every checked row gets `metadata.kkt_verify` (its verdict, rule, tolerance, slack, promotion and `--allow-missing` setting, worst residual, reason and `original_status`), and every row is judged from the status it was reported with, so verifying a verified run under the same rule writes the same rows (a copy of a copy written before this version recorded the status of the step before as `original_status`, and starts from it). Unparseable lines (a torn last line) are skipped by both commands, and the output directory is replaced only once complete. The command prints kept, demoted, promoted and no-residual counts per solver, the over-time-limit count where there is one, and the requested and checked tolerances (`requested=1e-04`, `check=1e-03`). Both commands refuse an existing output directory unless `--overwrite`, which replaces only an empty directory or an earlier derived run, never a base run or other files; a source directory with neither `results.jsonl` nor `manifest.json`; and a `manifest.json` that is not valid JSON. |
+
+Every command that reads a run refuses a directory with none of
+`results.jsonl`, `results.parquet` and `manifest.json`. A run left with only its
+`results.parquet` can still be analysed, but `bench merge`, `bench kkt-verify`
+and `bench run --run-dir` refuse it: they need its `results.jsonl`. `bench merge` also warns when its inputs
+gave one solver id different settings or time limits, whose rows it pools. It
+does not notice a corrected loader unless the number of rows changed, so do not
+merge results from before a correction (the eight QPLIB instances named under
+[Supported Datasets](#supported-datasets), for example) with later ones.
 
 Common metrics for `profile` and `geomean` are `run_time_seconds`,
 `solve_time_seconds`, `setup_time_seconds`, and `iterations`, depending on what
@@ -1588,20 +1670,20 @@ Files:
 
 | File | Purpose |
 |---|---|
-| `manifest.json` | Run metadata, normalized config, config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
+| `manifest.json` | Run metadata, normalized config (an infinite setting is written as `Infinity`, which Python's `json` reads), config hash, creation time, and a map from the resume signatures that rows from earlier releases carry to the current ones (`legacy_resume_signatures`). |
 | `run_config.yaml` / `run_config.json` | Exact source config file passed to `bench run`, copied into the run directory before solving. |
 | `events.jsonl` | Structured warnings/events, including unavailable solvers and unsupported combinations. |
 | `results.jsonl` | One JSON record per completed or skipped solve. Human-readable and append-friendly. |
 | `results.superseded.jsonl` | Rows a resume replaced because they were solved under other settings (see [Running Benchmarks](#running-benchmarks)). Only present after such a resume; analysis ignores it. |
-| `results.parquet` | Flattened results table for pandas/Arrow analysis, written when a run finishes; its presence marks a completed run. Columns whose values mix types across adapters (e.g. `info.raw_status`, an integer in Gurobi and CPLEX rows recorded by older versions, a string elsewhere) are stored as text. If it cannot be written, the error is logged to `events.jsonl` and `results.jsonl` remains the complete record. |
+| `results.parquet` | Flattened results table for pandas/Arrow analysis, written when a run finishes; its presence marks a completed run (for `bench env run`, one in which no environment failed). Columns whose values mix types across adapters (e.g. `info.raw_status`, an integer in Gurobi and CPLEX rows recorded by older versions, a string elsewhere) are stored as text. If it cannot be written, the error is logged to `events.jsonl` and `results.jsonl` remains the complete record. |
 | `payload.json` | Exact payload passed to the subprocess worker. |
 | `stdout.log` | Everything emitted to subprocess stdout during a solve. |
 | `stderr.log` | Everything emitted to subprocess stderr during a solve. |
 | `warmup.json` | The worker's [warm-up](#warm-up) progress (`running` and the part, then `done` and its record), which the runner reads when a worker ends without a result. Absent with `run.warmup: false`, and on a row solved again without the warm-up (the first worker's file is removed when the second starts; the row's `metadata.warmup.notes` say where it ended). |
-| `solve_start.json` | The wall-clock time at which the worker called the adapter's solve, which the runner reads at the worker's deadline so that the deadline counts from the start of the solve (see `run.timeout_seconds`). Absent when the worker ended before its solve; removed when a new worker starts in the directory. |
+| `solve_start.json` | The wall-clock time at which the worker called the adapter's solve, which the runner reads at the worker's deadline so that the deadline counts from the start of the solve (see `run.timeout_seconds`), and whether the harness was computing residuals half a second before the deadline. Absent when the worker ended before its solve; removed when a new worker starts in the directory. |
 | `memory_limit.json` | Only with `run.worker_memory_limit_mb`: whether the worker applied the cap, and if not why, which the runner records in the row as `metadata.memory_limit`. Removed when a new worker starts in the directory. |
 | `stdout.warmup_failure.log` / `stderr.warmup_failure.log` | Only when a worker ended inside its warm-up: that worker's output, kept before the solve runs again without the warm-up. |
-| `worker_result.json` | Raw worker output before aggregation. |
+| `worker_result.json` | Raw worker output before aggregation. Removed when a new worker starts in the directory. |
 | `result.json` | Per-solve result record matching `results.jsonl`. |
 | `trace.jsonl` | Iteration trace when the solver adapter exposes one. |
 
@@ -1609,7 +1691,7 @@ Files:
 
 Each solve runs in a subprocess. This gives:
 
-- Native solver crashes do not kill the main runner. The `worker_error` row of a worker that died names the signal (SIGKILL usually means out of memory) and quotes the last lines of its stderr.
+- Native solver crashes do not kill the main runner. The `worker_error` row of a worker that died names the signal (SIGKILL usually means out of memory) and quotes the last lines of its stderr. A worker that crashes or hangs after it has written its result (a library's exit handler, say) keeps that result, with how it ended in `info.unclean_exit`.
 - Timeouts are enforced per solve: the worker's whole process group is killed, so helper processes a solver started do not outlive it. Ctrl+C, or a SIGTERM or SIGHUP to `bench run` / `bench env run` (Slurm's `scancel`, `kill`, a CI job timeout, a closed terminal or dropped ssh session), kills the running workers too, and a parallel run keeps the results that had already finished; a SIGTERM exits with status 143, a SIGHUP with 129. Under `nohup` the SIGHUP stays ignored. A runner killed outright (SIGKILL, the out-of-memory killer) takes its workers with it on Linux; on other POSIX systems they exit within about a second, or, while the solver holds Python's interpreter lock in a long native call, as soon as it releases it. On Windows workers are not tied to the runner. A `bench env run` killed outright stops the current environment's `bench run` as a SIGTERM would (on POSIX systems; at once on Linux, within about a second elsewhere), and that run kills its workers.
 - Workers run the harness code `bench` itself runs: they start with `python -P` in the repository root (`--repo-root`, the data's location), so that directory is not on `sys.path`. When `bench` imports `solver_benchmarks` and `problem_classes` from a checkout or a `PYTHONPATH` directory (an editable install, `python -m` from a clone), those directories come first on the workers' `PYTHONPATH`; when it imports them from site-packages nothing is handed over, and the worker's interpreter finds the same site-packages. An inherited `PYTHONPATH` follows, without empty entries (which would mean the working directory) and with relative entries made absolute against the runner's working directory. A `solver_benchmarks` copy or a file named like a standard module (`json.py`) in the data root is not what runs.
 - Each worker has a private temporary directory (`TMPDIR`, `TEMP` and `TMP`) under the runner's own, removed with its contents once the worker's process group is gone, after a normal exit, a timeout or an interrupted run. A worker killed while it holds the decompressed copy of a `.mps.gz` file or a solver's scratch files leaves nothing behind. A runner killed outright (SIGKILL, the out-of-memory killer) cannot clean up: each live worker's `bench-worker-*` directory stays in the temporary directory and can be deleted by hand.
@@ -1675,6 +1757,7 @@ written by `bench kkt-verify` or `bench merge`):
 | Libraries | numpy 2.4.2, pandas 3.0.0, pyarrow 23.0.1, scipy 1.16.3 |
 ```
 
+For a merged run it has one row per distinct machine, with the runs made on it.
 When the manifest records `cpu.usable_count`, the `CPU cores` row ends with the
 number of CPUs the run could use, e.g. `64 physical / 128 logical, 4 usable by this run`.
 
@@ -1696,7 +1779,8 @@ counts, and completion counts. The completion table is the fastest way to detect
 an interrupted run: every `(solver, dataset)` row should have `missing = 0` and
 `complete = True`. For multi-dataset runs, `bench summary` and `bench missing`
 emit one row per `(solver, dataset)` pair so an interrupted dataset is easy to
-spot.
+spot. The table covers what the manifest plans; rows of other pairs, left by an
+earlier config of the same directory, are named below it.
 
 Generate a Dolan-More performance-profile CSV:
 
@@ -1727,7 +1811,9 @@ count uses is the verified one:
   `kkt.dual_bound_res_rel` of QP-form records or the relative cone distances
   `kkt.primal_cone_res_rel` / `kkt.dual_cone_res_rel` of cone-form ones) is at
   or below the row's tolerance; otherwise it becomes `optimal_inaccurate`. A
-  claimed solution without complete residuals is demoted too.
+  claimed solution without complete residuals is demoted too. A QP is checked
+  in QP form, with one multiplier per row, for every solver, including those
+  that solve it as a cone problem.
 - A claimed certificate (`primal_infeasible`, `dual_infeasible`) stays only if
   it is a proof (`kkt.cert_proof`, see [Certificates](#certificates)), or if
   the problem's known outcome confirms its kind and its scaled certificate
@@ -1736,10 +1822,13 @@ count uses is the verified one:
   A certificate the known outcome rules out (any certificate on a problem
   with an optimal solution, a primal one on an unbounded problem) never
   stays. Otherwise it becomes the matching `*_inaccurate` status.
-- An inaccurate, iteration-limited or time-limited stop whose point passes
+- A stop that claims no solution (inaccurate, iteration-limited, time-limited,
+  or `solver_error`, such as a numerical breakdown) but whose point passes
   becomes `optimal` (taking the point's objective, `kkt.primal_obj_reported`,
-  when it has none), and an inaccurate certificate, or a limit stop that
-  recorded a certificate, that passes becomes the accurate certificate status.
+  when it has none): solvers name the same breakdown differently, so each is
+  judged on the point it returned. A `solver_error` with no point to judge
+  stays as it is. An inaccurate certificate, or a limit stop that recorded a
+  certificate, that passes becomes the accurate certificate status.
   A result returned after the run's time limit (`info.exceeded_time_limit`) is
   never promoted, and `tools/make_figures.py` applies its 1 % late rule after
   verification.
@@ -1769,9 +1858,10 @@ for. That requested tolerance is the loosest of the feasibility and gap
 tolerances, absolute and relative, the solver is asked to meet, with every
 knob the settings leave unset at the library's default: a solver that stops
 on `r <= abs + rel * N` has `r / (1 + N) <= max(abs, rel)`, which is how the
-harness measures its residuals, and the factor of ten absorbs the different
-norms and scalings solvers measure in (it is the factor of the published
-3.3.2 figures, which were verified at `--tol 10*eps`). Each adapter computes
+harness measures its residuals (`N` over the rows with a finite bound, those a
+solver is given), and the factor of ten absorbs the different norms and
+scalings solvers measure in (it is the factor of the published 3.3.2 figures,
+which were verified at `--tol 10*eps`). Each adapter computes
 it with its own alias translation (`SolverAdapter.requested_tolerance`), so
 `eps`, `eps_abs` and `eps_rel` mean what they mean in a solve. Certificates
 are held to the same tolerance as the row's solutions. The solvers' own
@@ -1789,7 +1879,7 @@ fail at its `1e-8`. So the infeasibility knobs (SCS's `eps_infeas`, OSQP's
 verified, whatever a run sets them to. Campaigns instead ask each solver for
 its certificates no more loosely than the tag of its solutions: every variant
 `tools/make_campaign.py` writes requests exactly its tolerance tag in its
-solution knobs (HiGHS excepted, below), and sets every infeasibility knob
+solution knobs (`highs_1e-7` excepted, below), and sets every infeasibility knob
 its solver has to the tighter of the tag and the solver's own default, knob
 by knob (`CERTIFICATE_RULE` there; the last column of the table below); and
 a campaign's solutions and certificates are both verified at ten times the
@@ -1807,13 +1897,12 @@ they take the smaller, which keeps the residual part, the one verification
 checks, no looser than their `1e-4` default (they are the tag at every tag
 up to `1e-4`). HiGHS has no certificate knob of its own: its infeasibility
 verdicts use its primal and dual feasibility tolerances, which are also its
-solution tolerances, and its other tolerances stay at their `1e-7` default.
-So from the `1e-7` tag up HiGHS runs at its defaults, as one variant,
+solution tolerances.
+So from the `1e-7` tag up HiGHS runs at its default tolerances, as one variant,
 `highs_1e-7`, whatever the tag (one shard per dataset;
 `make_figures --use-run highs=1e-7` shows it in the other tolerances'
 figures, verified at ten times each figure's tolerance), and below `1e-7`
-as `highs_<tag>` with its feasibility tolerances at the tag (it then
-requests `1e-7`, its residual tolerances' default). CVXOPT's `feastol` is
+as `highs_<tag>` with every tolerance at the tag. CVXOPT's `feastol` is
 its certificate test and one of its solution tolerances: it is the tighter
 of the tag and its `1e-7` default, and `abstol` and `reltol` stay at the
 tag. SDPA has no such knob the adapter can set.
@@ -1838,7 +1927,8 @@ certificates instead of solutions, and at `1e-6` it solved 76 against 77
 (`agg3`). On the 138 Maros-Meszaros QPs at `1e-4` it solved 124 against
 131: `AUG2DCQP`, `AUG2DQP`, `HUES-MOD`, `HUESTIS`, `LISWET5`, `QGFRDXPN` and
 `STADAT1` ended in certificates. On the 29 infeasible NETLIB LPs at `1e-4`
-the tag gained SCS one certificate (`bgindy`, 24 against 23). On the
+SCS certified 24 either way, though `bgindy` after 250 iterations at the tag
+and only at the 100,000-iteration limit at its default. On the
 feasible NETLIB LPs at `1e-4` Clarabel solved 90 either way, and OSQP's
 knobs at `1e-4` are its defaults. PDLP's test, a bare ratio, accepted
 ordinary iterates of feasible LPs: with its knobs at the `1e-4` to `1e-6`
@@ -1893,7 +1983,8 @@ tolerance is otherwise unknown).
 | `sdpa` | `epsilonStar`, `epsilonDash` (`eps_abs` / `eps_rel`; the adapter's `optimality_tolerance` is a status rule the verification supersedes) | `1e-7` | checked on sdpa-python 0.2.3 | none |
 
 The requested tolerance of a row comes from, first match wins:
-`--requested-tol SOLVER_ID=TOL` (Python: `VerifyPolicy(requested_tol=...)`);
+`--requested-tol SOLVER_ID=TOL` (Python: `VerifyPolicy(requested_tol=...)`; an
+id no row of the run has gets a warning);
 the row's `metadata.requested_tolerance`, which the worker records with every
 solve; the settings the run's manifest gives the solver id (in a merge, the
 manifest of the input whose `run_id` the row carries, else every input's,
@@ -1909,7 +2000,9 @@ solver reported. `verify.verdict` is one of `kept`, `demoted`, `promoted`,
 `over_time_limit`, `missing_residuals`, `unverified_cones`,
 `unverified_certificate` and `not_checked`; `verify.rule`, `verify.tol`,
 `verify.requested_tol`, `verify.requested_tol_source`, `verify.worst`,
-`verify.worst_field`, `verify.reason` and `verify.objective_from` say why.
+`verify.worst_field`, `verify.reason` and `verify.objective_from` say why, and
+`verify.certificate` whether a recorded infeasibility certificate was accepted
+(empty where there was none to judge or it could not be fully checked).
 Scoring a certificate follows its verdict (made at the row's tolerance), not
 the solve-time `kkt.valid`.
 
@@ -1930,7 +2023,11 @@ without solver ids that carry no tolerance tag), so a solver it leaves out
 never needs a requested tolerance. Its 1 % late rule applies after
 verification, and `verification_summary.csv` is counted after it: `late`
 counts the claims verification kept or promoted that the late rule then made
-failures, and `kept`, `promoted` and `unverified` leave them out. A figure
+failures, and `kept`, `promoted` and `unverified` leave them out. A problem a
+solver has no row for counts as a failure of that solver. When the manifest
+does not exclude it, because a shard stopped early or none had it, a warning
+names the solver and the problems and `missing` counts them: solve them before
+using the figure (`bench missing` lists those a shard planned). A figure
 compares solvers at one accuracy, so a series `--use-run` takes from another
 tolerance's run (an interior-point solver at its `1e-6` run in the `1e-4`
 figures) is verified at ten times the figure's tolerance tag, as the
@@ -1956,7 +2053,8 @@ earlier verification under another rule (tolerance, slack, promotion or
 `--allow-missing`), naming the `--verify-tol` that reproduces a fixed one. A
 `bench kkt-verify` copy read as it recorded does not use `--requested-tol`,
 `--tol-from-solver-id` or `--allow-missing`, and warns when they are given;
-`--reverify` applies them. Verification depends only on the reported status,
+`--reverify` applies them. It also warns of failed stops (`solver_error`) whose
+point was not judged, as in copies written by earlier releases. Verification depends only on the reported status,
 the KKT record, the time-limit markers and the rule, so verifying a verified
 run again under the same rule changes nothing.
 
@@ -2063,11 +2161,11 @@ certificate whose residuals cancel exactly is still a proof however wide the
 range of its entries (the first problem with `a − b ≥ 0` added, and the same
 `y` with weight 1 on that row).
 
-A bound of `1e18` or more, which the residuals read as absent
-(`kkt._INF_BOUND`), counts as a bound for the dual proof (a direction must
-respect it: a solver may hold the row to it) and not for the primal one (no
-weight on it, not in the box), so each proof holds whichever way such a bound
-is meant.
+A bound between `1e18` and `1e19`, which the residuals read as absent
+(`kkt._INF_BOUND`) but the solvers are given, counts as a bound for the dual
+proof (a direction must respect it) and not for the primal one (no weight on
+it, not in the box), so each proof holds whichever way such a bound is meant.
+A bound of `1e19` or more is absent for both, as it is for every solver.
 
 Its limits:
 - It covers linear constraints only (QP bounds, zero and nonnegative cones).
@@ -2171,7 +2269,13 @@ directory that was not found or held no problems, the report names the dataset,
 and solves on its problems that no solver recorded are not charged. Merged-run selections retain
 each source's filters and solver associations when determining planned jobs.
 Comparisons then use the combined observed/expected problem population for all
-retained solvers, whereas completion reports count only planned jobs.
+retained solvers, whereas completion reports count only planned jobs. Rows
+outside the manifest (of a solver or dataset the config no longer names) are
+therefore compared like the others, and every solver is charged a failure on a
+problem it has no row for, planned or not; the report, `bench summary` and
+`bench missing` name such rows, and the report says how many of the charged
+solves the manifest does not plan. When the solvers were not given one problem
+list, read the report's By Dataset tables.
 No-manifest analyses use the union of observed problems crossed with observed solvers. Python callers can
 pass `expected=` as a DataFrame of `dataset`, `problem`, and `solver_id` identities
 to include completely absent solvers or problems. Duplicate attempts contribute
@@ -2188,9 +2292,14 @@ functions get the same resolution through their `metric=` argument
 (`run_time_seconds` by default).
 A solver that reports no value of the metric on any of its successful solves
 (several adapters never set `solve_time_seconds` or `setup_time_seconds`) is left
-out of profiles and geomeans on that metric with a warning, instead of having
-its solved problems scored as failures; a solver that reports it elsewhere is
-still charged for a success without a usable value.
+out of profiles, cactus plots and geomeans on that metric with a warning (also in
+the report), instead of having its solved problems scored as failures; a solver
+that reports it elsewhere is still charged for a success without a usable value.
+A solution has no certificate residual and a certificate no solution residuals,
+so comparisons on a `kkt.*` metric also leave out the problems whose
+[known outcome](#known-outcomes) has no value of it: those known to be infeasible
+or unbounded, or, for `kkt.cert_res`, all the others. A `--metric` that is no
+column of the results is an error.
 
 Generate PNG plots:
 
@@ -2209,22 +2318,22 @@ bench report results/<run_id> --metric iterations --output-dir reports/my_run
 `bench report` writes:
 
 - A `## Verification` section near the top (and one sentence in the executive summary) saying how the statuses of every table and plot were verified, with the per-solver table of `bench summary` in `verification.csv` and, in `verification_changes.csv`, the rows of each solver by reported and verified status.
-- A generated Markdown report at `index.md`, mirrored to `README.md`, that presents run metadata, completion, solver metrics, status counts, plots, diagnostics, provenance (including the captured `### System` block — CPU model, cores, RAM, OS, library versions), and links to the full CSV artifacts in a single document.
-- Solver-level metrics, status counts, failure rates, completion, and missing results.
+- A generated Markdown report at `index.md`, mirrored to `README.md`, that presents run metadata, completion, solver metrics, status counts, plots, diagnostics, provenance (including the captured `### System` block — CPU model, cores, RAM, OS, library versions — and the solver package versions the rows recorded, with the commit of a build from source), and links to the full CSV artifacts in a single document.
+- Solver-level metrics, status counts, failure rates, completion (incomplete pairs first), missing results, and the rows outside the manifest (`rows_outside_manifest.csv`).
 - Dolan-More performance-profile CSVs and plots. In the profile, cactus, KKT-accuracy and difficulty-scaling plots each solver has one colour and line style (and marker), the same in every plot of the run: ten colours, then the same colours dashed, dash-dotted and dotted, so up to 40 solvers look different.
 - Cactus plots showing the fraction of problems solved under each time/iteration budget, over the same problems as the performance profile (planned solves never recorded included) and with values floored at the profile's resolution (0.01 s, one iteration).
 - A difficulty-scaling table and plot: problems in equal-population bins of `metadata.n`, each sized from any of its rows that recorded it (a solve killed at the time limit or lost to a worker crash records no dimensions), with the solves of problems no row sized in a row with an empty `size_bin`.
 - Pairwise scatter plots for problems solved by both solvers.
 - Pairwise speedup tables with wins/losses/ties and largest wins.
 - A per-problem cross-solver table, `problem_solver_comparison.csv`, with columns such as `qtqp_default__status`, `qtqp_default__run_time_seconds`, and `qtqp_default__iterations`.
-- Per-solver problem tables under `solver_problem_tables/`, with rows as problems and columns for status, runtime, iterations, objective, the KKT residuals `kkt.primal_res_rel`, `kkt.dual_res_rel`, `kkt.comp_slack`, `kkt.comp_slack_rel` and `kkt.duality_gap_rel`, artifact path, and problem dimensions when available. Complementary slackness is shown absolute (`kkt.comp_slack`, in objective units) and relative (`kkt.comp_slack_rel`, scaled like the duality gap) for inspection only: verification does not check it, so it never changes a status. A residual a row did not record (a failed solve, an infeasibility certificate) is blank. Per-solver files and per-dataset `by_dataset/` folders are named like the run's artifact directories (`solver_problem_tables/scs__scale=1e+06.csv`); ids that would still share a name (compared case-insensitively) each get `~` and the first 8 hex digits of the id's SHA-256 appended instead, and the artifact index names the id of each such file.
+- Per-solver problem tables under `solver_problem_tables/`, with rows as problems and columns for the verified and the reported status, the verification's reason, runtime, iterations, objective, the KKT residuals `kkt.primal_res_rel`, `kkt.dual_res_rel`, `kkt.comp_slack`, `kkt.comp_slack_rel` and `kkt.duality_gap_rel`, artifact path, and problem dimensions when available. Complementary slackness is shown absolute (`kkt.comp_slack`, in objective units) and relative (`kkt.comp_slack_rel`, scaled like the duality gap) for inspection only: verification does not check it, so it never changes a status. A residual a row did not record (a failed solve, an infeasibility certificate) is blank. Per-solver files and per-dataset `by_dataset/` folders are named like the run's artifact directories (`solver_problem_tables/scs__scale=1e+06.csv`); ids that would still share a name (compared case-insensitively) each get `~` and the first 8 hex digits of the id's SHA-256 appended instead, and the artifact index names the id of each such file.
 - Objective-spread and slowest-solve tables.
 - Failures-with-successful-alternatives tables, listing problems where one solver failed but at least one other solver succeeded.
 - Status and performance-ratio heatmaps.
 - A setup-vs-solve time breakdown per solver over successful solves (`setup_solve_breakdown.csv` / `.png`, for adapters that report the split) and a difficulty-scaling table and plot of the median metric per solver across problem-size bins (`difficulty_scaling_<metric>.csv` / `.png`).
 - KKT-residual summaries (`kkt_summary.csv` over successful optimality claims, `kkt_certificate_summary.csv` over infeasibility claims, counting the recorded certificates as valid, invalid or unchecked (`cert_unknown`) by the verification's verdicts, `claimed_optimal_kkt_thresholds.csv` over the residuals verification checks; both claim tables select the statuses the solvers reported, `status_reported`, so claims verification demoted are counted) plus three KKT plots: per-solver boxplot of `primal_res_rel` / `dual_res_rel` / `comp_slack_rel` (`comp_slack` for records written before it existed) / `duality_gap_rel`, a problem-by-solver heatmap of those residuals, and a KKT-accuracy profile with one panel per residual showing, for each solver, the fraction of its successful solves whose residual is at most tau. Exact zeros are drawn at `1e-16`.
 - For multi-dataset runs, a `## By Dataset` section that re-emits the headline tables (solver metrics, failure rates, shifted geomean, KKT summary) sliced per dataset. The cross-dataset aggregates above the section remain the primary view.
-- For a run written by `bench kkt-verify` or `bench merge`, a `### Derived Run` block in Provenance (and one sentence in the executive summary): the rule and tolerance, `--promote`, `--allow-missing` (`missing_is_failure`) and every per-solver tally `kkt-verify` recorded, and for a merge the merged run directories with their row counts. The copied source config of a merge is labelled as the first merged run's.
+- For a run written by `bench kkt-verify` or `bench merge`, a `### Derived Run` block in Provenance (and one sentence in the executive summary): the rule and tolerance, `--promote`, `--allow-missing` (`missing_is_failure`) and every per-solver tally `kkt-verify` recorded, and for a merge the merged run directories with their row counts. The copied source config, run name, creation time and config hash of a merge are labelled as the first merged run's, and Configured Solver Variants has one row per configuration of a solver id, with the datasets it ran on.
 - An artifact index listing every CSV and plot written by the report command.
 
 The report owns the file names it writes: re-running `bench report` with the same
@@ -2261,8 +2370,8 @@ Status handling:
 - By default, only `optimal` counts as successful for performance profiles and
   shifted geometric means, and statuses are KKT-verified first (see
   [Independent KKT verification](#independent-kkt-verification)): a claim the
-  harness's residuals do not support is not `optimal`, and an inaccurate or
-  limit stop whose point passes is. `optimal_inaccurate` and other inaccurate
+  harness's residuals do not support is not `optimal`, and an inaccurate,
+  limit or failed stop whose point passes is. `optimal_inaccurate` and other inaccurate
   statuses are penalized because the solver did not hit the requested target.
 - Failed, skipped, timeout, and solver-error statuses have infinite performance
   ratios; shifted geometric means use a finite failure penalty instead.
@@ -2308,14 +2417,31 @@ as the adapter now does unless configured; earlier campaigns, `scs33_2026-09`
 among them, ran cuOpt with it off. A family picks which solvers run by
 problem class (ProxQP on the QP family, CVXOPT and SDPA on the SDP family),
 never by feasibility: the infeasible LPs run the LP family's solvers with the
-LP family's settings. `tests/test_tools.py` checks all of this on the
-generated settings.
+LP family's settings. Every CPU solver with a thread setting (Clarabel, HiGHS,
+PIQP, PDLP, SDPA and cpo3) runs on `--threads` threads, 4 by default: the count
+`tools/bench_modal.py` gives the solvers that OpenMP, MKL or a BLAS threads (SCS,
+QTQP and CVXOPT, where their builds are threaded). To run a campaign without it,
+export `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` with the
+same count. `tests/test_tools.py` checks all of this on the generated settings.
 
 Figures are drawn by `tools/make_figures.py OUT_DIR FAMILY=RUN_DIR ...`, for the families `qp`, `lp`,
 `sdp`, `lpbig` (the Mittelmann LP set), `infeas` (the infeasible Netlib LPs) and `infsdp` (SDPLIB's
-infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit). Its
-defaults reproduce the figures of the campaigns before `scs340_2026-12`; four options change what a
-figure shows:
+infeasible SDPs, from runs `make_campaign` does not write; it has the SDP family's 900 s limit).
+**Score campaign runs with it.** `make_campaign` gives the solvers the family's limit but sets
+`run.timeout_seconds` 60 s higher, so `bench summary`, `report`, `geomean` and `profile` count a solve
+returned up to 60 s late, which a solver that keeps to its limit cannot use; `make_figures` counts
+none later than 1.01 times the limit.
+
+Its defaults keep the problem sets and the layout of the campaigns before `scs340_2026-12`, but not
+every number: those campaigns also counted solves up to 60 s late, and failed stops never, so their
+figures drawn again have up to 3 solves fewer per series, and Clarabel up to 2 more in
+`scs332_2026-11` (`scs33_2026-09` needs `--verify-tol` or `--tol-from-solver-id`). `scs340_2026-12`
+was scored before failed stops were judged on their point too: drawn again, SDPA has 87 of the 94 SDPs
+at `1e-4`, not 61. Its rows of HiGHS, PDLP, PIQP, cuOpt and ProxQP have other faults, which only a re-run
+removes; `scs340_2026-12_corrected` has them run again. The harness commit in a campaign's `MANIFEST.md` draws its published
+figures (before `scs340_2026-12`, from rows first verified there with `bench kkt-verify --promote --tol`
+at 10 x the figure's tolerance). Four options change what a figure
+shows:
 
 - `--bar-order rank` orders each bar chart by verified solves, most first, then by shifted geometric
   mean (the default, `sgm`, orders by shifted geometric mean alone). A solver that solves more is then
@@ -2334,12 +2460,13 @@ figure shows:
 - `--lp-all` keeps, in the `lp` family, the five MIPLIB instances on the first published MIPLIB 2017
   benchmark list (v1) that the current list (v2) does not have: `n9-3`, `neos-3754224-navua`,
   `neos-5075914-elvire`, `rococoC11-011100` and `toll-like`. By default they are left out, so the family
-  is exactly the current list's instances and the LP figures of the campaigns before `scs340_2026-12`
-  (349 problems) reproduce. The SCS 3.4.0 benchmarks page counts all 354.
+  has the current list's instances only (349 problems, as in the campaigns before `scs340_2026-12`).
+  The SCS 3.4.0 benchmarks page counts all 354.
 
 | Campaign | Content |
 |---|---|
-| [`scs340_2026-12`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs340_2026-12) | SCS 3.4.0 and 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and cpo3 on QP, LP, the Mittelmann LP set, SDP and infeasible problems, cpo3 on all but the SDPs (the [SCS benchmarks page](https://www.cvxgrp.org/scs/benchmarks/)) |
+| [`scs340_2026-12_corrected`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs340_2026-12_corrected) | `scs340_2026-12` without SCS 3.3.2, with the rows an audit of this harness affected run again and every row scored again (the [SCS benchmarks page](https://www.cvxgrp.org/scs/benchmarks/)) |
+| [`scs340_2026-12`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs340_2026-12) | SCS 3.4.0 and 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and cpo3 on QP, LP, the Mittelmann LP set, SDP and infeasible problems, cpo3 on all but the SDPs; replaced by `scs340_2026-12_corrected` |
 | [`scs332_2026-11`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs332_2026-11) | SCS 3.3.2 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT and SDPA on the same families; replaced by `scs340_2026-12` |
 | [`scs33_2026-09`](https://github.com/bodono/solver_benchmarks_results/tree/main/scs33_2026-09) | SCS 3.3.1 against Clarabel, PIQP, OSQP, ProxQP, HiGHS, PDLP, cuOpt, CVXOPT, SDPA and QTQP on QP, LP, the Mittelmann LP set, SDP and infeasible problems; replaced by `scs332_2026-11` |
 
@@ -2387,6 +2514,8 @@ class MyDataset(Dataset):
             "n": n,
             "m": m,
             "obj_type": "min",
+            # Optional: rows of A that are bounds on one variable, and which.
+            "variable_bounds": {"rows": rows, "columns": columns},
         }
         return ProblemData(self.dataset_id, name, QP, qp)
 ```
@@ -2411,6 +2540,14 @@ QP convention:
 minimize    0.5 x' P x + q' x + r
 subject to  l <= A x <= u
 ```
+
+A loader that writes bounds on variables as rows of `A` declares them in
+`variable_bounds`, two index arrays: row `rows[k]` of `A` is a single 1 in
+column `columns[k]` (`ProblemData` refuses a declaration that is not so).
+
+When a loader changes so that it poses another problem under the same name, give
+its class a `signature_options` that says so (see `DIMACSDataset`), or a resume
+keeps the rows of the old problem.
 
 Cone convention:
 
@@ -2478,6 +2615,7 @@ from solver_benchmarks.solvers.base import (
     IMPORT_ERRORS,
     SolverAdapter,
     finite_point,
+    loosest_tolerance,
     module_available,
     reported_objective,
     solver_import_failed,
@@ -2491,6 +2629,11 @@ class MySolverAdapter(SolverAdapter):
     @classmethod
     def is_available(cls) -> bool:
         return module_available("my_solver")
+
+    @classmethod
+    def requested_tolerance(cls, settings, *, problem_kind=None, is_lp=None, versions=None):
+        # The feasibility and gap tolerances of the solver, with its defaults.
+        return loosest_tolerance(dict(settings or {}), {"eps_abs": 1e-6, "eps_rel": 1e-6})
 
     def solve(self, problem: ProblemData, artifacts_dir: Path) -> SolverResult:
         try:
@@ -2553,8 +2696,8 @@ Adapter expectations:
   `SolverUnavailable`.
 - Keep solver adapter modules solver-specific rather than grouping unrelated adapters together.
 - Return canonical statuses from `solver_benchmarks.core.status`. Map every raw solver status the underlying library can emit (including any `*_inaccurate` variants and infeasibility/unboundedness certificates), and fall back to `SOLVER_ERROR` only for genuinely unrecognized states. A solve that stopped on its iteration or time limit is `MAX_ITER_REACHED` / `TIME_LIMIT` even when the solver labels its last iterate "solved inaccurate" or "almost solved"; keep the solver's own status in `info["raw_status"]`.
-- Populate `SolverResult.kkt` whenever the solver returned a finite primal/dual pair: use `solver_benchmarks.analysis.kkt.qp_residuals` (or `cone_residuals` for cone solvers) for every status in `status.ANY_FEASIBLE` (optimal, inaccurate, iteration or time limit, solver error), and the matching `*_infeasibility_cert` helpers when the solver reports a Farkas-style certificate (also an inaccurate one that came with a limit status, as OSQP's `*_infeasible_inaccurate` do). A QP adapter can hand the certificate to `qp_split.qp_certificate_kkt` in the harness's sign (a Farkas vector positive on the rows whose upper bound it uses, as the solution duals are; the ray as it is); set whatever option makes the solver produce one, and count the time it takes in `run_time_seconds`. A claim without a certificate cannot be verified and counts as unsolved. The verification can then judge every solver's limit-hit point by the same check. The KKT plots, summaries, and accuracy profile all read this field. `cone_residuals` projects onto every cone but complex PSD (zero, nonnegative, box, second-order, PSD, exponential and its dual, power and its dual), and its `primal_res` is the larger of `Ax + s − b` and the distance of `s` to the cone, so an adapter may pass `s = b − Ax`.
-- Report `objective_value` only for `OPTIMAL` and `OPTIMAL_INACCURATE` (`reported_objective` does this); it is `None` for limits, certificates and errors, whose point's objective is still on `kkt.primal_obj`. The worker adds `kkt.primal_obj_reported`, that objective with the problem's constant term and sense applied, which the verification uses for a row it promotes to `optimal`.
+- Populate `SolverResult.kkt` whenever the solver returned a finite primal/dual pair: use `solver_benchmarks.analysis.kkt.qp_residuals` for a QP (`cone_layout.qp_kkt_from_cone` maps back the multipliers of one solved in cone form) and `cone_residuals` for a cone problem, for every status in `status.ANY_FEASIBLE` (optimal, inaccurate, iteration or time limit, solver error: a failed solve is judged on the point it returned like any other stop), and the matching `*_infeasibility_cert` helpers when the solver reports a Farkas-style certificate (also an inaccurate one that came with a limit status, as OSQP, SCS, Clarabel and ECOS can return). A QP adapter can hand the certificate to `qp_split.qp_certificate_kkt` in the harness's sign (a Farkas vector positive on the rows whose upper bound it uses, as the solution duals are; the ray as it is); set whatever option makes the solver produce one, and count the time it takes in `run_time_seconds`. A claim without a certificate cannot be verified and counts as unsolved. Record nothing for vectors that are not the solver's answer: a point it only started from, a certificate that came with an error, or a stationary point of a QP it found non-convex. The KKT plots, summaries, and accuracy profile all read this field. `cone_residuals` projects onto every cone but complex PSD (zero, nonnegative, box, second-order, PSD, exponential and its dual, power and its dual), and its `primal_res` is the larger of `Ax + s − b` and the distance of `s` to the cone, so an adapter may pass `s = b − Ax`.
+- Report `objective_value` only for `OPTIMAL` and `OPTIMAL_INACCURATE` (`reported_objective` does this); it is `None` for limits, certificates and errors, whose point's objective is still on `kkt.primal_obj`. The worker adds `kkt.primal_obj_reported`, that objective with the problem's constant term and sense applied, which the verification uses for a row it promotes to `optimal`, and `info.objective_difference_rel`, its relative distance from `objective_value`, where that exceeds the requested tolerance: the solver then reported the objective of some other point (cuOpt's concurrent mode has, on a few LPs).
 - Keep the solver's own status as a string in `info["raw_status"]` (a name, not an integer code; put a code under another key).
 - Return `SOLVER_ERROR` with the message on `info["error"]` (and the elapsed time) when the solver itself fails on a problem by raising, e.g. on a non-convex `P`, crossed bounds or data it refuses; an exception escaping `solve` is recorded as a harness `worker_error` and re-run on resume, so catch only the solver's own exception types. Keep raising for configuration errors: `SolverConfigError` (from `solver_benchmarks.solvers.base`; the runner stops that solver id on it, for the whole run) for unknown settings and out-of-range or wrong-typed values, including a bad value the solver reports as a status or raises from the same call as its failures on the problem (check those values before the solve), and `SolverUnavailable` for a missing backend or a license failure.
 - Pass a NaN-free point to the KKT helpers: `finite_point` returns False for a missing or non-finite vector, and the record is then `None`.
@@ -2663,11 +2806,10 @@ pytest -m "not network"
 `-m "not network"` leaves out the tests marked `network`. They download from
 external dataset hosts and fail offline or behind a proxy, so CI runs them only
 on the weekly schedule (`pytest -m network tests/test_dataset_downloads.py`).
-The tests marked `slow` take from about ten seconds to minutes: two read every
-member of the SDPLIB archive, and one has Clarabel look for an improving
-direction of two DIMACS problems. For a quick run, use
-`pytest -m "not network and not slow"`, as the CI matrix jobs do; the coverage
-job runs the slow tests on every pull request.
+The tests marked `slow` take from about ten seconds to minutes each. For a
+quick run, use `pytest -m "not network and not slow"`, as the CI matrix jobs do
+(every supported Python on Linux, and one on macOS); the coverage job runs the
+slow tests on every pull request.
 
 Most tests that need a solver skip when it is not installed; some runner,
 worker and PDLP tests need OSQP, SCS or OR-Tools installed and fail without

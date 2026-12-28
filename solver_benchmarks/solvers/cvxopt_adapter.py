@@ -520,7 +520,7 @@ def _cvxopt_options(cs, settings: dict, *, verbose: bool):
 
 
 _CVXOPT_INFEASIBILITY_ACCEPT_THRESHOLD = 1e-3
-_CVXOPT_RELATIVE_GAP_ACCEPT_THRESHOLD = 1e-3
+_CVXOPT_GAP_ACCEPT_THRESHOLD = 1e-3
 
 
 def _map_cvxopt_status(raw: dict, *, max_iters: int = 100, feastol: float = 1e-7) -> str:
@@ -536,10 +536,12 @@ def _map_cvxopt_status(raw: dict, *, max_iters: int = 100, feastol: float = 1e-7
       OPTIMAL_INACCURATE when below the accept threshold, else SOLVER_ERROR.
     - ``unknown`` is MAX_ITER_REACHED when the iteration count reached
       ``maxiters``. An earlier stop (numerical trouble such as a singular
-      KKT matrix) is OPTIMAL_INACCURATE when the relative gap and both
-      infeasibilities are below the accept threshold, and SOLVER_ERROR
-      otherwise. A large iterate residual is not evidence of
-      infeasibility, so ``unknown`` never maps to a certificate status.
+      KKT matrix) is OPTIMAL_INACCURATE when the gap over ``1 + |primal
+      objective|`` and both infeasibilities are below the accept threshold,
+      and SOLVER_ERROR otherwise. (CVXOPT's own ``relative gap`` divides by
+      the objective: it is None or huge when the optimum is 0.) A large
+      iterate residual is not evidence of infeasibility, so ``unknown`` never
+      maps to a certificate status.
     """
     raw_status = str(raw.get("status", "")).lower()
     prim_inf = raw.get("primal infeasibility")
@@ -563,13 +565,20 @@ def _map_cvxopt_status(raw: dict, *, max_iters: int = 100, feastol: float = 1e-7
         if iterations is not None and iterations >= int(max_iters):
             return status.MAX_ITER_REACHED
         if (
-            _is_finite_below(raw.get("relative gap"), _CVXOPT_RELATIVE_GAP_ACCEPT_THRESHOLD)
+            _is_finite_below(_scaled_gap(raw), _CVXOPT_GAP_ACCEPT_THRESHOLD)
             and _is_finite_below(prim_inf, _CVXOPT_INFEASIBILITY_ACCEPT_THRESHOLD)
             and _is_finite_below(dual_inf, _CVXOPT_INFEASIBILITY_ACCEPT_THRESHOLD)
         ):
             return status.OPTIMAL_INACCURATE
         return status.SOLVER_ERROR
     return status.SOLVER_ERROR
+
+
+def _scaled_gap(raw: dict) -> float | None:
+    """``gap / (1 + |primal objective|)``, or None if either is unknown."""
+    gap = _coerce_finite_float(raw.get("gap"))
+    objective = _coerce_finite_float(raw.get("primal objective"))
+    return None if gap is None or objective is None else gap / (1.0 + abs(objective))
 
 
 def _coerce_finite_float(value) -> float | None:

@@ -15,6 +15,8 @@ the LP is solved again for it, and that time counts in the run time when a
 certificate is recorded (see :func:`_cplex_certificate`). Every further
 solve of a run gets what is left of its time limit (CPLEX's ``timelimit``
 bounds each ``solve()``). CPLEX has none for QPs or QCPs.
+The rows of a QP that its loader declares to be bounds on variables become
+their ``lb`` and ``ub`` (``qp_split.split_variable_bounds``).
 SOC blocks use explicit slack variables and convex quadratic constraints.
 """
 
@@ -51,7 +53,15 @@ from .base import (
     threads_or_default,
 )
 from .cone_layout import socp_data
-from .qp_split import normalize_qp_bounds, qp_certificate_kkt
+from .qp_split import (
+    VariableBounds,
+    bounded_solution_kkt,
+    normalize_qp_bounds,
+    qp_certificate_kkt,
+    remaining_bound_dual,
+    split_variable_bounds,
+    with_bound_duals,
+)
 
 # CPLEX's documented defaults (dotted parameter paths): simplex feasibility
 # and optimality, and the barrier's convergence tolerance. Not checked here
@@ -109,6 +119,8 @@ class CPLEXSolverAdapter(SolverAdapter):
             p = sp.coo_matrix(qp["P"])
             a = sp.csr_matrix(qp["A"])
             l, u = normalize_qp_bounds(qp["l"], qp["u"])
+            # A crossed pair stays two rows, whose Farkas proof CPLEX documents.
+            bounds = split_variable_bounds(qp, crossed=False)
         else:
             p, q, a, b, cone = socp
             p = p.tocoo()
@@ -123,15 +135,19 @@ class CPLEXSolverAdapter(SolverAdapter):
             model.objective.set_sense(model.objective.sense.minimize)
             translated, threads, time_limit = _configure_cplex(model, settings)
             infinity = cplex.infinity
+            x_lower, x_upper = np.full(n, -infinity), np.full(n, infinity)
+            if socp is None:
+                x_lower = np.where(np.isneginf(bounds.lower), -infinity, bounds.lower)
+                x_upper = np.where(np.isposinf(bounds.upper), infinity, bounds.upper)
             model.variables.add(
                 obj=q.tolist(),
-                lb=[-infinity] * n,
-                ub=[infinity] * n,
+                lb=x_lower.tolist(),
+                ub=x_upper.tolist(),
                 names=[f"x_{idx}" for idx in range(n)],
             )
             if socp is None:
                 constraint_rows = _add_cplex_constraints(
-                    model, cplex, a, l, u, use_ranged_rows=use_ranged_rows
+                    model, cplex, a, l, u, bounds.general, use_ranged_rows=use_ranged_rows
                 )
             else:
                 _add_cone_constraints(model, cplex, a, b, cone)
@@ -155,6 +171,7 @@ class CPLEXSolverAdapter(SolverAdapter):
                         "error": str(exc),
                         "use_ranged_rows": use_ranged_rows,
                         "threads": threads,
+                        **({"variable_bounds": int(bounds.rows.size)} if socp is None else {}),
                     },
                 )
             claimed = time.perf_counter()
@@ -172,7 +189,7 @@ class CPLEXSolverAdapter(SolverAdapter):
                 def record(vector):
                     if socp is not None:
                         return _cone_certificate_record(mapped, vector, socp)
-                    return _certificate_record(mapped, vector, p, q, a, l, u, constraint_rows, n)
+                    return _certificate_record(mapped, vector, qp, constraint_rows, bounds)
 
                 kkt_dict, certificate_info = _cplex_certificate(
                     model,
@@ -188,7 +205,7 @@ class CPLEXSolverAdapter(SolverAdapter):
                     # it took counts; an attempt that gave none does not
                     # (the claim is unverified whatever it cost).
                     elapsed += certificate_info["certificate_seconds"]
-            elif mapped in status.ANY_FEASIBLE:
+            elif mapped in status.ANY_FEASIBLE and not _is_first_order(raw_status, model):
                 # A returned iterate may exist even with an error or limit status.
                 try:
                     x = np.asarray(model.solution.get_values(), dtype=float)
@@ -199,10 +216,12 @@ class CPLEXSolverAdapter(SolverAdapter):
                 else:
                     if finite_point(x, duals):
                         if socp is None:
-                            y = np.zeros(a.shape[0])
+                            row_duals = np.zeros(a.shape[0])
                             # CPLEX uses the opposite dual sign. Sum split rows.
-                            np.add.at(y, constraint_rows, -duals)
-                            kkt_dict = kkt.qp_residuals(p, q, a, l, u, x, y)
+                            np.add.at(row_duals, constraint_rows, -duals)
+                            kkt_dict = bounded_solution_kkt(
+                                qp, x, row_duals, bounds, remaining_bound_dual(qp, row_duals, x)
+                            )
                         else:
                             # Linking equations give one dual per original row.
                             slack = b - a @ x[:n]
@@ -221,6 +240,7 @@ class CPLEXSolverAdapter(SolverAdapter):
                     "status_string": _status_string(model, raw_status),
                     "problem_type": problem_type,
                     "use_ranged_rows": use_ranged_rows,
+                    **({"variable_bounds": int(bounds.rows.size)} if socp is None else {}),
                     "simplex_iterations": iteration_counts["simplex_iterations"],
                     "barrier_iterations": iteration_counts["barrier_iterations"],
                     **certificate_info,
@@ -272,15 +292,16 @@ def _add_cone_constraints(model, cplex, a, b, cone):
 
 
 def _add_cplex_constraints(
-    model, cplex, a, l, u, *, use_ranged_rows: bool = False
+    model, cplex, a, l, u, general, *, use_ranged_rows: bool = False
 ) -> list[int]:
+    """Add the rows in the mask ``general``; return the row of ``A`` each CPLEX row is."""
     constraint_rows = []
     lin_expr = []
     senses = []
     rhs = []
     names = []
     range_values = []
-    for row in range(a.shape[0]):
+    for row in np.flatnonzero(general).tolist():
         start, end = a.indptr[row], a.indptr[row + 1]
         expr = cplex.SparsePair(
             ind=[int(col) for col in a.indices[start:end]],
@@ -427,12 +448,23 @@ def _map_cplex_status(raw_status: int, model) -> str:
     }
     for name, canonical in [
         ("optimal_infeasible", status.OPTIMAL_INACCURATE),
+        # An optimum whose set of optimal points is unbounded (barrier
+        # without crossover): the point returned is the last iterate.
+        ("optimal_face_unbounded", status.OPTIMAL_INACCURATE),
         ("num_best", status.OPTIMAL_INACCURATE),
         ("abort_dettime_limit", status.TIME_LIMIT),
     ]:
         if hasattr(sol_status, name):
             mapping[getattr(sol_status, name)] = canonical
     return mapping.get(raw_status, status.SOLVER_ERROR)
+
+
+def _is_first_order(raw_status: int, model) -> bool:
+    """Whether CPLEX stopped at a stationary point of a non-convex QP (only
+    with ``optimalitytarget`` set to look for one), which is not an answer:
+    it passes a KKT check without being optimal."""
+    first_order = getattr(model.solution.status, "first_order", None)
+    return first_order is not None and raw_status == first_order
 
 
 def _resolve_infeasible_or_unbounded(model, settings: dict, time_limit: float | None, start: float) -> bool:
@@ -518,24 +550,29 @@ def _cone_certificate_record(mapped: str, vector, socp):
     return kkt.cone_dual_infeasibility_cert(p, q, a, linear_cone, vector[:q.size]), None
 
 
-def _certificate_record(mapped: str, vector, p, q, a, l, u, constraint_rows, n: int):
+def _certificate_record(mapped: str, vector, qp: dict, constraint_rows, bounds: VariableBounds):
     """The check of CPLEX's certificate ``vector``, as ``(record, unavailable)``.
 
     For ``primal_infeasible`` ``vector`` holds CPLEX's Farkas multipliers,
     one per CPLEX row: they are <= 0 on <= rows and >= 0 on >= rows
     (CPXdualfarkas), the opposite of the harness's sign, as for its duals,
     and a row split into two gets their sum, which certifies at least as
-    strongly (its support term is no larger). For ``dual_infeasible`` it is
+    strongly (its support term is no larger). CPLEX's proof then takes each
+    variable at its upper bound where ``y'A`` is positive and at its lower
+    where it is negative, so the bounds' multipliers are what the rows leave
+    of ``A'y = 0``. For ``dual_infeasible`` it is
     the ray over the variables, taken as it is. A vector of the wrong size
     or not finite gives no record, and ``unavailable`` says why.
     """
-    size = len(constraint_rows) if mapped == status.PRIMAL_INFEASIBLE else n
+    p, q, a, l, u = (qp[key] for key in ("P", "q", "A", "l", "u"))
+    size = len(constraint_rows) if mapped == status.PRIMAL_INFEASIBLE else len(q)
     error = _certificate_vector_error(mapped, vector, size)
     if error is not None:
         return None, error
     if mapped == status.PRIMAL_INFEASIBLE:
-        farkas = np.zeros(a.shape[0])
-        np.add.at(farkas, constraint_rows, -vector)
+        row_farkas = np.zeros(a.shape[0])
+        np.add.at(row_farkas, constraint_rows, -vector)
+        farkas = with_bound_duals(row_farkas, bounds, remaining_bound_dual(qp, row_farkas))
         return qp_certificate_kkt(mapped, p, q, a, l, u, farkas=farkas), None
     return qp_certificate_kkt(mapped, p, q, a, l, u, ray=vector), None
 
